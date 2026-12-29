@@ -71,6 +71,7 @@ func main() {
 	preludeKey := flag.String("prelude-funder-key", "", "secret secp256k1 key file (64 hex) of the prelude funder; only its address enters the genesis")
 	preludeThreshold := flag.String("prelude-threshold", "0", "N (decimal, 1 N = 1e18 wei); 0 = off. Balance-only alloc accounts below it move out of the genesis to prelude transfers (zero balances are deleted); needs --prelude-funder-key and --prelude-moved-out")
 	movedOut := flag.String("prelude-moved-out", "", "write the moved accounts as a delta file (public data) here; pass it to replay-v2 as one more --p1-prelude file")
+	noTopups := flag.Bool("no-topups", false, "take the balances of the source chain's own genesis, without the top-ups an earlier replay under later rules needed; for a chain whose amsterdamTime lies after the history")
 	funderReserve := flag.String("funder-reserve", "", "reserve mode: the prelude funder's genesis balance (wei, decimal), independent of --source-to; the source rewards stay out of the alloc and go to --reward-delta-out; needs --prelude-funder-key, --source, --source-to")
 	rewardDeltaOut := flag.String("reward-delta-out", "", "reserve mode: write the summed source rewards as a delta file (public data, carries --source-to); pass it to replay-v2 as one more --p1-prelude file")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
@@ -169,6 +170,10 @@ func main() {
 	alloc := conf.GenesisAlloc{}
 	for a, acc := range src.Alloc {
 		alloc[a] = acc
+	}
+	if *noTopups {
+		n := dropTopups(alloc, internal.GenesisByChainName("mainnet").Alloc)
+		fmt.Printf("source genesis balances: %d topped-up addresses set back\n", n)
 	}
 	for a, acc := range sg.Alloc {
 		if _, ok := alloc[a]; !ok {
@@ -402,7 +407,41 @@ func sourceRewards(dir string, to uint64, alloc conf.GenesisAlloc) (map[types.Ad
 		}
 		return nil
 	})
+	// An address no source transaction names has until the last block.
+	for a := range alloc {
+		if first[a] == 0 {
+			first[a] = to
+		}
+	}
 	return sums, entries, first, err
+}
+
+// hardForkGrant is the address the source chain gave a balance at block
+// 7,601,200 without a transaction. A replay has no such rule: it stays in
+// the alloc.
+var hardForkGrant = types.HexToAddress("0x4f88c44eeb74fecf4ad37b95a6d81bcae0f3f091")
+
+// dropTopups sets every balance-only account of alloc back to its balance in
+// original, the source chain's own genesis, and deletes those original does
+// not have. It returns how many it changed.
+func dropTopups(alloc, original conf.GenesisAlloc) int {
+	n := 0
+	for a, acc := range alloc {
+		if len(acc.Code) > 0 || a == hardForkGrant {
+			continue
+		}
+		o, ok := original[a]
+		if ok && o.Balance == acc.Balance {
+			continue
+		}
+		n++
+		if ok {
+			alloc[a] = o
+		} else {
+			delete(alloc, a)
+		}
+	}
+	return n
 }
 
 func must(err error) {

@@ -355,7 +355,10 @@ new-account state gas, no 2^24 gas cap, no calldata floor, no EIP-7708 logs.
 So no repair pass, precreate or top-up is needed, and the target has one block
 per source block:
 
-- Genesis: reserve mode with `--prelude-threshold`, no `--prelude-delta`.
+- Genesis: reserve mode with `--prelude-threshold` and `--no-topups`, no
+  `--prelude-delta`. `--no-topups` takes the balances of the source's own
+  genesis: the alloc of `mainnet_qmdb_staggered` holds top-ups for 624
+  addresses that an earlier replay under later rules needed.
   `replay-p1-genesis` notes in the reward and moved-account files the source
   block that first pays an address or holds a transaction from or to it.
 - Replay: `--p1-prelude-inline --fill-gaps=false` with both files as
