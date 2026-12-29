@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 )
 
@@ -65,6 +66,39 @@ func TestQMDBStartupBuilderView(t *testing.T) {
 		}
 		if changed == (bc.minerRC == staged) {
 			t.Fatalf("wrong builder reuse for changed=%v", changed)
+		}
+	}
+}
+
+// The start after an unwind loads the builder once: the preload is skipped when
+// the applied block is not the head.
+func TestQMDBStartupSkipsPreloadBeforeUnwind(t *testing.T) {
+	c := newHistProofChain(t, 1, 4)
+	bc := &BlockChain{ChainDB: c.db, ctx: context.Background()}
+	bc.SetQMDBRootComputer(c.rc)
+	for _, unwind := range []bool{true, false} {
+		if err := c.db.Update(bc.ctx, func(tx kv.RwTx) error {
+			head := types.Hash{1}
+			if unwind {
+				head = types.Hash{2}
+			}
+			rawdb.WriteHeadBlockHash(tx, head)
+			return rawdb.WriteQMDBApplied(tx, 1, types.Hash{1})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := bc.PreloadMinerTree(); err != nil {
+			t.Fatal(err)
+		}
+		if (bc.startupMiner == nil) != unwind {
+			t.Fatalf("unwind=%v: preloaded %v", unwind, bc.startupMiner != nil)
+		}
+		bc.minerRC = nil
+		if err := c.db.View(bc.ctx, bc.PrewarmMinerRootComputer); err != nil {
+			t.Fatal(err)
+		}
+		if bc.minerRC == nil || bc.minerRC.Root() != c.rc.Root() {
+			t.Fatal("no builder after the start")
 		}
 	}
 }

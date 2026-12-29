@@ -875,6 +875,13 @@ func (bc *BlockChain) PreloadMinerTree() error {
 	bc.startupMinerLoad = 0
 	start := time.Now()
 	return bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		// Start will unwind or repair the tree when the applied block is not the
+		// head, and would discard this one: load it once, after that.
+		if _, h, ok, err := rawdb.ReadQMDBApplied(tx); err != nil {
+			return err
+		} else if ok && types.Hash(h) != rawdb.ReadHeadBlockHash(tx) {
+			return nil
+		}
 		rc := commitment.NewQMDBRootComputer()
 		rc.SetCold(tx)
 		defer rc.SetCold(nil)
