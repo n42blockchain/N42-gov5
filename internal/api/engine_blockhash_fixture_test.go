@@ -164,7 +164,7 @@ func TestEngineAPIv4AcceptsGenesisBlockhashFixtures(t *testing.T) {
 				HeadBlockHash:      genesisHash,
 				SafeBlockHash:      genesisHash,
 				FinalizedBlockHash: genesisHash,
-			}, nil)
+			}, nil, nil)
 			require.NoError(t, err)
 			require.Equal(t, PayloadStatusValid, fcuResp.PayloadStatus.Status)
 
@@ -199,7 +199,7 @@ func TestEngineAPIv4AcceptsGenesisBlockhashFixtures(t *testing.T) {
 					HeadBlockHash:      call.Payload.BlockHash,
 					SafeBlockHash:      call.Payload.BlockHash,
 					FinalizedBlockHash: call.Payload.BlockHash,
-				}, nil)
+				}, nil, nil)
 				require.NoErrorf(t, err, "forkchoice %d/%d", i+1, len(payloads))
 				require.Equalf(t, PayloadStatusValid, fcuResp.PayloadStatus.Status, "forkchoice %d/%d", i+1, len(payloads))
 			}

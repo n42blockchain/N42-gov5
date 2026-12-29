@@ -574,7 +574,7 @@ func (n *eestNode) forkchoice(version string, hash types.Hash) error {
 	case "3":
 		resp, err = n.blob.ForkchoiceUpdatedV3(ctx, state, nil)
 	case "4":
-		resp, err = n.v4.ForkchoiceUpdatedV4(ctx, state, nil)
+		resp, err = n.v4.ForkchoiceUpdatedV4(ctx, state, nil, nil)
 	default:
 		return eestHarnessSkip{"unsupported forkchoiceUpdatedVersion " + version}
 	}

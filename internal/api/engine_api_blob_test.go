@@ -959,7 +959,7 @@ func TestEngineAPIv4InputValidation(t *testing.T) {
 	require.Equal(t, PayloadStatusInvalid, resp.Status)
 	require.Equal(t, errBlobHashMismatch.Error(), *resp.ValidationError)
 
-	forkchoiceResp, err := engine.ForkchoiceUpdatedV4(context.Background(), nil, nil)
+	forkchoiceResp, err := engine.ForkchoiceUpdatedV4(context.Background(), nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusInvalid, forkchoiceResp.PayloadStatus.Status)
 	require.Equal(t, "missing forkchoice state", *forkchoiceResp.PayloadStatus.ValidationError)

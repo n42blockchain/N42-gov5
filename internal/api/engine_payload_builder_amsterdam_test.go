@@ -213,12 +213,12 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	}
 	state := &ForkchoiceStateV1{HeadBlockHash: bt.headHash}
 
-	_, err := v4.ForkchoiceUpdatedV4(ctx, state, attrs)
+	_, err := v4.ForkchoiceUpdatedV4(ctx, state, attrs, nil)
 	requireEngineErrorCode(t, err, -38003)
 
 	slot := hexutil.Uint64(5)
 	attrs.SlotNumber = &slot
-	resp, err := v4.ForkchoiceUpdatedV4(ctx, state, attrs)
+	resp, err := v4.ForkchoiceUpdatedV4(ctx, state, attrs, nil)
 	require.NoError(t, err)
 	require.NotNil(t, resp.PayloadID)
 
@@ -298,7 +298,7 @@ func TestAmsterdamForkchoiceUpdatedV4TargetGasLimit(t *testing.T) {
 			ParentBeaconBlockRoot: &beaconRoot,
 			SlotNumber:            &slot,
 			TargetGasLimit:        target,
-		})
+		}, nil)
 		require.NoError(t, err)
 		require.NotNil(t, resp.PayloadID)
 		return v4, *resp.PayloadID
@@ -350,7 +350,7 @@ func TestNewPayloadV4AnyForkAmsterdam(t *testing.T) {
 				Withdrawals:           []*Withdrawal{},
 				ParentBeaconBlockRoot: &beaconRoot,
 				SlotNumber:            &slot,
-			})
+			}, nil)
 			require.NoError(t, err)
 			got, err := v4.GetPayloadV6(ctx, *resp.PayloadID)
 			require.NoError(t, err)

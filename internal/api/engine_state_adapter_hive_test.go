@@ -1413,7 +1413,7 @@ func TestEngineAPIv4ForkchoiceUpdatedAcceptsStablePragueModexpCallcodeFixture(t 
 		HeadBlockHash:      payload.BlockHash,
 		SafeBlockHash:      payload.BlockHash,
 		FinalizedBlockHash: payload.BlockHash,
-	}, nil)
+	}, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, fcuResp)
 	require.Equal(t, PayloadStatusValid, fcuResp.PayloadStatus.Status)

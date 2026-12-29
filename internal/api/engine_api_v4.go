@@ -431,11 +431,18 @@ func (e *EngineAPIv4) GetPayloadV4(ctx context.Context, payloadID PayloadID) (*G
 //
 // Attributes for an earlier fork are refused with unsupported fork, as the
 // spec requires: Prague and Osaka builds start with forkchoiceUpdatedV3.
+//
+// custodyColumns is the consensus client's custody set, 16 bytes or null. Only
+// its length is checked: the blob pool holds whole blobs and samples no cells.
 func (e *EngineAPIv4) ForkchoiceUpdatedV4(
 	ctx context.Context,
 	state *ForkchoiceStateV1,
 	attrs *PayloadAttributesV4,
+	custodyColumns *hexutil.Bytes,
 ) (*ForkchoiceUpdatedResponseV3, error) {
+	if custodyColumns != nil && len(*custodyColumns) != 16 {
+		return nil, &engineInvalidParamsError{msg: "custodyColumns must be 16 bytes"}
+	}
 	if state == nil {
 		return invalidForkchoiceResponse("missing forkchoice state"), nil
 	}

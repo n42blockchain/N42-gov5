@@ -166,12 +166,12 @@ func TestEngineForkchoiceDefaultCapV3V4(t *testing.T) {
 	require.Equal(t, hashes[n], adapter.CurrentHeadHash())
 
 	// V4: same, through the v4 handler's own inner v1.
-	resp4, err := v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-4], FinalizedBlockHash: finalized}, nil)
+	resp4, err := v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-4], FinalizedBlockHash: finalized}, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, resp4.PayloadStatus.Status)
 	require.Equal(t, hashes[n-4], adapter.CurrentHeadHash())
 	toTip()
-	_, err = v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-32], FinalizedBlockHash: finalized}, nil)
+	_, err = v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-32], FinalizedBlockHash: finalized}, nil, nil)
 	requireEngineErrorCode(t, err, -38006)
 	require.Equal(t, hashes[n], adapter.CurrentHeadHash())
 }

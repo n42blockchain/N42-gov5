@@ -172,12 +172,12 @@ func TestEngineForkchoiceUpdatedV4RefusesPreAmsterdamAttributes(t *testing.T) {
 			Withdrawals:           []*Withdrawal{},
 			ParentBeaconBlockRoot: &root,
 			SlotNumber:            &slot,
-		})
+		}, nil)
 		require.Nil(t, resp, "timestamp %d", ts)
 		requireEngineErrorCode(t, err, -38005)
 
 		// Without attributes it is a plain forkchoice update in any fork.
-		resp, err = v4.ForkchoiceUpdatedV4(context.Background(), &ForkchoiceStateV1{HeadBlockHash: headHash}, nil)
+		resp, err = v4.ForkchoiceUpdatedV4(context.Background(), &ForkchoiceStateV1{HeadBlockHash: headHash}, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
 	}
@@ -312,4 +312,23 @@ func TestEngineForkGatesRejectAmsterdamOnPragueMethods(t *testing.T) {
 	}
 	require.Equal(t, engineForkOsaka, engineLatestFork(native, 1, 1))
 	require.Equal(t, engineForkAmsterdam, engineLatestFork(api.chainConfig, 22_000_001, amsterdamTS))
+}
+
+// The third parameter of forkchoiceUpdatedV4 is the custody set: 16 bytes or null.
+func TestEngineForkchoiceUpdatedV4CustodyColumns(t *testing.T) {
+	t.Parallel()
+
+	api, headHash := newMainnetEngineTestAPI(t, mainnetPragueTS)
+	v4 := NewEngineAPIv4(NewBlockChainAPI(api))
+	state := &ForkchoiceStateV1{HeadBlockHash: headHash}
+	for _, n := range []int{0, 15, 17} {
+		columns := make(hexutil.Bytes, n)
+		resp, err := v4.ForkchoiceUpdatedV4(context.Background(), state, nil, &columns)
+		require.Nil(t, resp, "%d bytes", n)
+		requireEngineErrorCode(t, err, -32602)
+	}
+	columns := make(hexutil.Bytes, 16)
+	resp, err := v4.ForkchoiceUpdatedV4(context.Background(), state, nil, &columns)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
 }
