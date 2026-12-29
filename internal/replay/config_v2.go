@@ -102,11 +102,6 @@ type ConfigV2 struct {
 	// (historic APoS rewards) in its profile-1 block and lists them in the
 	// body, after the dev block reward. Off: they are dropped.
 	Profile1SourceRewards bool
-	// Profile1RepairOut, when set, runs a genesis alloc repair pass
-	// (engine_v2_p1repair.go): fixable failures are repaired by a state
-	// injection before the transaction and the summed credits are written
-	// to this file as an alloc delta for replay-p1-genesis --extra-alloc.
-	Profile1RepairOut string
 	// Profile1PreludeDeltas and Profile1PreludeKey, when the key is set, put
 	// prelude blocks between the genesis and the first source block
 	// (engine_v2_p1prelude.go): signed transfers from the funder key credit

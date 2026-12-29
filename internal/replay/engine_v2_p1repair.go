@@ -1,33 +1,12 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Genesis alloc repair for a profile-1 replay (owner directive 2026-11-28).
-// Every block executes under profile-1 / Amsterdam rules; only the genesis
-// alloc may change so that most historic transactions still succeed. A
-// repair pass replays with --p1-repair-out and, when a transaction would
-// fail for a reason a genesis balance removes, injects the fix into the
-// state right before the transaction and records it:
-//
-//   - precreate: a top-level value transfer into an empty account whose gas
-//     limit cannot pay the EIP-8037 new-account state gas (a 21,000-gas
-//     transfer to a fresh address) halts with status 0 and moves no value.
-//     One wei in the recipient makes it non-empty (EIP-161), so no state gas
-//     is charged (state_transition_amsterdam.go chargeCallRecipient).
-//   - topup: a sender that cannot pay gas * price + value is credited the
-//     exact shortfall (want - have).
-//
-// The recorded amounts summed per address are the alloc delta that
-// replay-p1-genesis --extra-alloc adds to the genesis. Balances are additive,
-// so the genesis credit leaves every account with the balance the injection
-// gave it at the point of use; a transaction whose logic reads a balance
-// earlier may still diverge, and the next repair pass on the new genesis
-// records what is left (iterate to a fixed point).
+// The file format of the credits the prelude pays (public data).
 
 package replay
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,7 +15,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/modules/state"
 )
 
 // P1AllocDeltaVersion is the format version of the alloc delta file.
@@ -200,55 +178,4 @@ func WriteP1AllocDelta(path string, d *P1AllocDelta) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-// p1RepairOpen prepares the repair accumulator once the resume point of the
-// target is known: a fresh target starts an empty delta and refuses to
-// overwrite an existing file; a resumed target continues the file.
-func (e *EngineV2) p1RepairOpen(resumeBlock uint64) error {
-	path := e.cfg.Profile1RepairOut
-	if path == "" {
-		return nil
-	}
-	if !e.profile1() {
-		return errors.New("--p1-repair-out needs --p1-genesis")
-	}
-	_, statErr := os.Stat(path)
-	exists := statErr == nil
-	switch {
-	case resumeBlock == 0 && exists:
-		return fmt.Errorf("repair: %s exists but this run starts a new delta (fresh target or new extension); remove it or choose another path", path)
-	case resumeBlock > 0 && exists:
-		d, err := ReadP1AllocDelta(path)
-		if err != nil {
-			return fmt.Errorf("repair: resume: %w", err)
-		}
-		e.p1Repair = d
-	case resumeBlock > 0:
-		return fmt.Errorf("repair: the target resumes at %d but %s does not exist", resumeBlock, path)
-	default:
-		e.p1Repair = NewP1AllocDelta()
-	}
-	e.log.Info("profile-1 genesis repair enabled", "out", path, "entries", len(e.p1Repair.Entries))
-	return nil
-}
-
-// p1RepairFlush writes the accumulated delta; called after each committed
-// batch so a resumed pass continues from what the target holds.
-func (e *EngineV2) p1RepairFlush() error {
-	if e.p1Repair == nil || e.cfg.Profile1RepairOut == "" {
-		return nil
-	}
-	if err := WriteP1AllocDelta(e.cfg.Profile1RepairOut, e.p1Repair); err != nil {
-		return fmt.Errorf("repair: write %s: %w", e.cfg.Profile1RepairOut, err)
-	}
-	return nil
-}
-
-// p1RepairPrecreate gives the recipient of a transfer that would halt on
-// the new-account state gas one wei before the transaction runs.
-func (e *EngineV2) p1RepairPrecreate(ibs *state.IntraBlockState, to types.Address, number uint64) {
-	ibs.AddBalance(to, uint256.NewInt(1))
-	e.p1Repair.AddPrecreate(to, number)
-	e.stats.P1Diag.Add("repair_precreate", 1)
 }

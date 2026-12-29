@@ -257,7 +257,6 @@ type p1xRun struct {
 	from       uint64 // --from, 1 when zero
 	g          *conf.Genesis
 	to         uint64
-	repairOut  string
 	batch      int
 	progress   func(current, total uint64, bps float64)
 	ctx        context.Context
@@ -294,7 +293,6 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	if cfg.Profile1Funding = r.funding; r.funding != nil {
 		cfg.Profile1PreludeDeltas = nil
 	}
-	cfg.Profile1RepairOut = r.repairOut
 	cfg.AutoTopup = r.autoTopup
 	cfg.Profile1TailBundle = r.tailBundle
 	cfg.WriteBlockWitness = r.witness

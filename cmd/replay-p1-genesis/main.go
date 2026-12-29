@@ -63,8 +63,6 @@ func main() {
 	source := flag.String("source", "", "source chain datadir (read-only): pre-fund the summed body rewards")
 	sourceTo := flag.Uint64("source-to", 0, "last source block for the reward pre-fund")
 	prefundOut := flag.String("prefund-out", "", "write the per-address pre-fund table (public data) here")
-	var extraAlloc stringList
-	flag.Var(&extraAlloc, "extra-alloc", "alloc delta of a replay-v2 --p1-repair-out pass (public data); its credits are added to the genesis alloc; repeatable, deltas add up")
 	var preludeDelta stringList
 	flag.Var(&preludeDelta, "prelude-delta", "alloc delta (public data) delivered by prelude transfers instead of genesis entries: the genesis gets one funder account holding the summed deltas plus a gas budget; repeatable; needs --prelude-funder-key")
 	preludeKey := flag.String("prelude-funder-key", "", "secret secp256k1 key file (64 hex) of the prelude funder; only its address enters the genesis")
@@ -119,7 +117,7 @@ func main() {
 		if *source == "" || *preludeKey == "" {
 			must(errors.New("--funding-out needs --source, --source-to and --prelude-funder-key"))
 		}
-		if reserve != nil || threshold.Sign() > 0 || len(preludeDelta)+len(extraAlloc) > 0 || *prefundOut != "" || *noTopups {
+		if reserve != nil || threshold.Sign() > 0 || len(preludeDelta) > 0 || *prefundOut != "" || *noTopups {
 			must(errors.New("--funding-out is the whole funding: no other funding flag goes with it"))
 		}
 	}
@@ -242,12 +240,6 @@ func main() {
 			preludeDelta = append(preludeDelta, *rewardDeltaOut)
 			fmt.Printf("reserve mode: rewards of source blocks 1..%d written to %s (not in the alloc)\n", *sourceTo, *rewardDeltaOut)
 		}
-	}
-	for _, path := range extraAlloc {
-		d, err := replay.ReadP1AllocDelta(path)
-		must(err)
-		must(addAllocDelta(alloc, d))
-		fmt.Printf("extra alloc %s: %d addresses, %d precreated, %s wei\n", path, len(d.Entries), countPrecreates(d), d.Total().Dec())
 	}
 	if threshold.Sign() > 0 {
 		moved, zeros, kept, err := splitBalanceOnly(alloc, threshold, sourceFirst)
@@ -471,27 +463,6 @@ type stringList []string
 
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
-
-// addAllocDelta adds the credits of a repair-pass alloc delta to alloc,
-// creating the accounts it does not hold yet.
-func addAllocDelta(alloc conf.GenesisAlloc, d *replay.P1AllocDelta) error {
-	for a, e := range d.Entries {
-		if err := addBalance(alloc, a, e.Wei.ToBig()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func countPrecreates(d *replay.P1AllocDelta) int {
-	n := 0
-	for _, e := range d.Entries {
-		if e.Precreate {
-			n++
-		}
-	}
-	return n
-}
 
 // parseThresholdWei converts a decimal N value (1 N = 1e18 wei) to wei.
 func parseThresholdWei(v string) (*big.Int, error) {

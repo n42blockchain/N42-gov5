@@ -83,8 +83,8 @@ func p1ReadTailMarker(tx kv.Getter) (*p1TailMarker, error) {
 }
 
 // p1TailRefuseSigning refuses a run that would sign or append a block on a
-// tailed target: one with source blocks left to replay (replay or repair,
-// any --to above the checkpoint).
+// tailed target: one with source blocks left to replay (any
+// --to above the checkpoint).
 func (e *EngineV2) p1TailRefuseSigning(ctx context.Context, replays bool) error {
 	var m *p1TailMarker
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {

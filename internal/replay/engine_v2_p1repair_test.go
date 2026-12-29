@@ -10,8 +10,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/conf"
-	log2 "github.com/n42blockchain/N42/lib/log/v3"
 )
 
 func TestP1AllocDeltaRoundTrip(t *testing.T) {
@@ -55,34 +53,5 @@ func TestP1AllocDeltaRoundTrip(t *testing.T) {
 	}
 	if got, err = ReadP1AllocDelta(path); err != nil || got.SourceTo != 42 {
 		t.Fatalf("sourceTo round trip: %v %+v", err, got)
-	}
-}
-
-func TestP1RepairOpenResumeRules(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "delta.json")
-	mk := func() *EngineV2 {
-		return &EngineV2{cfg: ConfigV2{Profile1RepairOut: path, Profile1Genesis: &conf.Genesis{}}, log: log2.New()}
-	}
-	if err := (&EngineV2{cfg: ConfigV2{Profile1RepairOut: path}}).p1RepairOpen(0); err == nil {
-		t.Fatal("without --p1-genesis: want an error")
-	}
-	if err := mk().p1RepairOpen(5); err == nil {
-		t.Fatal("resumed target without the delta file: want an error")
-	}
-	e := mk()
-	if err := e.p1RepairOpen(0); err != nil || e.p1Repair == nil {
-		t.Fatalf("fresh target: %v", err)
-	}
-	e.p1Repair.AddTopup(types.HexToAddress("0x01"), uint256.NewInt(3), 1)
-	if err := e.p1RepairFlush(); err != nil {
-		t.Fatal(err)
-	}
-	if err := mk().p1RepairOpen(0); err == nil {
-		t.Fatal("fresh target with an existing delta file: want an error")
-	}
-	r := mk()
-	if err := r.p1RepairOpen(5); err != nil || len(r.p1Repair.Entries) != 1 {
-		t.Fatalf("resume: %v", err)
 	}
 }

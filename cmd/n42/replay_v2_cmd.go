@@ -85,8 +85,7 @@ var replayV2Command = &cli.Command{
 		&cli.Uint64Flag{Name: "bls-ramp-blocks", Usage: "Blocks over which the active pool ramps from one committee up to pool-size", Value: 1000000},
 		&cli.StringFlag{Name: "p1-genesis", Usage: "Profile-1 genesis JSON (n42Profile 1): re-derive every replayed block to the mixed production standard, profile 1, on this genesis; implies --tree qmdb and the committee evidence of its committeePool"},
 		&cli.StringFlag{Name: "p1-validator-keys", Usage: "JSON array of hex BLS secret keys of the p1 genesis's hotstuff.validators, in list order (header seals and CommitQCs)"},
-		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
-		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
+		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON; prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
 		&cli.BoolFlag{Name: "p1-prelude-inline", Usage: "profile 1 with --p1-prelude of a --funder-reserve genesis: pay the transfers at the start of the first source blocks instead of in prelude blocks, so that target and source heights agree; every run on the target needs the same flag"},
 		&cli.StringFlag{Name: "p1-funding", Usage: "profile 1: the funding file of replay-p1-genesis --funding-out; its payments start the source blocks it names, signed with --p1-prelude-funder-key; every run on the target needs the same file"},
 		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
@@ -129,7 +128,6 @@ func runReplayV2(cliCtx *cli.Context) error {
 		}
 		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
 		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
-		cfg.Profile1RepairOut = cliCtx.String("p1-repair-out")
 		deltaPaths := cliCtx.StringSlice("p1-prelude")
 		if p := cliCtx.String("p1-funding"); p != "" {
 			if len(deltaPaths) > 0 {
@@ -146,9 +144,9 @@ func runReplayV2(cliCtx *cli.Context) error {
 		cfg.Profile1PreludeDeltas, cfg.Profile1PreludeKey = deltas, key
 		cfg.Profile1PreludeInline = cliCtx.Bool("p1-prelude-inline")
 		cfg.Profile1TailBundle = cliCtx.String("p1-tail-bundle")
-	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-funding") != "" || cliCtx.String("p1-prelude-funder-key") != "" ||
+	} else if len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-funding") != "" || cliCtx.String("p1-prelude-funder-key") != "" ||
 		cliCtx.String("p1-tail-bundle") != "" {
-		return fmt.Errorf("--p1-repair-out, --p1-prelude, --p1-funding and --p1-tail-bundle need --p1-genesis")
+		return fmt.Errorf("--p1-prelude, --p1-funding and --p1-tail-bundle need --p1-genesis")
 	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}

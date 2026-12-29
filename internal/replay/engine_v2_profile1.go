@@ -149,9 +149,6 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 			txs = append(in[:len(in):len(in)], txs...)
 			funder = len(in)
 		}
-		if e.p1Repair != nil {
-			e.p1Repair.source = src.Number64().Uint64()
-		}
 		if srcHeader.MobileRegistryRoot != nil {
 			root := *srcHeader.MobileRegistryRoot
 			e.lastRegistryRoot = &root
