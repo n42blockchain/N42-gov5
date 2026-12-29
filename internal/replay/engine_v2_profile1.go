@@ -210,10 +210,15 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	}
 	exec := internal.ExecutedResultFor(cfg, number, root, receipts, gasFigure, internal.ExecutionRequestsHash(requests))
 
-	ce := e.resealer.BuildCE(number, blk.Hash(), h.ReceiptHash)
-	if err := rawdb.WriteConsensusEvidence(dstTx, number, ce); err != nil {
-		return nil, fmt.Errorf("write consensus evidence block %d: %w", number, err)
-	}
+	// The committee signature is as much work as the CommitQC's below and
+	// neither needs the other: they run side by side.
+	evidence := make(chan *rawdb.ConsensusEvidence, 1)
+	go func(hash, receiptRoot types.Hash) { evidence <- e.resealer.BuildCE(number, hash, receiptRoot) }(blk.Hash(), h.ReceiptHash)
+	defer func() { // an early return leaves no signer behind
+		if evidence != nil {
+			<-evidence
+		}
+	}()
 	if err := e.writeNewBlock(dstTx, blk, number); err != nil {
 		return nil, err
 	}
@@ -236,6 +241,11 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 		return nil, fmt.Errorf("write executed result block %d: %w", number, err)
 	}
 	e.p1LastQC = e.p1.Commit(h, exec)
+	ce := <-evidence
+	evidence = nil
+	if err := rawdb.WriteConsensusEvidence(dstTx, number, ce); err != nil {
+		return nil, fmt.Errorf("write consensus evidence block %d: %w", number, err)
+	}
 
 	// Observation against the source: the replayed receipts root in the
 	// source's encoding versus the source header's ReceiptHash. This is a
