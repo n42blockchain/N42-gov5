@@ -866,18 +866,22 @@ func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, t
 	}
 }
 
+var errStartupTreeMismatch = errors.New("QMDB startup tree roots differ")
+
 // PreloadMinerTree runs alongside the live reload during node construction.
 // Keep the builder private until Start has finished all repairs.
-func (bc *BlockChain) PreloadMinerTree(tx kv.Tx) error {
+func (bc *BlockChain) PreloadMinerTree() error {
 	bc.startupMiner = nil
-	rc := commitment.NewQMDBRootComputer()
-	rc.SetCold(tx)
-	defer rc.SetCold(nil)
-	if err := rc.ReloadForBuild(tx); err != nil {
-		return err
-	}
-	bc.startupMiner = rc
-	return nil
+	return bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		rc := commitment.NewQMDBRootComputer()
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
+		if err := rc.ReloadForBuild(tx); err != nil {
+			return err
+		}
+		bc.startupMiner = rc
+		return nil
+	})
 }
 
 // PrewarmMinerRootComputer reports whether a new builder was installed.
@@ -908,7 +912,7 @@ func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
 		return false, err
 	}
 	if live != nil && (rc.Root() != live.Root() || rc.NextSlot() != live.NextSlot()) {
-		return false, errors.New("QMDB startup tree roots differ")
+		return false, errStartupTreeMismatch
 	}
 	rc.EnableUndoRecording()
 	bc.noteMinerLoaded(rc, tx)
@@ -1040,8 +1044,14 @@ func (bc *BlockChain) Start() error {
 			_, err := bc.prewarmMinerRootComputer(tx)
 			return err
 		})
+		if bc.ctx.Err() != nil {
+			return bc.ctx.Err()
+		}
+		if errors.Is(err, errStartupTreeMismatch) {
+			return err
+		}
 		if err != nil {
-			return fmt.Errorf("pre-warm QMDB builder tree: %w", err)
+			log.Warn("QMDB builder pre-warm failed; first build will load the tree", "err", err)
 		}
 	}
 	// After every startup repair: alignCanonicalToAppliedOnStartup can pull

@@ -34,7 +34,7 @@ func TestQMDBStartupBuilderView(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		bc := &BlockChain{ChainDB: c.db, ctx: context.Background()}
 		bc.SetQMDBRootComputer(c.rc)
-		if err := c.db.View(bc.ctx, bc.PreloadMinerTree); err != nil {
+		if err := bc.PreloadMinerTree(); err != nil {
 			t.Fatal(err)
 		}
 		staged := bc.startupMiner
@@ -79,7 +79,7 @@ func TestQMDBStartupRootMismatch(t *testing.T) {
 	c := newHistProofChain(t, 1, 4)
 	bc := &BlockChain{ChainDB: c.db, ctx: context.Background()}
 	bc.SetQMDBRootComputer(commitment.NewQMDBRootComputer())
-	if err := c.db.View(bc.ctx, bc.PreloadMinerTree); err != nil {
+	if err := bc.PreloadMinerTree(); err != nil {
 		t.Fatal(err)
 	}
 	err := c.db.View(bc.ctx, func(tx kv.Tx) error { _, err := bc.prewarmMinerRootComputer(tx); return err })
