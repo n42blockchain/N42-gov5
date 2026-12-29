@@ -872,6 +872,8 @@ var errStartupTreeMismatch = errors.New("QMDB startup tree roots differ")
 // Keep the builder private until Start has finished all repairs.
 func (bc *BlockChain) PreloadMinerTree() error {
 	bc.startupMiner = nil
+	bc.startupMinerLoad = 0
+	start := time.Now()
 	return bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
 		rc := commitment.NewQMDBRootComputer()
 		rc.SetCold(tx)
@@ -880,6 +882,7 @@ func (bc *BlockChain) PreloadMinerTree() error {
 			return err
 		}
 		bc.startupMiner = rc
+		bc.startupMinerLoad = time.Since(start)
 		return nil
 	})
 }
@@ -899,6 +902,7 @@ func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
 	if bc.minerRC != nil {
 		return false, nil // A build already owns the tree.
 	}
+	start := time.Now()
 	rc := bc.startupMiner
 	bc.startupMiner = nil
 	// An unwind can remove slots. Trust no part of a changed index.
@@ -917,6 +921,7 @@ func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
 	rc.EnableUndoRecording()
 	bc.noteMinerLoaded(rc, tx)
 	bc.setMinerTree(rc)
+	log.Info("QMDB builder pre-warmed", "elapsed", bc.startupMinerLoad+time.Since(start), "reused", !rc.IndexRebuilt())
 	return true, nil
 }
 
