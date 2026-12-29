@@ -86,7 +86,7 @@ func TestLeanGenesis(t *testing.T) {
 	late := strings.Replace(string(std), `"amsterdamTime": 0`, `"amsterdamTime": 4000000000`, 1)
 	require.NotEqual(t, string(std), late)
 	require.NoError(t, os.WriteFile(p("std.json"), []byte(late), 0o644))
-	args := []string{"--std", p("std.json"), "--source", src, "--source-to", "3",
+	args := []string{"--std", p("std.json"), "--source", src, "--source-to", "3", "--gaslimit", "60000000", // room for the 2,294 accounts in three blocks
 		"--prelude-funder-key", key, "--out", p("g.json"), "--keys", p("k.json"), "--funding-out", p("f.json")}
 	out, err := runGenesisTool(t, args...)
 	require.NoError(t, err, out)
