@@ -141,6 +141,11 @@ func (pr *ProofRetainer) ProofResult() (*account.AccProofResult, error) {
 		if !bytes.HasPrefix(pr.accHexKey, pe.hexKey) {
 			continue
 		}
+		// The root of the account's storage has the account's key too. It is part
+		// of the storage proofs; the account's own leaf names a storage root.
+		if len(pe.hexKey) == 2*length.Hash && len(pe.storageRootKey) == 0 {
+			continue
+		}
 		result.AccountProof = append(result.AccountProof, pe.proof.Bytes())
 		if bytes.Equal(pr.accHexKey, pe.storageRootKey) {
 			result.StorageHash = pe.storageRoot
