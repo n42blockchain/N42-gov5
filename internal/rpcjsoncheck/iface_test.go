@@ -152,8 +152,19 @@ func TestRPCRegistrationSitesArePinned(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
+			// Hidden caches and nested modules are outside this module.
+			if path != root {
+				if strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+					return filepath.SkipDir
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
 			switch d.Name() {
-			case ".git", "vendor", "node_modules", "testdata":
+			case "vendor", "node_modules", "testdata":
 				return filepath.SkipDir
 			}
 			return nil
