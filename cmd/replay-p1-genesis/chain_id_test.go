@@ -90,8 +90,8 @@ func TestCheckOutFiles(t *testing.T) {
 
 // The flag reaches the genesis, and each of the three key files is required.
 func TestChainIDFlag(t *testing.T) {
-	const std = "../../internal/testdata/profile1/standard_genesis.json"
-	dir := t.TempDir()
+	src, dir := leanTestSource(t), t.TempDir()
+	std := lateAmsterdam(t, filepath.Join(dir, "std.json"))
 	file := func(name, body string) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
@@ -115,7 +115,7 @@ func TestChainIDFlag(t *testing.T) {
 	out := filepath.Join(dir, "g.json")
 	run := func(leaveOut string) (string, error) {
 		args := []string{"--chain-id", "1210", "--std", std, "--out", out, "--keys", filepath.Join(dir, "k.json"),
-			"--prelude-threshold", "1", "--prelude-moved-out", filepath.Join(dir, "moved.json")}
+			"--source", src, "--source-to", "3", "--gaslimit", "60000000", "--funding-out", filepath.Join(dir, "f.json")}
 		for name, path := range flags {
 			if name != leaveOut {
 				args = append(args, "--"+name, path)

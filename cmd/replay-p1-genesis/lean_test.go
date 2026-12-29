@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -15,6 +18,11 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/replay"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
+	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 func leanBlock(n uint64, rewards map[types.Address]uint64, use ...types.Address) *sourceBlock {
@@ -75,17 +83,13 @@ func TestLeanAlloc(t *testing.T) {
 // The tool end to end: the alloc is the system contracts, the grant and the
 // funder with what it needs; the funding file is what the replay reads.
 func TestLeanGenesis(t *testing.T) {
-	src, dir := reserveTestSource(t), t.TempDir()
+	src, dir := leanTestSource(t), t.TempDir()
 	p := func(n string) string { return filepath.Join(dir, n) }
 	require.NoError(t, os.Mkdir(p(liveSecretsDir), 0o700)) // chain 94 takes keys from there only
 	key := filepath.Join(p(liveSecretsDir), "funder.key")
 	_, err := newFunderKey(key)
 	require.NoError(t, err)
-	std, err := os.ReadFile("../../internal/testdata/profile1/standard_genesis.json")
-	require.NoError(t, err)
-	late := strings.Replace(string(std), `"amsterdamTime": 0`, `"amsterdamTime": 4000000000`, 1)
-	require.NotEqual(t, string(std), late)
-	require.NoError(t, os.WriteFile(p("std.json"), []byte(late), 0o644))
+	lateAmsterdam(t, p("std.json"))
 	args := []string{"--std", p("std.json"), "--source", src, "--source-to", "3", "--gaslimit", "60000000", // room for the 2,294 accounts in three blocks
 		"--prelude-funder-key", key, "--out", p("g.json"), "--keys", p("k.json"), "--funding-out", p("f.json")}
 	out, err := runGenesisTool(t, args...)
@@ -112,8 +116,76 @@ func TestLeanGenesis(t *testing.T) {
 	}
 	require.Equal(t, replay.P1Payment{Block: 2, Address: types.Address{0xa1}, Wei: "6000000000000000000"}, at[types.Address{0xa1}])
 	require.Equal(t, replay.P1Payment{Block: 3, Address: types.Address{0xa2}, Wei: "10000000000000000000"}, at[types.Address{0xa2}])
+}
 
-	out, err = runGenesisTool(t, append(args, "--no-topups")...)
-	require.Error(t, err)
-	require.Contains(t, out, "no other funding flag")
+// lateAmsterdam writes the standard genesis with an amsterdamTime after the test source.
+func lateAmsterdam(t *testing.T, path string) string {
+	t.Helper()
+	std, err := os.ReadFile("../../internal/testdata/profile1/standard_genesis.json")
+	require.NoError(t, err)
+	late := strings.Replace(string(std), `"amsterdamTime": 0`, `"amsterdamTime": 4000000000`, 1)
+	require.NotEqual(t, string(std), late)
+	require.NoError(t, os.WriteFile(path, []byte(late), 0o644))
+	return path
+}
+
+func TestMain(m *testing.M) {
+	if os.Getenv("REPLAY_P1_GENESIS_AS_MAIN") == "1" {
+		os.Args = append([]string{"replay-p1-genesis"}, os.Args[1:]...)
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// leanTestSource writes a source chain datadir whose blocks 1..3 carry
+// body rewards: 0xa1 gets 1, 2, 3 wei-units, 0xa2 gets 10 in block 2.
+func leanTestSource(t *testing.T) string {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	dir := t.TempDir()
+	db, err := mdbx.NewMDBX(log.New()).Path(dir + "/chaindata").Label(kv.ChainDB).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(1 * datasize.GB).Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	unit := uint256.NewInt(1e18)
+	err = db.Update(context.Background(), func(tx kv.RwTx) error {
+		parent := types.Hash{}
+		for n := uint64(0); n <= 3; n++ {
+			h := &block.Header{ParentHash: parent, Number: uint256.NewInt(n), GasLimit: 30_000_000, Time: 100 + n,
+				Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(1)}
+			var rewards []*block.Reward
+			if n > 0 {
+				rewards = append(rewards, &block.Reward{Address: types.Address{0xa1}, Amount: new(uint256.Int).Mul(unit, uint256.NewInt(n))})
+			}
+			if n == 2 {
+				rewards = append(rewards, &block.Reward{Address: types.Address{0xa2}, Amount: new(uint256.Int).Mul(unit, uint256.NewInt(10))})
+			}
+			b := block.NewBlockFromReceipt(h, nil, nil, nil, rewards).(*block.Block)
+			if err := rawdb.WriteBlock(tx, b); err != nil {
+				return err
+			}
+			if err := rawdb.WriteCanonicalHash(tx, b.Hash(), n); err != nil {
+				return err
+			}
+			parent = b.Hash()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func runGenesisTool(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = append(os.Environ(), "REPLAY_P1_GENESIS_AS_MAIN=1")
+	b, err := cmd.CombinedOutput()
+	return string(b), err
 }

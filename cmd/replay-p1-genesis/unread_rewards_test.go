@@ -21,8 +21,8 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-// The sums refuse a source block whose rewards do not read.
-func TestSourceRewardsRefusesUnreadRewards(t *testing.T) {
+// The scan refuses a source block whose rewards do not read.
+func TestReadSourceRefusesUnreadRewards(t *testing.T) {
 	modules.N42Init()
 	previousCfg := kv.ChaindataTablesCfg
 	kv.ChaindataTablesCfg = modules.N42TableCfg
@@ -47,13 +47,22 @@ func TestSourceRewardsRefusesUnreadRewards(t *testing.T) {
 		}
 		return rawdb.WriteCanonicalHash(tx, blk.Hash(), 1)
 	})
-	if sums, n, first, err := sourceRewards(dir, 1, nil); err != nil || n != 1 || first[to] != 1 || sums[to] == nil || sums[to].Uint64() != 7 {
-		t.Fatalf("good record: %v, %d, %v", sums, n, err)
+	sum := uint64(0)
+	read := func() error {
+		return readSource(dir, 1, func(b *sourceBlock) error {
+			for _, r := range b.rewards {
+				sum += r.Amount.Uint64()
+			}
+			return nil
+		})
+	}
+	if err := read(); err != nil || sum != 7 {
+		t.Fatalf("good record: %d, %v", sum, err)
 	}
 	update(func(tx kv.RwTx) error {
 		return tx.Put(modules.BlockRewards, modules.BlockBodyKey(1, blk.Hash()), make([]byte, 41))
 	})
-	if _, _, _, err := sourceRewards(dir, 1, nil); !errors.Is(err, rawdb.ErrRecordLength) || !strings.Contains(err.Error(), "source block 1") {
+	if err := read(); !errors.Is(err, rawdb.ErrRecordLength) || !strings.Contains(err.Error(), "source block 1") {
 		t.Errorf("record of a wrong length: %v", err)
 	}
 }
