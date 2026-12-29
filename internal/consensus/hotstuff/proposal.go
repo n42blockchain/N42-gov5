@@ -1133,6 +1133,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// The commitment was already recorded (and made durable) by
 	// journalCommitVote above, which also prevents a re-attempt.
 
+	logU1VoteLeaves(view, pqc.BlockHash)
 	if err := e.emit(EngineOutput{
 		Type:   OutputSendToValidator,
 		Target: leader,

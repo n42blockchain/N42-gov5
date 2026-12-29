@@ -94,6 +94,6 @@ func (bc *BlockChain) syncU1Body(b *block.Block) error {
 	}
 	log.Info("PERF U1: block synced before the vote", "n", n, "hash", b.Hash().Hex(), "records", len(e.raws), "bytes", size,
 		"waitUs", time.Since(t0).Microseconds(), "ioUs", e.times.IO.Microseconds(), "batchBlocks", e.batchBlocks,
-		"count", u1BodiesSynced.Add(1), "tMs", time.Now().UnixMilli())
+		"count", u1BodiesSynced.Add(1), "tUs", time.Now().UnixMicro())
 	return nil
 }

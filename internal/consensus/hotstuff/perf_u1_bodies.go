@@ -30,7 +30,15 @@ func (e *ConsensusEngine) addOwnCommitVote(sig common.Signature) {
 
 func logU1VoteSynced(view ViewNumber, hash types.Hash) {
 	if perfU1Bodies {
-		log.Info("PERF U1: commit vote record synced", "view", view, "hash", hash.Hex(), "tMs", time.Now().UnixMilli())
+		log.Info("PERF U1: commit vote record synced", "view", view, "hash", hash.Hex(), "tUs", time.Now().UnixMicro())
+	}
+}
+
+// logU1VoteLeaves is called right before the commit vote is handed to the
+// network. The vote record may be older: a held vote is journalled early.
+func logU1VoteLeaves(view ViewNumber, hash types.Hash) {
+	if perfU1Bodies {
+		log.Info("PERF U1: commit vote leaves", "view", view, "hash", hash.Hex(), "tUs", time.Now().UnixMicro())
 	}
 }
 

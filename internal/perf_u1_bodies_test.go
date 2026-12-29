@@ -14,6 +14,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
 )
@@ -54,6 +55,8 @@ func TestPerfU1BodiesSyncsBeforeTheCheckPasses(t *testing.T) {
 	c.bc.ctx = ctx
 	c.bc.SetE1SourceForTest("http://127.0.0.1:1")
 	blk := c.child(gResult(c.g), c.hashes)
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
 
 	// No frame store: nothing can be synced, so no vote.
 	_, retry, err := c.bc.CheckDeferredBlock(blk)
