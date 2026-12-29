@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -179,17 +180,16 @@ func TestBodyCompactStageRunResumesPartialSegment(t *testing.T) {
 	defer f.Close()
 
 	freezeN := func(start, n int) {
-		for i := start; i < start+n; i++ {
-			data := &freezer.FreezeData{
-				Headers:    [][]byte{{}},
-				Bodies:     [][]byte{buildGethBodyBytes(t, block)},
-				Receipts:   [][]byte{{}},
-				Hashes:     [][]byte{make([]byte, 32)},
-				Difficulty: [][]byte{{}},
-			}
-			if err := f.Freeze(uint64(i), data); err != nil {
-				t.Fatalf("freeze %d: %v", i, err)
-			}
+		// Freeze syncs every table. Write each batch once, before its Run.
+		data := &freezer.FreezeData{
+			Headers:    make([][]byte, n),
+			Bodies:     slices.Repeat([][]byte{buildGethBodyBytes(t, block)}, n),
+			Receipts:   make([][]byte, n),
+			Hashes:     slices.Repeat([][]byte{make([]byte, 32)}, n),
+			Difficulty: make([][]byte, n),
+		}
+		if err := f.Freeze(uint64(start), data); err != nil {
+			t.Fatalf("freeze %d: %v", start, err)
 		}
 	}
 	freezeN(0, firstBatch)
