@@ -93,10 +93,11 @@ func SysCallContract(contract types.Address, data []byte, chainConfig params.Cha
 
 	blockHashes := NewBlockHashes(header, nil)
 	blockContext := NewEVMBlockContext(header, blockHashes.Get, engine, &chainConfig, author)
-	if chainConfig.IsGlamsterdam(header.Time) {
+	if chainConfig.IsGlamsterdam(header.Time) || chainConfig.IsProfile1() {
 		// Like the start-of-block system calls and geth's system-call
 		// mode, make no value transfer: the system address is then never
-		// touched and stays out of the EIP-7928 block access list.
+		// touched and stays out of the EIP-7928 block access list. Under
+		// Profile 1 that holds from block 0 (AM51).
 		transfer := blockContext.Transfer
 		blockContext.Transfer = func(db evmtypes.IntraBlockState, sender, recipient types.Address, amount *uint256.Int, bailout bool) {
 			if sender == state.SystemAddress {

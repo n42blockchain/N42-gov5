@@ -238,13 +238,14 @@ type parallelRun struct {
 //     account again;
 //   - without the storage net-change rule the state root includes every slot
 //     the block stored to, also one a failed or reverted transaction left
-//     unchanged, and the parallel path does not record those.
+//     unchanged, and the parallel path does not record those;
+//   - Profile 1 runs every block serial, before amsterdamTime too.
 func parallelRulesUnsupported(cfg *params.ChainConfig, h *block.Header) bool {
 	var num uint64
 	if h.Number != nil {
 		num = h.Number.Uint64()
 	}
-	return cfg.IsGlamsterdam(h.Time) || cfg.IsBAL(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+	return cfg.IsProfile1() || cfg.IsGlamsterdam(h.Time) || cfg.IsBAL(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
 }
 
 // ParallelFillSupported reports whether BuildParallel can run a block built on

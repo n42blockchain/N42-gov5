@@ -512,7 +512,8 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 		// newPayload and the pool.
 		// Amsterdam lifts the cap on the limit itself: the excess becomes the
 		// EIP-8037 state-gas reservoir (checked in transitionAmsterdam).
-		if st.evm.ChainRules().IsOsaka && !st.evm.ChainRules().IsGlamsterdam && st.msg.Gas() > fixedgas.MaxTxnGasLimit {
+		// Profile 1 has no cap before Amsterdam (AM51 rule 7).
+		if st.evm.ChainRules().IsOsaka && !st.evm.ChainRules().IsGlamsterdam && !st.evm.ChainConfig().IsProfile1() && st.msg.Gas() > fixedgas.MaxTxnGasLimit {
 			return fmt.Errorf("%w (cap: %d, tx: %d)", ErrGasLimitTooHigh, fixedgas.MaxTxnGasLimit, st.msg.Gas())
 		}
 		if st.evm.ChainRules().IsGlamsterdam && st.msg.Gas() > params.MaxTxTotalGasEIP8037 {
@@ -657,9 +658,10 @@ func (st *StateTransition) TransitionDb(refunds bool, gasBailout bool) (*Executi
 	}
 	st.gas -= gas
 
-	// EIP-7623: Floor data gas for Prague/Pectra
+	// EIP-7623: Floor data gas for Prague/Pectra. Profile 1 has none before
+	// Amsterdam (AM51 rule 11).
 	var floorDataGas uint64
-	if rules.IsPrague {
+	if rules.IsPrague && !st.evm.ChainConfig().IsProfile1() {
 		floorDataGas = vm2.FloorDataGas(st.data, rules.IsGlamsterdam)
 		if st.initialGas < floorDataGas {
 			return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.initialGas, floorDataGas)
