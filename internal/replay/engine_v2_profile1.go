@@ -138,14 +138,10 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	var srcHeader *block.Header
 	var txs []*transaction.Transaction
 	funder := 0 // leading funder transfers
-	if src == nil && e.p1PreludeBlock != nil {
-		txs = e.p1PreludeBlock
-		funder = len(txs)
-	}
 	if src != nil {
 		srcHeader = src.Header().(*block.Header)
 		txs = src.Transactions()
-		if in := e.p1Inline[src.Number64().Uint64()]; len(in) > 0 {
+		if in := e.p1Transfers[src.Number64().Uint64()]; len(in) > 0 {
 			txs = append(in[:len(in):len(in)], txs...)
 			funder = len(in)
 		}

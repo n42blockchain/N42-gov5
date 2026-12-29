@@ -24,43 +24,6 @@ func p1xEnvAmsterdamAt(t *testing.T, at uint64) *p1xEnv {
 	return env
 }
 
-// With --p1-prelude-inline the first run pays the rewards inside the first
-// source blocks: target and source heights agree, before amsterdamTime a
-// 21,000-gas transfer into a fresh account succeeds without a credit, and a
-// run stopped with transfers still to pay reaches the same head.
-func TestP1PreludeInline(t *testing.T) {
-	env := p1xEnvAmsterdamAt(t, 1<<40)
-	env.rewards.SourceTo = 12
-	env.rewards.Entries[env.src.r1].Wei = *p1xEth(3)
-	env.rewards.Entries[env.src.addrR3] = &P1DeltaEntry{Address: env.src.addrR3, Wei: *p1xEth(5), SourceBlock: 8}
-	// More transfers than block 1 takes, none due before block 6.
-	for i := byte(1); i <= 60; i++ {
-		a := types.Address{0xe4, i}
-		env.rewards.Entries[a] = &P1DeltaEntry{Address: a, Wei: *uint256.NewInt(7), SourceBlock: 6}
-	}
-	target := t.TempDir()
-	st, err := env.run(t, p1xRun{dst: target, to: 12, inline: true, gapMax: 1})
-	require.NoError(t, err)
-	require.Zero(t, st.TxFailed.Load())
-	require.EqualValues(t, 63, st.P1Diag.Get("prelude_txs"))
-	require.Zero(t, st.P1Diag.Get("prelude_blocks"))
-	require.Greater(t, st.P1Diag.Get("prelude_inline_blocks"), uint64(1))
-	require.Zero(t, st.P1Diag.Get("tx_status0"))
-	h := p1xReadHead(t, target)
-	require.EqualValues(t, 12, h.chainHead)
-	require.EqualValues(t, 12, h.fundedTo)
-	p1xAudit(t, target, env.g)
-
-	stopped := t.TempDir()
-	_, err = env.run(t, p1xRun{dst: stopped, to: 1, inline: true, batch: 1})
-	require.NoError(t, err)
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, stopped), to: 12})
-	require.ErrorContains(t, err, "--p1-prelude-inline")
-	_, err = env.run(t, p1xRun{dst: stopped, to: 12, inline: true})
-	require.NoError(t, err)
-	require.Equal(t, h.hash, p1xReadHead(t, stopped).hash)
-}
-
 func TestP1SourceDiff(t *testing.T) {
 	lg := func(b byte) *block.Log {
 		return &block.Log{Address: types.Address{b}, Topics: []types.Hash{{b}}, Data: []byte{b}}

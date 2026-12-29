@@ -102,19 +102,10 @@ type ConfigV2 struct {
 	// (historic APoS rewards) in its profile-1 block and lists them in the
 	// body, after the dev block reward. Off: they are dropped.
 	Profile1SourceRewards bool
-	// Profile1PreludeDeltas and Profile1PreludeKey, when the key is set, put
-	// prelude blocks between the genesis and the first source block
-	// (engine_v2_p1prelude.go): signed transfers from the funder key credit
-	// every delta address with its summed delta. The key is secret.
-	Profile1PreludeDeltas []*P1AllocDelta
-	Profile1PreludeKey    *ecdsa.PrivateKey
-	// Profile1Funding, with the key, is every payment of the replay with its
-	// block (--p1-funding); it takes the place of the deltas.
-	Profile1Funding *P1Funding
-	// Profile1PreludeInline pays them at the start of the earliest source
-	// blocks with room instead; prelude blocks take only what would come
-	// too late there.
-	Profile1PreludeInline bool
+	// Profile1Funding holds every payment of the replay with its block
+	// (--p1-funding), signed with Profile1FunderKey, which is secret.
+	Profile1Funding   *P1Funding
+	Profile1FunderKey *ecdsa.PrivateKey
 	// Profile1TailBundle, when set, writes the snapshot bundle of the
 	// replayed head H into this directory once the run has committed its
 	// range (engine_v2_p1tail.go): one empty tail block H+1 is appended and

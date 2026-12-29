@@ -4,7 +4,7 @@
 package replay
 
 // The small synthetic profile-1 chain the replay tests run on, and the tests
-// of where the funder's transfers go (engine_v2_p1place.go).
+// of the funder's transfers (engine_v2_p1funding.go).
 
 import (
 	"context"
@@ -32,7 +32,9 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls"
 	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus/misc"
+	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -223,7 +225,7 @@ type p1xEnv struct {
 	g       *conf.Genesis
 	sks     []blscommon.SecretKey
 	funder  *ecdsa.PrivateKey
-	rewards *P1AllocDelta // rewards of source 1..6, SourceTo 6
+	funding *P1Funding // the rewards of source 1..6, paid in block 1
 }
 
 func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
@@ -245,11 +247,11 @@ func p1xNewEnvFull(t *testing.T, reserve *uint256.Int, full int) *p1xEnv {
 	src := p1xBuildSource(t, 0x6b062500, full)
 	g := p1xGenesis(t, sks, crypto.PubkeyToAddress(funder.PublicKey), reserve,
 		map[types.Address]*uint256.Int{src.addrA: p1xEth(100), src.addrB: p1xEth(100)})
-	rw := NewP1AllocDelta()
-	rw.SourceTo = 6
-	rw.Entries[src.r1] = &P1DeltaEntry{Address: src.r1, Wei: *p1xEth(2)}
-	rw.Entries[src.r2] = &P1DeltaEntry{Address: src.r2, Wei: *p1xEth(3)}
-	return &p1xEnv{src: src, g: g, sks: sks, funder: funder, rewards: rw}
+	intrinsic, err := internal.IntrinsicGas(nil, nil, nil, false, true, true, true, true, true, true, false)
+	require.NoError(t, err)
+	f := &P1Funding{Version: P1FundingVersion, SourceTo: 6, GasPerTx: intrinsic + vm2.NewAccountStateGas, MaxFee: "2000000000",
+		Payments: []P1Payment{{Block: 1, Address: src.r1, Wei: p1xEth(2).Dec()}, {Block: 1, Address: src.r2, Wei: p1xEth(3).Dec()}}}
+	return &p1xEnv{src: src, g: g, sks: sks, funder: funder, funding: f}
 }
 
 type p1xRun struct {
@@ -266,8 +268,7 @@ type p1xRun struct {
 	witness    bool   // --block-witness
 
 	sourceRewards bool       // --p1-source-rewards
-	inline        bool       // --p1-prelude-inline
-	funding       *P1Funding // --p1-funding
+	funding       *P1Funding // --p1-funding, the environment's when nil
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -288,16 +289,14 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 		cfg.Profile1Genesis = r.g
 	}
 	cfg.Profile1Keys = env.sks
-	cfg.Profile1PreludeDeltas = []*P1AllocDelta{env.rewards}
-	cfg.Profile1PreludeKey = env.funder
-	if cfg.Profile1Funding = r.funding; r.funding != nil {
-		cfg.Profile1PreludeDeltas = nil
+	cfg.Profile1Funding, cfg.Profile1FunderKey = env.funding, env.funder
+	if r.funding != nil {
+		cfg.Profile1Funding = r.funding
 	}
 	cfg.AutoTopup = r.autoTopup
 	cfg.Profile1TailBundle = r.tailBundle
 	cfg.WriteBlockWitness = r.witness
 	cfg.Profile1SourceRewards = r.sourceRewards
-	cfg.Profile1PreludeInline = r.inline
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
@@ -417,31 +416,6 @@ func p1xCopy(t *testing.T, from string) string {
 	return to
 }
 
-func TestP1FundedToAndDigest(t *testing.T) {
-	a, b := NewP1AllocDelta(), NewP1AllocDelta()
-	f, err := P1PreludeFundedTo(a, b)
-	require.NoError(t, err)
-	require.Zero(t, f)
-	b.SourceTo = 9
-	f, err = P1PreludeFundedTo(a, b)
-	require.NoError(t, err)
-	require.EqualValues(t, 9, f)
-	a.SourceTo = 8
-	_, err = P1PreludeFundedTo(a, b)
-	require.Error(t, err)
-
-	tr := []P1PreludeTransfer{{To: types.Address{1}, Wei: *uint256.NewInt(5)}}
-	fee := uint256.NewInt(14)
-	in := []P1InlineBlock{{Source: 7, Transfers: 1}}
-	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in)
-	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr, in))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr, in))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil, in))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, nil))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, []P1InlineBlock{{Source: 8, Transfers: 1}}))
-}
-
 // TestP1FeeBound: the bound is never below the base fee of a source block,
 // whatever the blocks before it and the gap blocks between used, and a block
 // whose base fee might exceed the fee cap takes no transfer.
@@ -455,7 +429,7 @@ func TestP1FeeBound(t *testing.T) {
 	rnd := rand.New(rand.NewSource(1))
 	for run := 0; run < 500; run++ {
 		start := uint256.NewInt(uint64(1 + rnd.Intn(2_000_000)))
-		b, err := newP1FeeBound(cfg, start)
+		b, err := newP1FeeBound(cfg, start, 21_000)
 		require.NoError(t, err)
 		// fee is the base fee of the block to come; carried is the gas of
 		// its parent, which only the block after it sees.
@@ -479,13 +453,13 @@ func TestP1FeeBound(t *testing.T) {
 	}
 
 	start := uint256.NewInt(1_000_000_000)
-	maxFee := P1PreludeMaxFee(start)
+	maxFee := p1FunderMaxFee(start)
 	full := []*transaction.Transaction{transaction.NewTx(&transaction.LegacyTx{Gas: p1xGasLimit})}
-	b, err := newP1FeeBound(cfg, start)
+	b, err := newP1FeeBound(cfg, start, 21_000)
 	require.NoError(t, err)
 	n, err := b.room(nil, maxFee)
 	require.NoError(t, err)
-	require.Equal(t, P1PreludeTxsPerBlock(p1xGasLimit, P1PreludeGasPerTx()), n)
+	require.Equal(t, p1xGasLimit/2/21_000, n)
 	for i := 0; i < 8; i++ {
 		n, err = b.room(full, maxFee)
 		require.NoError(t, err)
@@ -511,34 +485,6 @@ func TestP1FeeBound(t *testing.T) {
 	n, err = b.room(nil, maxFee)
 	require.NoError(t, err)
 	require.Zero(t, n)
-}
-
-func TestP1PlaceTransfers(t *testing.T) {
-	caps := map[uint64]int{11: 0, 12: 2, 13: 1, 14: 73}
-	reads := 0
-	capOf := func(n uint64) (int, error) { reads++; return caps[n], nil }
-	place := func(due ...uint64) (int, []P1InlineBlock) {
-		reads = 0
-		lead, in, err := p1PlaceTransfers(due, 10, 14, capOf)
-		require.NoError(t, err)
-		return lead, in
-	}
-	lead, in := place()
-	require.Zero(t, lead)
-	require.Empty(t, in)
-	// Everything fits, as early as possible; later blocks are not read.
-	lead, in = place(12, 13, 14)
-	require.Zero(t, lead)
-	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
-	require.Equal(t, 3, reads)
-	// Block 11 has no room: what is due there spills.
-	lead, in = place(11, 12, 12, 14)
-	require.Equal(t, 1, lead)
-	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
-	// Four due by 12 with room for two: two spill, the rest is on time.
-	lead, in = place(12, 12, 12, 12, 13)
-	require.Equal(t, 2, lead)
-	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
 }
 
 // A funded target replays nothing past the block its funder pays rewards to,

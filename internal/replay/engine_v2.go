@@ -102,16 +102,13 @@ type EngineV2 struct {
 	p1Dropped     map[types.Address]struct{}
 	p1Unfunded    map[types.Address]struct{}
 	p1Diffs       uint64 // outcomes that differ from the source receipt
-	// p1PreludeBlock holds the funder transfers of the prelude block being
-	// built (engine_v2_p1prelude.go); nil outside the prelude.
-	p1PreludeBlock []*transaction.Transaction
-	// p1Inline holds the funder transfers at the start of
-	// the replayed source blocks (source block -> transfers); p1Funder is
-	// how many leading transactions of the block being written are funder
-	// transfers (all of a prelude block).
-	p1Inline         map[uint64][]*transaction.Transaction
-	p1Funder         int
-	p1PreludeChecked bool
+	// p1Transfers holds the funder transfers at the start of the replayed
+	// source blocks (p1Fund); p1Funder is how many leading transactions of
+	// the block being written are funder transfers.
+	p1Transfers map[uint64][]*transaction.Transaction
+	p1Funder    int
+	p1Funded    bool
+
 	// lastRegistryRoot is the most recent source MobileRegistryRoot seen, the
 	// value a target header carries when the target config puts the root in
 	// the header and the source block (or a synthetic gap block) has none.
@@ -885,11 +882,8 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				if parentHash, err = rawdb.ReadCanonicalHash(dstTx, 0); err != nil {
 					return err
 				}
-				// A fresh target: the prelude blocks come first.
-				if parentHash, newBlockNum, err = e.p1Prelude(ctx, dstTx, histAgg, qmdbRC, genesisHeader.BaseFee, parentHash); err != nil {
-					return err
-				}
-			} else if err := e.p1PreludeCheckResume(ctx, dstTx, genesisHeader.BaseFee); err != nil {
+			}
+			if err := e.p1Fund(dstTx, newBlockNum == 1); err != nil {
 				return err
 			}
 		}
@@ -1642,9 +1636,9 @@ func (e *EngineV2) replayTxs(
 	for i, tx := range txs {
 		// Funder transfers are not source transactions: no outcome
 		// diagnostics, no source counters.
-		prelude := i < e.p1Funder
-		p1 := e.profile1() && !prelude
-		if !prelude {
+		funder := i < e.p1Funder
+		p1 := e.profile1() && !funder
+		if !funder {
 			e.stats.TxTotal.Add(1)
 		}
 
@@ -1727,7 +1721,7 @@ func (e *EngineV2) replayTxs(
 		}
 		replayed = append(replayed, tx)
 		receipts = append(receipts, receipt)
-		if !prelude {
+		if !funder {
 			e.stats.TxReplayed.Add(1)
 		}
 	}

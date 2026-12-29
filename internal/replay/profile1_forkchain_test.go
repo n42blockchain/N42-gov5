@@ -233,10 +233,9 @@ func fcBuild(t *testing.T, name, desc string, times map[string]uint64) {
 	}))
 	db.Close()
 
-	env := &p1xEnv{src: &p1xSource{dir: src}, g: g, sks: sks, funder: funder, rewards: NewP1AllocDelta()}
-	env.rewards.SourceTo = fcLast
+	env := &p1xEnv{src: &p1xSource{dir: src}, g: g, sks: sks, funder: funder, funding: &P1Funding{Version: P1FundingVersion, SourceTo: fcLast, GasPerTx: params.TxGas, MaxFee: "2000000000"}}
 	target := t.TempDir()
-	st, err := env.run(t, p1xRun{dst: target, to: fcLast, inline: true})
+	st, err := env.run(t, p1xRun{dst: target, to: fcLast})
 	require.NoError(t, err)
 	require.Zero(t, st.TxSkipped.Load())
 	p1xAudit(t, target, g)

@@ -85,10 +85,8 @@ var replayV2Command = &cli.Command{
 		&cli.Uint64Flag{Name: "bls-ramp-blocks", Usage: "Blocks over which the active pool ramps from one committee up to pool-size", Value: 1000000},
 		&cli.StringFlag{Name: "p1-genesis", Usage: "Profile-1 genesis JSON (n42Profile 1): re-derive every replayed block to the mixed production standard, profile 1, on this genesis; implies --tree qmdb and the committee evidence of its committeePool"},
 		&cli.StringFlag{Name: "p1-validator-keys", Usage: "JSON array of hex BLS secret keys of the p1 genesis's hotstuff.validators, in list order (header seals and CommitQCs)"},
-		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON; prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
-		&cli.BoolFlag{Name: "p1-prelude-inline", Usage: "profile 1 with --p1-prelude of a --funder-reserve genesis: pay the transfers at the start of the first source blocks instead of in prelude blocks, so that target and source heights agree; every run on the target needs the same flag"},
 		&cli.StringFlag{Name: "p1-funding", Usage: "profile 1: the funding file of replay-p1-genesis --funding-out; its payments start the source blocks it names, signed with --p1-prelude-funder-key; every run on the target needs the same file"},
-		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
+		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the funder (replay-p1-genesis --prelude-funder-key)"},
 		&cli.BoolFlag{Name: "block-witness", Usage: "Write each block's execution witness (state-read stream) to the BlockWitness table; off by default (about half of a replayed target's size; only the archive tools n42-ancient/n42-ancient-seal read it)", Value: false},
 		&cli.StringFlag{Name: "p1-tail-bundle", Usage: "profile 1: once the range is replayed and committed (head H), append one empty tail block H+1 (a gap block on the next slot, sealed and committed by the replay keys at view H+1) and write the snapshot bundle of pivot H, anchored by QC(H+1), into this directory (must hold no bundle files); the target head becomes H+1 and the tail marker (QMDBMeta p1_tail) makes the target final for this tool: any later run that would append a block (a higher --to) is refused, and --p1-tail-bundle with an empty directory re-exports the same bundle without signing (also the retry after a failed export); the keys have signed view H+1 (vote floor >= H+1; a node started from the bundle enforces VAT(H+2))"},
 		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
@@ -128,25 +126,13 @@ func runReplayV2(cliCtx *cli.Context) error {
 		}
 		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
 		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
-		deltaPaths := cliCtx.StringSlice("p1-prelude")
-		if p := cliCtx.String("p1-funding"); p != "" {
-			if len(deltaPaths) > 0 {
-				return errors.New("--p1-funding holds every payment: no --p1-prelude")
-			}
-			if cfg.Profile1Funding, err = replay.ReadP1Funding(p); err != nil {
-				return err
-			}
-		}
-		deltas, key, err := loadReplayProfile1Prelude(deltaPaths, cfg.Profile1Funding != nil, cliCtx.String("p1-prelude-funder-key"))
-		if err != nil {
+		if cfg.Profile1Funding, cfg.Profile1FunderKey, err = loadReplayProfile1Funding(cliCtx.String("p1-funding"), cliCtx.String("p1-prelude-funder-key")); err != nil {
 			return err
 		}
-		cfg.Profile1PreludeDeltas, cfg.Profile1PreludeKey = deltas, key
-		cfg.Profile1PreludeInline = cliCtx.Bool("p1-prelude-inline")
 		cfg.Profile1TailBundle = cliCtx.String("p1-tail-bundle")
-	} else if len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-funding") != "" || cliCtx.String("p1-prelude-funder-key") != "" ||
+	} else if cliCtx.String("p1-funding") != "" || cliCtx.String("p1-prelude-funder-key") != "" ||
 		cliCtx.String("p1-tail-bundle") != "" {
-		return fmt.Errorf("--p1-prelude, --p1-funding and --p1-tail-bundle need --p1-genesis")
+		return fmt.Errorf("--p1-funding, --p1-prelude-funder-key and --p1-tail-bundle need --p1-genesis")
 	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
@@ -366,28 +352,22 @@ func loadReplayProfile1Genesis(path string) (*conf.Genesis, error) {
 	return g, nil
 }
 
-// loadReplayProfile1Prelude reads the prelude deltas and the funder key of
-// replay-v2 --p1-prelude. Payments (deltas or a funding file) and the key go
-// together. Errors never quote
-// key material.
-func loadReplayProfile1Prelude(deltaPaths []string, funding bool, keyPath string) ([]*replay.P1AllocDelta, *ecdsa.PrivateKey, error) {
-	if len(deltaPaths) == 0 && !funding && keyPath == "" {
+// loadReplayProfile1Funding reads the funding file and the funder key, which
+// go together. Errors never quote key material.
+func loadReplayProfile1Funding(path, keyPath string) (*replay.P1Funding, *ecdsa.PrivateKey, error) {
+	if path == "" && keyPath == "" {
 		return nil, nil, nil
 	}
-	if len(deltaPaths) == 0 && !funding || keyPath == "" {
-		return nil, nil, errors.New("--p1-prelude or --p1-funding and --p1-prelude-funder-key go together")
+	if path == "" || keyPath == "" {
+		return nil, nil, errors.New("--p1-funding and --p1-prelude-funder-key go together")
+	}
+	f, err := replay.ReadP1Funding(path)
+	if err != nil {
+		return nil, nil, err
 	}
 	key, err := crypto.LoadECDSA(keyPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("--p1-prelude-funder-key %s: not a 64-hex secp256k1 key", keyPath)
 	}
-	deltas := make([]*replay.P1AllocDelta, 0, len(deltaPaths))
-	for _, p := range deltaPaths {
-		d, err := replay.ReadP1AllocDelta(p)
-		if err != nil {
-			return nil, nil, fmt.Errorf("--p1-prelude: %w", err)
-		}
-		deltas = append(deltas, d)
-	}
-	return deltas, key, nil
+	return f, key, nil
 }
