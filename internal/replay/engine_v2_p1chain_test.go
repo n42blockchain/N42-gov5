@@ -262,7 +262,6 @@ type p1xRun struct {
 	batch      int
 	progress   func(current, total uint64, bps float64)
 	ctx        context.Context
-	gapMax     uint64 // overrides the gap cap when non-zero
 	autoTopup  bool
 	tailBundle string // --p1-tail-bundle
 	witness    bool   // --block-witness
@@ -300,9 +299,6 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
-	if r.gapMax > 0 {
-		cfg.GapMaxBlocks = r.gapMax
-	}
 	e, err := NewEngineV2(cfg)
 	if err != nil {
 		return nil, err
@@ -501,9 +497,15 @@ func TestP1RangeAndRulesAreKept(t *testing.T) {
 	require.ErrorContains(t, err, "goes past it")
 	_, err = env.run(t, p1xRun{dst: dst, from: 6, to: 6})
 	require.ErrorContains(t, err, "skips source blocks")
-	_, err = env.run(t, p1xRun{dst: dst, to: 6, gapMax: 7})
+	_, err = env.run(t, p1xRun{dst: dst, to: 6, sourceRewards: true})
 	require.ErrorContains(t, err, "rules differ")
 	_, err = env.run(t, p1xRun{dst: dst, to: 6})
 	require.NoError(t, err)
 	require.EqualValues(t, 6, p1xReadHead(t, dst).srcHeight)
+
+	// A source block that isn't there stops the replay: heights would shift.
+	f := *env.funding
+	f.SourceTo = 13
+	_, err = env.run(t, p1xRun{dst: t.TempDir(), to: 13, funding: &f})
+	require.ErrorContains(t, err, "source block 13 missing")
 }

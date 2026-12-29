@@ -279,10 +279,6 @@ type P1Rules struct {
 	// config the run executes under.
 	ChainConfigDigest types.Hash `json:"chainConfigDigest"`
 	SourceRewards     bool       `json:"sourceRewards"`
-	FillGaps          bool       `json:"fillGaps"`
-	GapPeriod         uint64     `json:"gapPeriod"`
-	GapTolerance      uint64     `json:"gapTolerance"`
-	GapMaxBlocks      uint64     `json:"gapMaxBlocks"`
 }
 
 // p1ConfigDigest is the Keccak of the JSON of v.
@@ -296,8 +292,7 @@ func p1ConfigDigest(v any) (types.Hash, error) {
 
 // p1Rules returns this run's rules.
 func (e *EngineV2) p1Rules() (P1Rules, error) {
-	r := P1Rules{SourceRewards: e.cfg.Profile1SourceRewards,
-		FillGaps: e.cfg.FillGaps, GapPeriod: e.cfg.GapPeriod, GapTolerance: e.cfg.GapTolerance, GapMaxBlocks: e.cfg.GapMaxBlocks}
+	r := P1Rules{SourceRewards: e.cfg.Profile1SourceRewards}
 	var err error
 	r.ChainConfigDigest, err = p1ConfigDigest(e.cfg.ChainConfig)
 	return r, err
@@ -334,7 +329,7 @@ func (e *EngineV2) p1CheckTargetRules(tx kv.Tx) error {
 		return err
 	}
 	if have != want {
-		return fmt.Errorf("the run's rules differ from the ones the target was built with (same --p1-genesis, --p1-source-rewards and gap flags needed): run %+v, recorded %+v", have, want)
+		return fmt.Errorf("the run's rules differ from the ones the target was built with (same --p1-genesis and --p1-source-rewards needed): run %+v, recorded %+v", have, want)
 	}
 	return nil
 }
@@ -367,7 +362,8 @@ func (b *P1RoomBound) MaxFee() *uint256.Int { return b.maxFee }
 // p1FeeBound is an upper bound of the base fee along the replayed source
 // blocks. A block's base fee follows from the gas used before its parent
 // (deferred execution), or before the block itself when a gap block lies
-// between; gap blocks only lower it. So the bound keeps both cases.
+// between. A replay has no gap blocks any more; the bound keeps both cases,
+// since the placement of the payments, and so every block, follows from it.
 type p1FeeBound struct {
 	cfg       *params.ChainConfig
 	prev, cur *uint256.Int

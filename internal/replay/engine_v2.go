@@ -87,11 +87,10 @@ type EngineV2 struct {
 	leafJournal   *LeafJournal                 // per-block leaf changes for tree building
 	resealer      *BLSResealer                 // BLS mobile-voter re-seal (nil = disabled)
 
-	// Profile-1 re-derivation (cfg.Profile1Genesis): the sealer, the CommitQC
-	// of the last replayed block and the source time of the last source block.
-	p1        *P1Sealer
-	p1LastQC  *hotstuff.QuorumCertificate
-	p1SrcTime uint64
+	// Profile-1 re-derivation (cfg.Profile1Genesis): the sealer and the
+	// CommitQC of the last replayed block.
+	p1       *P1Sealer
+	p1LastQC *hotstuff.QuorumCertificate
 	// p1Unmarked: the target can't have the replay mark (p1Flush warned).
 	p1Unmarked bool
 	// Profile-1 outcome diagnostics (engine_v2_p1diag.go): the source
@@ -871,8 +870,6 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 			if err := e.p1Init(dstTx); err != nil {
 				return err
 			}
-			// Gap fill compares source times; target times are slot times.
-			prevTime = e.p1SrcTime
 			genesisHeader := rawdb.ReadHeaderByNumber(dstTx, 0)
 			if genesisHeader == nil {
 				return fmt.Errorf("replay profile 1: target has no genesis header")
@@ -902,6 +899,10 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 		return e.srcDB.View(ctx, func(srcTx kv.Tx) error {
 			for num := from; num <= to; num++ {
 				srcBlk, readErr := rawdb.ReadBlockByNumber(srcTx, num)
+				if (readErr != nil || srcBlk == nil) && e.profile1() {
+					// Every later height would be off by one.
+					return fmt.Errorf("source block %d missing: %v", num, readErr)
+				}
 				if readErr != nil || srcBlk == nil {
 					e.stats.BlocksMissing.Add(1)
 					continue
@@ -911,16 +912,6 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				srcTime := srcHeader.Time
 
 				if e.profile1() {
-					if e.cfg.FillGaps && prevTime > 0 {
-						for _, gapTime := range CalcGapBlockTimesCapped(prevTime, srcTime, e.cfg.GapPeriod, e.cfg.GapTolerance, e.cfg.GapMaxBlocks) {
-							gb, err := e.p1Block(dstTx, histAgg, qmdbRC, newBlockNum, parentHash, nil, gapTime)
-							if err != nil {
-								return err
-							}
-							parentHash = gb.Hash()
-							newBlockNum++
-						}
-					}
 					e.p1SrcReceipts = nil
 					if len(srcBlk.Transactions()) > 0 {
 						e.p1SrcReceipts = rawdb.ReadRawReceipts(srcTx, num)
@@ -930,7 +921,6 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 						return err
 					}
 					parentHash = nb.Hash()
-					prevTime, e.p1SrcTime = srcTime, srcTime
 					newBlockNum++
 					continue
 				}

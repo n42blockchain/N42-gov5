@@ -34,16 +34,12 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
-// p1SrcTimeKey (QMDBMeta) holds the source time of the last replayed source
-// block: the gap-fill reference, since profile-1 target times are slot times.
-var p1SrcTimeKey = []byte("replay_p1_src_time")
-
 // profile1 reports whether the replay re-derives blocks to profile 1.
 func (e *EngineV2) profile1() bool { return e.cfg.Profile1Genesis != nil }
 
 // p1Init builds the sealer once the target genesis exists and, when the
 // target already holds replayed blocks, restores the carried state from the
-// head: its executed result, its CommitQC and the source time.
+// head: its executed result and its CommitQC.
 func (e *EngineV2) p1Init(tx kv.Tx) error {
 	if e.p1 != nil {
 		return nil
@@ -76,9 +72,6 @@ func (e *EngineV2) p1Init(tx kv.Tx) error {
 		qc := st.LastCommittedQC
 		s.Resume(exec, &qc)
 		e.p1LastQC = &qc
-		if v, _ := tx.GetOne(modules.QMDBMeta, p1SrcTimeKey); len(v) >= 8 {
-			e.p1SrcTime = binary.BigEndian.Uint64(v)
-		}
 	}
 	e.p1 = s
 	return nil
@@ -86,7 +79,7 @@ func (e *EngineV2) p1Init(tx kv.Tx) error {
 
 // p1Flush persists, with the batch, what a restarted replay and a live
 // validator continue from: the consensus state locked on the head's CommitQC,
-// with the mark that a replay wrote it, and the last source time.
+// with the mark that a replay wrote it.
 func (e *EngineV2) p1Flush(tx kv.RwTx) error {
 	if e.p1LastQC == nil {
 		return nil
@@ -100,9 +93,7 @@ func (e *EngineV2) p1Flush(tx kv.RwTx) error {
 		e.p1Unmarked = true
 		log.Warn("Replay v2: the consensus record that was here has no replay mark, or a member used it; the output is not marked either, and no validator can start on its head with --consensus.first-start-head. For that, replay into a new directory")
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], e.p1SrcTime)
-	return tx.Put(modules.QMDBMeta, p1SrcTimeKey, b[:])
+	return nil
 }
 
 // p1Rewards pays the hotstuff dev block reward as Finalize does on a
@@ -124,8 +115,8 @@ func p1Rewards(cfg *params.ChainConfig, ibs *state.IntraBlockState, coinbase typ
 	return rewards
 }
 
-// p1Block replays one block as profile 1: src is the source block (nil for a
-// gap block), srcTime its source time. It writes the block, its receipts,
+// p1Block replays one block as profile 1: src is the source block (nil for the
+// tail block), srcTime its source time. It writes the block, its receipts,
 // committee evidence and executed result, and returns the block.
 func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
 	number uint64, parentHash types.Hash, src *block.Block, srcTime uint64) (*block.Block, error) {

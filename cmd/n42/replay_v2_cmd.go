@@ -56,7 +56,7 @@ var replayV2Command = &cli.Command{
 		&cli.BoolFlag{Name: "jmt", Usage: "Enable JMT state commitment", Value: true},
 		&cli.BoolFlag{Name: "lthash", Usage: "Enable LtHash digest", Value: true},
 		&cli.BoolFlag{Name: "no-gc", Usage: "Disable JMT GC (full history)", Value: true},
-		&cli.BoolFlag{Name: "fill-gaps", Usage: "Fill timeline gaps with empty blocks", Value: true},
+		&cli.BoolFlag{Name: "fill-gaps", Usage: "Fill timeline gaps with empty blocks; without effect on a profile-1 replay, whose blocks have the numbers of the source", Value: true},
 		&cli.Uint64Flag{Name: "gap-period", Usage: "Gap fill period (seconds)", Value: 8},
 		&cli.Uint64Flag{Name: "gap-tolerance", Usage: "Gap fill tolerance (seconds)", Value: 15},
 		&cli.Uint64Flag{Name: "gap-max", Usage: "Cap synthetic empty blocks per gap (0=unlimited); guards OOM on a huge startup/outage gap", Value: 10000},
