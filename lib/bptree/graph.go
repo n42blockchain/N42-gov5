@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 )
 
 var palette = []string{"#FDF3D0", "#DCE8FA", "#D9E7D6", "#F1CFCD", "#F5F5F5", "#E1D5E7", "#FFE6CC", "white"}
@@ -61,7 +62,8 @@ func (g *Node23Graph) saveDot(filename string, debug bool) {
 
 	for _, n := range g.node.walkNodesPostOrder() {
 		left, down, right := nodeSlotLabels(n)
-		nodeID := nodeLabel(n, debug)
+		// Graphviz treats angle brackets as record ports.
+		nodeID := strings.ReplaceAll(nodeLabel(n, debug), "<nil>", `\<nil\>`)
 		color := nodeColor(n)
 		s := fmt.Sprintf("%d [label=\"%s|{<C>%s|%s}|%s\" style=filled fillcolor=\"%s\"];\n",
 			n.rawPointer(), left, nodeID, down, right, color)
