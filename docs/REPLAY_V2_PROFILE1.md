@@ -349,11 +349,30 @@ to the same head. The tests also cover these cases:
 
 ## Amsterdam after the history (2026-12-29)
 
-`config.amsterdamTime` of a profile-1 genesis may be a time T after the source
-head. Every replayed block then runs under Osaka's rules as the source did: no
-new-account state gas, no 2^24 gas cap, no calldata floor, no EIP-7708 logs.
-So no repair pass, precreate or top-up is needed, and the target has one block
-per source block:
+A profile-1 genesis has two times: S = `shanghaiTime` = `cancunTime` =
+`pragueTime` = `osakaTime`, and T = `amsterdamTime`, S <= T. Transactions run
+under London before S, under Osaka from S on and under Amsterdam from T on.
+Block form and system calls are the profile's own from block 0. With S at the
+source's own fork and T after the source head the history runs under the rules
+it was made under, so no repair pass, precreate or top-up is needed, and the
+target has one block per source block.
+
+The chain-94 source:
+
+- S = 1774693790, the time of block 11,907,216 (`shanghaiBlock` in
+  `params/chainspecs/mainnet.json`). The exact block is not measured: the
+  source headers carry no fork fields, and no transaction with calldata and no
+  creation lies between 11,902,493 (`pectraTime`) and 11,926,747 that could
+  tell the difference. Shanghai is on at 11,928,121, where a creation pays
+  EIP-3860's word gas.
+- Its copy holds headers and bodies to the head, but state changes and
+  receipts only to block 11,904,401. Above that the receipts root and the gas
+  used of each header are the comparison.
+- Two things came without a transaction and stay in the genesis alloc: the
+  grant of block 7,601,200 (`0x4f88c44e...f091`) and the four Prague system
+  contracts.
+
+How to run it:
 
 - Genesis: reserve mode with `--prelude-threshold` and `--no-topups`, no
   `--prelude-delta`. `--no-topups` takes the balances of the source's own
@@ -367,6 +386,8 @@ per source block:
   21,000 gas there. Those that would come too late go to prelude blocks; the
   log line `profile-1 prelude written` gives their number (`blocks`). Every
   run on the target needs the flag.
+- A trial under another chain id differs where a contract checks signatures
+  that hold the chain id.
 - Comparison: for blocks before T each outcome is compared with the source
   receipt, field by field: status, gas used, logs. `p1Diag` counts
   `src_receipt_equal` and `src_receipt_diff_<fields>`, and the log names the
