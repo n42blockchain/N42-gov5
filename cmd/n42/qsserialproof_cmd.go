@@ -194,6 +194,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		checkedHdr, checkedSrc    uint64
 		headerTargets             uint64 // headers that name an earlier block's result
 		checkedRows, rowsTotal    uint64
+		successful                uint64
 		rowsOn                    = cliCtx.Bool("proof.rows")
 		logEvery                  = cliCtx.Int("proof.log-every")
 		t0                        = time.Now()
@@ -275,6 +276,16 @@ func qsSerialProof(cliCtx *cli.Context) error {
 				return fmt.Errorf("fresh datadir holds no executed result of block %d", n)
 			}
 			mine = r
+			// U1 amendment 5: count the payments that succeeded.
+			receipts := rawdb.ReadRawReceipts(tx, n)
+			if len(receipts) != len(blk.Transactions()) {
+				return fmt.Errorf("block %d: %d receipts for %d transactions", n, len(receipts), len(blk.Transactions()))
+			}
+			for _, rc := range receipts {
+				if rc.Status == block.ReceiptStatusSuccessful {
+					successful++
+				}
+			}
 			if rowsOn {
 				myAcc, e = changeSetRows(tx, modules.AccountChangeSet, n)
 				if e != nil {
@@ -349,8 +360,8 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	if blocks == 0 {
 		minTx = 0
 	}
-	fmt.Printf("RESULT k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | %s\n",
-		k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, time.Since(t0).Round(time.Second))
+	fmt.Printf("RESULT k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | successful=%d of %d | %s\n",
+		k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, successful, txs, time.Since(t0).Round(time.Second))
 	if runErr != nil {
 		return runErr
 	}
