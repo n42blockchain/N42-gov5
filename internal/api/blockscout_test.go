@@ -67,12 +67,13 @@ func TestSyncProgress(t *testing.T) {
 
 // TestBlockReceipt 测试 BlockReceipt 结构
 func TestBlockReceipt(t *testing.T) {
+	status := hexutil.Uint64(1)
 	receipt := &BlockReceipt{
 		BlockNumber:       hexutil.Uint64(100),
 		TransactionIndex:  hexutil.Uint64(0),
 		GasUsed:           hexutil.Uint64(21000),
 		CumulativeGasUsed: hexutil.Uint64(21000),
-		Status:            hexutil.Uint64(1),
+		Status:            &status,
 		EffectiveGasPrice: (*hexutil.Big)(big.NewInt(1000000000)),
 		Type:              hexutil.Uint64(2),
 	}

@@ -182,7 +182,7 @@ func (s *BlockChainAPI) GetBlockTransactionCountByNumber(ctx context.Context, bl
 }
 
 // GetUncleCountByBlockNumber returns number of uncles in the block for the given block number.
-// N42 uses POA/POS consensus and has no uncle blocks.
+// Only Ethereum proof-of-work blocks have uncles.
 func (s *BlockChainAPI) GetUncleCountByBlockNumber(ctx context.Context, blockNr jsonrpc.BlockNumber) (*hexutil.Uint, error) {
 	blk, err := s.getBlockByNumber(blockNr)
 	if err != nil {
@@ -192,14 +192,22 @@ func (s *BlockChainAPI) GetUncleCountByBlockNumber(ctx context.Context, blockNr 
 		return nil, nil
 	}
 
-	n := hexutil.Uint(0)
+	uncles, err := s.api.uncles(ctx, blk)
+	if err != nil {
+		return nil, err
+	}
+	n := hexutil.Uint(len(uncles))
 	return &n, nil
 }
 
 // GetUncleByBlockNumberAndIndex returns the uncle block for the given block hash and index.
-// N42 uses POA/POS consensus and has no uncle blocks, so this always returns nil.
+// Only Ethereum proof-of-work blocks have uncles.
 func (s *BlockChainAPI) GetUncleByBlockNumberAndIndex(ctx context.Context, blockNr jsonrpc.BlockNumber, index hexutil.Uint) (map[string]interface{}, error) {
-	return nil, nil
+	blk, err := s.getBlockByNumber(blockNr)
+	if err != nil {
+		return nil, err
+	}
+	return s.api.uncleByIndex(ctx, blk, index)
 }
 
 // getBlockByNumber resolves a block by its jsonrpc.BlockNumber for TransactionAPI.
@@ -285,6 +293,7 @@ func (s *TransactionAPI) GetTransactionByBlockNumberAndIndex(ctx context.Context
 		txs[index],
 		s.overlayBlockHash(blk),
 		uint256ToUint64OrZero(blk.Number64()),
+		blk.Time(),
 		uint64(index),
 		headerBaseFee.ToBig(),
 	)
@@ -303,7 +312,7 @@ type BlockReceipt struct {
 	ContractAddress   *avmcommon.Address `json:"contractAddress"`
 	Logs              []*avmtypes.Log    `json:"logs"`
 	LogsBloom         block.Bloom        `json:"logsBloom"`
-	Status            hexutil.Uint64     `json:"status"`
+	Status            *hexutil.Uint64    `json:"status,omitempty"` // nil when Root is set
 	EffectiveGasPrice *hexutil.Big       `json:"effectiveGasPrice"`
 	Type              hexutil.Uint64     `json:"type"`
 	Root              hexutil.Bytes      `json:"root,omitempty"`
@@ -365,7 +374,6 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 			GasUsed:           hexutil.Uint64(receipt.GasUsed),
 			CumulativeGasUsed: hexutil.Uint64(receipt.CumulativeGasUsed),
 			LogsBloom:         receipt.Bloom,
-			Status:            hexutil.Uint64(receipt.Status),
 			EffectiveGasPrice: (*hexutil.Big)(gasPrice),
 			Type:              hexutil.Uint64(tx.Type()),
 		}
@@ -382,13 +390,16 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 
 		// geth serves "logs": [] for a receipt without logs, never null.
 		if len(receipt.Logs) > 0 {
-			br.Logs = avmtypes.FromastLogs(receipt.Logs)
+			br.Logs = rpcLogs(receipt.Logs, blk.Time())
 		} else {
 			br.Logs = []*avmtypes.Log{}
 		}
 
 		if len(receipt.PostState) > 0 {
 			br.Root = receipt.PostState
+		} else {
+			status := hexutil.Uint64(receipt.Status)
+			br.Status = &status
 		}
 
 		// Blob gas fields for EIP-4844 blob transactions

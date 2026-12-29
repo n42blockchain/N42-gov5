@@ -1680,6 +1680,15 @@ func writeEnginePayloadBlock(tx kv.RwTx, blk *block.Block, receipts block.Receip
 			return types.Hash{}, fmt.Errorf("write withdrawals: %w", err)
 		}
 	}
+	if uncles := blk.Uncles(); len(uncles) > 0 {
+		encoded, err := encodeUncles(uncles)
+		if err != nil {
+			return types.Hash{}, fmt.Errorf("encode uncles: %w", err)
+		}
+		if err := rawdb.WriteEngineUnclesRLP(tx, hash, header.Number.Uint64(), encoded); err != nil {
+			return types.Hash{}, fmt.Errorf("write uncles: %w", err)
+		}
+	}
 	rawdb.WriteHeader(tx, header)
 	// No log index rows here: refused inside the index coverage, where
 	// eth_getLogs would read only the index (rawdb.WriteReceiptsUnindexed).

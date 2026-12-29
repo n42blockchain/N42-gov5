@@ -99,7 +99,7 @@ type RPCAuthorization struct {
 	ChainID *hexutil.Big      `json:"chainId"`
 	Address avmcommon.Address `json:"address"`
 	Nonce   hexutil.Uint64    `json:"nonce"`
-	V       *hexutil.Big      `json:"v"`
+	V       *hexutil.Big      `json:"v,omitempty"`
 	R       *hexutil.Big      `json:"r"`
 	S       *hexutil.Big      `json:"s"`
 	YParity *hexutil.Uint64   `json:"yParity,omitempty"`
@@ -162,6 +162,7 @@ func (args *TransactionArgs) toAuthorizationList() (transaction.AuthorizationLis
 type RPCTransaction struct {
 	BlockHash        *avmcommon.Hash      `json:"blockHash"`
 	BlockNumber      *hexutil.Big         `json:"blockNumber"`
+	BlockTimestamp   *hexutil.Uint64      `json:"blockTimestamp"`
 	From             avmcommon.Address    `json:"from"`
 	Gas              hexutil.Uint64       `json:"gas"`
 	GasPrice         *hexutil.Big         `json:"gasPrice"`
@@ -473,9 +474,19 @@ func (args *TransactionArgs) toTransaction() (*transaction.Transaction, error) {
 	return transaction.NewTx(data), nil
 }
 
+// forChain leaves out what Ethereum's answers do not have.
+func (tx *RPCTransaction) forChain(cfg *params.ChainConfig) *RPCTransaction {
+	if tx != nil && isEthereumChain(cfg) {
+		for i := range tx.AuthorizationList {
+			tx.AuthorizationList[i].V = nil // yParity says it
+		}
+	}
+	return tx
+}
+
 // newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation.
 func newRPCPendingTransaction(tx *transaction.Transaction, current block.IHeader) *RPCTransaction {
-	return newRPCTransaction(tx, types.Hash{}, 0, 0, big.NewInt(baseFee))
+	return newRPCTransaction(tx, types.Hash{}, 0, 0, 0, big.NewInt(baseFee))
 }
 
 // yparity converts a V signature value to a YParity value for EIP-2718+ typed transactions.
@@ -541,7 +552,7 @@ func rpcTransactionFrom(tx *transaction.Transaction) avmcommon.Address {
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
 // representation, with the given location metadata set (if available).
-func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockNumber uint64, index uint64, baseFee *big.Int) *RPCTransaction {
+func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockNumber, blockTime, index uint64, baseFee *big.Int) *RPCTransaction {
 
 	v, r, s := tx.RawSignatureValues()
 	hash := tx.Hash()
@@ -563,6 +574,7 @@ func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockN
 		hash := avmtypes.FromastHash(blockHash)
 		result.BlockHash = &hash
 		result.BlockNumber = (*hexutil.Big)(new(big.Int).SetUint64(blockNumber))
+		result.BlockTimestamp = (*hexutil.Uint64)(&blockTime)
 		result.TransactionIndex = (*hexutil.Uint64)(&index)
 	}
 	switch tx.Type() {

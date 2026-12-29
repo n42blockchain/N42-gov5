@@ -1059,17 +1059,21 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[types
 // GetUncleCountByBlockHash returns number of uncles in the block for the given block hash
 func (s *BlockChainAPI) GetUncleCountByBlockHash(ctx context.Context, blockHash avmcommon.Hash) *hexutil.Uint {
 	if block, _ := s.getBlockByHash(avmtypes.ToastHash(blockHash)); block != nil {
-		// POA/POS consensus does not have uncles
-		n := hexutil.Uint(0)
+		uncles, err := s.api.uncles(ctx, block)
+		if err != nil {
+			return nil
+		}
+		n := hexutil.Uint(len(uncles))
 		return &n
 	}
 	return nil
 }
 
 // GetUncleByBlockHashAndIndex returns the uncle block for the given block hash and index.
-// POA/POS consensus does not have uncle blocks, always returns nil.
+// Only Ethereum proof-of-work blocks have uncles.
 func (s *BlockChainAPI) GetUncleByBlockHashAndIndex(ctx context.Context, blockHash avmcommon.Hash, index hexutil.Uint) (map[string]interface{}, error) {
-	return nil, nil
+	blk, _ := s.getBlockByHash(avmtypes.ToastHash(blockHash))
+	return s.api.uncleByIndex(ctx, blk, index)
 }
 
 // Result structs for GetProof
@@ -1575,6 +1579,9 @@ func (s *BlockChainAPI) GetBlockByNumber(ctx context.Context, number jsonrpc.Blo
 	block, err := s.getBlockByNumber(number)
 	if block != nil && err == nil {
 		response, err := RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		if err == nil && isEthereumChain(s.api.GetChainConfig()) {
+			s.api.addEthereumBody(ctx, response, block)
+		}
 		if err == nil && number == jsonrpc.PendingBlockNumber {
 			// Pending blocks need to nil out a few fields
 			for _, field := range []string{"hash", "nonce", "miner"} {
@@ -1592,7 +1599,11 @@ func (s *BlockChainAPI) GetBlockByHash(ctx context.Context, hash avmcommon.Hash,
 	block, err := s.getBlockByHash(avmtypes.ToastHash(hash))
 
 	if block != nil {
-		return RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		response, err := RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		if err == nil && isEthereumChain(s.api.GetChainConfig()) {
+			s.api.addEthereumBody(ctx, response, block)
+		}
+		return response, err
 	}
 	// CP1 section 7: a hash below headersFrom is unknown, not an error.
 	if err == nil {
