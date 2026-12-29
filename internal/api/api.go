@@ -52,6 +52,7 @@ import (
 	"github.com/n42blockchain/N42/internal/txlookup"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
+	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
@@ -395,6 +396,9 @@ func (n *API) newEvm(msg internal.Message, ibs evmtypes.IntraBlockState, header 
 
 	txContext := internal.NewEVMTxContext(msg)
 	context := internal.NewCheckedEVMBlockContext(concreteHeader, getHeader, n.engine, n.GetChainConfig())
+	if vmConfig.NoBaseFee && isEthereumChain(n.GetChainConfig()) && msg.GasPrice().IsZero() {
+		context.BaseFee = new(uint256.Int) // a call without a gas price sees no base fee
+	}
 
 	return vm2.NewEVM(context, txContext, ibs, n.GetChainConfig(), *vmConfig), vmError, nil
 }
@@ -1153,12 +1157,18 @@ type BlockOverrides struct {
 	Coinbase   *types.Address
 	Random     *types.Hash
 	BaseFee    *hexutil.Big
+
+	// Withdrawals can't be overridden: no call sees them.
+	Withdrawals interface{}
 }
 
 // Apply overrides the given header fields into the given block context.
 func (diff *BlockOverrides) Apply(blockCtx *evmtypes.BlockContext) error {
 	if diff == nil {
 		return nil
+	}
+	if diff.Withdrawals != nil {
+		return &engineInvalidParamsError{msg: `block override "withdrawals" is not supported for this RPC method`}
 	}
 	if diff.Number != nil {
 		number, err := uint256FromBig(diff.Number.ToInt())
@@ -1260,6 +1270,11 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 	// this makes sure resources are cleaned up.
 	defer cancel()
 
+	if isEthereumChain(api.GetChainConfig()) {
+		if err := args.checkEthereumCall(api.GetChainConfig(), header); err != nil {
+			return nil, err
+		}
+	}
 	// Get a new instance of the EVM.
 	msg, err := args.ToMessage(globalGasCap, headerBaseFeeBig(header))
 	if err != nil {
@@ -1456,6 +1471,20 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 			hi = allowance.Uint64()
 		}
 	}
+	eth := isEthereumChain(n.GetChainConfig())
+	if eth && hi > fixedgas.MaxTxnGasLimit {
+		iblock, err := BlockByNumberOrHash(ctx, blockNrOrHash, n)
+		if err != nil {
+			return 0, err
+		}
+		if iblock == nil {
+			return 0, errors.New("block not found")
+		}
+		// EIP-7825: no transaction can have more; Amsterdam lifts the limit.
+		if cfg := n.GetChainConfig(); cfg.IsOsaka(iblock.Time()) && !cfg.IsGlamsterdam(iblock.Time()) {
+			hi = fixedgas.MaxTxnGasLimit
+		}
+	}
 	// Recap the highest gas allowance with specified gascap.
 	if gasCap != 0 && hi > gasCap {
 		log.Warn("Caller gas above allowance, capping", "requested", hi, "cap", gasCap)
@@ -1476,6 +1505,19 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 			return true, nil, err // Bail out
 		}
 		return result.Failed(), result, nil
+	}
+	if eth {
+		// A call that fails with everything fails with less. What one that
+		// succeeds has used is the least it needs, below 21000 on Amsterdam.
+		failed, result, err := executable(hi)
+		if err != nil {
+			return 0, err
+		}
+		if !failed {
+			lo = result.UsedGas - 1
+		} else {
+			lo = hi // to the check of the highest allowance below
+		}
 	}
 	// Execute the binary search and hone in on an executable gas limit
 	for lo+1 < hi {

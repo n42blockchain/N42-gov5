@@ -343,7 +343,9 @@ func (api *API) TraceCall(ctx context.Context, args api.TransactionArgs, blockNr
 		if err := config.StateOverrides.Apply(statedb); err != nil {
 			return nil, err
 		}
-		config.BlockOverrides.Apply(&vmctx)
+		if err := config.BlockOverrides.Apply(&vmctx); err != nil {
+			return nil, err
+		}
 	}
 	msg, err := args.ToMessage(api.backend.RPCGasCap(), blockBaseFeeBig(block))
 	if err != nil {

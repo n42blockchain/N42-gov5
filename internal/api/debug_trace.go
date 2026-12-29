@@ -36,6 +36,8 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/common/avmtypes"
+	avmcommon "github.com/n42blockchain/N42/common/avmutil"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/rlp"
@@ -528,8 +530,19 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 	}
 
 	// Create message
+	chainConfig := s.api.GetChainConfig()
 	given := args
-	if err := args.setDefaults(ctx, s.api); err != nil {
+	eth := isEthereumChain(chainConfig)
+	if eth {
+		// Nothing is estimated and nothing asked of the pool: the call runs at
+		// the named block, with the gas cap when it names no gas.
+		if err := args.checkEthereumCall(chainConfig, header); err != nil {
+			return nil, err
+		}
+		if !chainConfig.IsBerlin(headerNumber.Uint64()) {
+			return nil, fmt.Errorf("%w: access list tx (sender %v)", internal.ErrTxTypeNotSupported, args.from().Hex())
+		}
+	} else if err := args.setDefaults(ctx, s.api); err != nil {
 		if given.Gas != nil {
 			return nil, err
 		}
@@ -554,7 +567,6 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 	}
 
 	// Get active precompiles for exclusion
-	chainConfig := s.api.GetChainConfig()
 	rules := chainConfig.Rules(headerNumber.Uint64())
 	precompiles := vm.ActivePrecompiles(rules)
 
@@ -593,6 +605,9 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 		if err != nil {
 			return nil, err
 		}
+		if execError != nil && eth {
+			return nil, fmt.Errorf("failed to apply transaction: %w", execError)
+		}
 		if execError != nil {
 			return &AccessListResult{Error: execError.Error()}, nil
 		}
@@ -618,6 +633,20 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 		// Use new access list for next iteration
 		prevAccessList = newAccessList
 		resultList = newAccessList
+		if eth {
+			// The next run has the list, and pays for it.
+			list := make(avmtypes.AccessList, len(newAccessList))
+			for i, tuple := range newAccessList {
+				list[i] = avmtypes.AccessTuple{Address: avmcommon.Address(tuple.Address), StorageKeys: make([]avmcommon.Hash, len(tuple.StorageKeys))}
+				for j, key := range tuple.StorageKeys {
+					list[i].StorageKeys[j] = avmcommon.Hash(key)
+				}
+			}
+			args.AccessList = &list
+			if msg, err = args.ToMessage(s.api.RPCGasCap(), headerBaseFeeBig(header)); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Convert to API result type

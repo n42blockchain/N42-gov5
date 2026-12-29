@@ -584,7 +584,8 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 	if err := st.checkSetCodeTxShape(); err != nil {
 		return err
 	}
-	if len(blobHashes) > 0 {
+	// A call that names no blob fee (NoBaseFee is set for RPC calls only) pays none.
+	if len(blobHashes) > 0 && !(st.evm.Config().NoBaseFee && st.msg.BlobFeeCap() == nil) {
 		blobFeeCap := st.msg.BlobFeeCap()
 		currentBlobFee := st.currentBlobBaseFee()
 		if blobFeeCap == nil || currentBlobFee == nil || blobFeeCap.Lt(currentBlobFee) {
