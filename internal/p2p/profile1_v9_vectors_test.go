@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -279,7 +280,80 @@ func TestProfile1VectorV9(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s: %v (set %s=1 to generate)", path, err, v9UpdateEnv)
 	}
-	if !bytes.Equal(have, enc) {
+	if !v9EqualJSON(have, enc) {
 		t.Fatalf("%s differs from the generated vector (set %s=1 to regenerate)", path, v9UpdateEnv)
+	}
+}
+
+func TestV9Comparison(t *testing.T) {
+	const ref = `{"score":[0.6309573444801931],"cap":9007199254740992,"name":"V9"}`
+	for _, tc := range []struct {
+		name, doc string
+		equal     bool
+	}{
+		{"rounding", `{"name":"V9","score":[0.6309573444801932],"cap":9007199254740992}`, true},
+		{"decay", strings.Replace(ref, "0.630957344", "0.630957345", 1), false},
+		{"integer", strings.Replace(ref, "0992", "0993", 1), false},
+		{"string", strings.Replace(ref, "V9", "V8", 1), false},
+		{"missing", strings.Replace(ref, `,"name":"V9"`, "", 1), false},
+		{"extra", strings.Replace(ref, "{", `{"extra":null,`, 1), false},
+		{"null key", `{"score":[0.6309573444801931],"cap":9007199254740992,"other":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if v9EqualJSON([]byte(ref), []byte(tc.doc)) != tc.equal {
+				t.Fatalf("want equal=%v", tc.equal)
+			}
+		})
+	}
+}
+
+// Preserve integer tokens, including limits above the exact range of float64.
+func v9EqualJSON(a, b []byte) bool {
+	var docs [2]any
+	for i, raw := range [][]byte{a, b} {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if !json.Valid(raw) || d.Decode(&docs[i]) != nil {
+			return false
+		}
+	}
+	return v9EqualValue(docs[0], docs[1])
+}
+
+func v9EqualValue(a, b any) bool {
+	switch x := a.(type) {
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			if w, found := y[k]; !found || !v9EqualValue(v, w) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i, v := range x {
+			if !v9EqualValue(v, y[i]) {
+				return false
+			}
+		}
+		return true
+	case json.Number:
+		y, ok := b.(json.Number)
+		if !ok || !strings.ContainsAny(x.String(), ".eE") || !strings.ContainsAny(y.String(), ".eE") {
+			return a == b
+		}
+		// Local scoring parameters derived from math.Pow can differ in the last bit.
+		u, errU := x.Float64()
+		v, errV := y.Float64()
+		return errU == nil && errV == nil && math.Abs(u-v) <= 1e-12*math.Max(math.Abs(u), math.Abs(v))
+	default:
+		return a == b
 	}
 }
