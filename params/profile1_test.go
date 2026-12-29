@@ -97,7 +97,9 @@ func profile1TestConfig() map[string]any {
 	for _, k := range profile1ZeroForkKeys {
 		cfg[k] = 0
 	}
-	cfg["amsterdamTime"] = 0
+	for _, k := range profile1TimeForkKeys {
+		cfg[k] = 0
+	}
 	return cfg
 }
 
@@ -145,7 +147,8 @@ func TestProfile1ConfigRefusals(t *testing.T) {
 		"text amsterdam":          {func(c map[string]any) { c["amsterdamTime"] = "2000000000" }, `config.amsterdamTime must be a JSON number`},
 		"negative amsterdam":      {func(c map[string]any) { c["amsterdamTime"] = -1 }, `config.amsterdamTime must be a uint64 JSON number`},
 		"fraction amsterdam":      {func(c map[string]any) { c["amsterdamTime"] = 1.5 }, `config.amsterdamTime must be a uint64 JSON number`},
-		"osaka not zero":          {func(c map[string]any) { c["osakaTime"] = 1 }, `osakaTime must be the JSON number 0`},
+		"text osaka":              {func(c map[string]any) { c["osakaTime"] = "1" }, `config.osakaTime must be a JSON number`},
+		"berlin not zero":         {func(c map[string]any) { c["berlinBlock"] = 1 }, `berlinBlock must be the JSON number 0`},
 		"null pool":               {func(c map[string]any) { hs(c)["committeePool"] = nil }, `mandatory field "committeePool" is null`},
 		"profile 2":               {func(c map[string]any) { c["n42Profile"] = 2 }, `n42Profile 2 is not implemented`},
 		"fork not zero":           {func(c map[string]any) { c["eip158Block"] = 1 }, `eip158Block must be the JSON number 0`},
@@ -430,6 +433,37 @@ func TestProfile1AmsterdamTime(t *testing.T) {
 		if !c.IsSlotNumberInHeader(time) || !c.IsMobileRegistryRootInHeader(time) || !c.IsDeferredExecution(time) ||
 			!c.IsMobileAnchor(time) || !c.IsUnchangedAccountNoOp(time) || !c.IsStorageNetChange(time) {
 			t.Errorf("time %d: a Profile-1 rule hangs on amsterdamTime", time)
+		}
+	}
+	// The Shanghai-to-Osaka time moves the transactions' rules only.
+	london := c
+	s := big.NewInt(1_700_000_000)
+	london.ShanghaiTime, london.CancunTime, london.PragueTime, london.OsakaTime = s, s, s, s
+	if err := london.ValidateProfile1(); err != nil {
+		t.Fatal(err)
+	}
+	for _, time := range []uint64{0, s.Uint64() - 1, s.Uint64(), at} {
+		r, tx, on := london.RulesWithTimestamp(1, time), london.TxRules(1, time), time >= s.Uint64()
+		if !r.IsShanghai || !r.IsCancun || !r.IsPrague || !r.IsOsaka {
+			t.Errorf("time %d: the block's rules hang on osakaTime", time)
+		}
+		if !tx.IsLondon || !tx.IsParis || tx.IsShanghai != on || tx.IsCancun != on || tx.IsPrague != on || tx.IsOsaka != on || tx.IsGlamsterdam != (time >= at) {
+			t.Errorf("time %d: transaction rules %+v", time, tx)
+		}
+		if london.TxRules(1, time) != tx {
+			t.Errorf("time %d: transaction rules are not memoised", time)
+		}
+	}
+	for name, f := range map[string]func(*ChainConfig){
+		"unequal":         func(c *ChainConfig) { c.CancunTime = big.NewInt(5) },
+		"after Amsterdam": func(c *ChainConfig) { c.AmsterdamTime = big.NewInt(1_600_000_000); c.GlamsterdamTime = c.AmsterdamTime },
+		"missing":         func(c *ChainConfig) { c.PragueTime = nil },
+		"no osaka":        func(c *ChainConfig) { c.OsakaTime = nil },
+	} {
+		bad := london
+		f(&bad)
+		if bad.ValidateProfile1() == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 	c.AmsterdamTime = big.NewInt(-1)

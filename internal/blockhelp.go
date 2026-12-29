@@ -106,7 +106,7 @@ func SysCallContract(contract types.Address, data []byte, chainConfig params.Cha
 			transfer(db, sender, recipient, amount, bailout)
 		}
 	}
-	evm := vm.NewEVM(blockContext, txContext, ibs, &chainConfig, vmConfig)
+	evm := vm.NewSystemEVM(blockContext, txContext, ibs, &chainConfig, vmConfig)
 	if rules := evm.ChainRules(); rules.IsBerlin {
 		ibs.PrepareAccessList(msg.From(), msg.To(), vm.ActivePrecompiles(rules), nil)
 		if rules.IsShanghai {
@@ -281,7 +281,7 @@ func beaconRootSystemCall(beaconRoot types.Hash, chainConfig *params.ChainConfig
 		}
 		transfer(db, sender, recipient, amount, bailout)
 	}
-	evm := vm.NewEVM(blockContext, NewEVMTxContext(msg), ibs, chainConfig, vm.Config{NoReceipts: true})
+	evm := vm.NewSystemEVM(blockContext, NewEVMTxContext(msg), ibs, chainConfig, vm.Config{NoReceipts: true})
 	// geth resets the access list to {0x0} and adds the contract. Warmth only
 	// affects gas, which the system call does not charge to the block, but it
 	// must not leak into the first transaction: reset the list again after the
@@ -370,7 +370,7 @@ func historySystemCall(contract types.Address, chainConfig *params.ChainConfig, 
 		}
 		transfer(db, sender, recipient, amount, bailout)
 	}
-	evm := vm.NewEVM(blockContext, NewEVMTxContext(msg), ibs, chainConfig, vm.Config{NoReceipts: true})
+	evm := vm.NewSystemEVM(blockContext, NewEVMTxContext(msg), ibs, chainConfig, vm.Config{NoReceipts: true})
 	ibs.ResetAccessList()
 	ibs.AddAddressToAccessList(types.Address{})
 	ibs.AddAddressToAccessList(contract)

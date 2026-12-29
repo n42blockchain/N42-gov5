@@ -29,6 +29,7 @@ import (
 	"io"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -55,12 +56,13 @@ var (
 		"byzantiumBlock", "constantinopleBlock", "petersburgBlock", "istanbulBlock",
 		"berlinBlock", "londonBlock",
 		"mergeNetsplitBlock", "terminalTotalDifficulty",
-		"shanghaiTime", "cancunTime", "pragueTime", "osakaTime",
 	}
-	profile1ConfigKeys = append([]string{
+	// The forks with a time of their own (AM51).
+	profile1TimeForkKeys = []string{"shanghaiTime", "cancunTime", "pragueTime", "osakaTime", "amsterdamTime"}
+	profile1ConfigKeys   = slices.Concat([]string{
 		"chainId", "n42Profile", "terminalTotalDifficultyPassed",
-		"consensus", "stateScheme", "hotstuff", "amsterdamTime",
-	}, profile1ZeroForkKeys...)
+		"consensus", "stateScheme", "hotstuff",
+	}, profile1ZeroForkKeys, profile1TimeForkKeys)
 	profile1ConfigOptionalKeys = []string{"blobSchedule", "pqTxBlock"}
 	profile1HotStuffKeys       = []string{
 		"validators", "leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs",
@@ -91,8 +93,8 @@ func ConfigJSONDeclaresProfile(raw []byte) bool {
 
 // ValidateProfile1ConfigJSON checks the raw genesis "config" object of a
 // genesis that declares n42Profile: exactly the §5 field set (exact key
-// spelling, no duplicates), every mandatory field present, amsterdamTime a
-// whole number, the other Ethereum fork fields all 0 and devBlockReward a
+// spelling, no duplicates), every mandatory field present, the times from
+// Shanghai on whole numbers, the other Ethereum fork fields all 0 and devBlockReward a
 // decimal string. Values with a struct
 // representation are range-checked by ChainConfig.ValidateProfile1.
 func ValidateProfile1ConfigJSON(raw []byte) error {
@@ -114,12 +116,13 @@ func ValidateProfile1ConfigJSON(raw []byte) error {
 		dec := json.NewDecoder(bytes.NewReader(cfg[k]))
 		dec.UseNumber()
 		if err := dec.Decode(&n); err != nil || n.String() != "0" {
-			return fmt.Errorf("config.%s must be the JSON number 0 on profile 1 (every fork before Amsterdam from genesis), got %s", k, bytes.TrimSpace(cfg[k]))
+			return fmt.Errorf("config.%s must be the JSON number 0 on profile 1 (every fork before Shanghai from genesis), got %s", k, bytes.TrimSpace(cfg[k]))
 		}
 	}
-	// AM51: the one fork with a time of its own.
-	if err := requireJSONUint64(cfg["amsterdamTime"], "config.amsterdamTime"); err != nil {
-		return err
+	for _, k := range profile1TimeForkKeys {
+		if err := requireJSONUint64(cfg[k], "config."+k); err != nil {
+			return err
+		}
 	}
 	if s := string(bytes.TrimSpace(cfg["terminalTotalDifficultyPassed"])); s != "true" {
 		return fmt.Errorf("config.terminalTotalDifficultyPassed must be true on profile 1, got %s", s)
@@ -206,15 +209,27 @@ func (c *ChainConfig) ValidateProfile1() error {
 		{"istanbulBlock", c.IstanbulBlock}, {"berlinBlock", c.BerlinBlock},
 		{"londonBlock", c.LondonBlock}, {"mergeNetsplitBlock", c.MergeNetsplitBlock},
 		{"terminalTotalDifficulty", c.TerminalTotalDifficulty},
-		{"shanghaiTime", c.ShanghaiTime}, {"cancunTime", c.CancunTime},
-		{"pragueTime", c.PragueTime}, {"osakaTime", c.OsakaTime},
 	} {
 		if f.v == nil || f.v.Sign() != 0 {
-			return fmt.Errorf("profile 1: config.%s must be 0 (every fork before Amsterdam from genesis), got %v", f.name, f.v)
+			return fmt.Errorf("profile 1: config.%s must be 0 (every fork before Shanghai from genesis), got %v", f.name, f.v)
 		}
 	}
-	if c.AmsterdamTime == nil || !c.AmsterdamTime.IsUint64() {
-		return fmt.Errorf("profile 1: config.amsterdamTime must be a time in seconds, 0 or greater, got %v", c.AmsterdamTime)
+	for _, f := range []struct {
+		name string
+		v    *big.Int
+	}{
+		{"shanghaiTime", c.ShanghaiTime}, {"cancunTime", c.CancunTime},
+		{"pragueTime", c.PragueTime}, {"osakaTime", c.OsakaTime}, {"amsterdamTime", c.AmsterdamTime},
+	} {
+		if f.v == nil || !f.v.IsUint64() {
+			return fmt.Errorf("profile 1: config.%s must be a time in seconds, 0 or greater, got %v", f.name, f.v)
+		}
+	}
+	if c.ShanghaiTime.Cmp(c.OsakaTime) != 0 || c.CancunTime.Cmp(c.OsakaTime) != 0 || c.PragueTime.Cmp(c.OsakaTime) != 0 {
+		return fmt.Errorf("profile 1: config.shanghaiTime %v, cancunTime %v, pragueTime %v and osakaTime %v must be equal", c.ShanghaiTime, c.CancunTime, c.PragueTime, c.OsakaTime)
+	}
+	if c.OsakaTime.Cmp(c.AmsterdamTime) > 0 {
+		return fmt.Errorf("profile 1: config.osakaTime %v is after config.amsterdamTime %v", c.OsakaTime, c.AmsterdamTime)
 	}
 	if !c.TerminalTotalDifficultyPassed {
 		return errors.New("profile 1: config.terminalTotalDifficultyPassed must be true")

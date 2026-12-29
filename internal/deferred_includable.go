@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/consensus"
+	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
@@ -69,6 +70,21 @@ func CheckGlamsterdamFloorAndCap(from types.Address, to *types.Address, value *u
 	}
 	if max(ig, floor) > fixedgas.MaxTxnGasLimit {
 		return fmt.Errorf("%w: %w: intrinsic cost %d, floor %d", ErrProfile1ExecutionGasCap, ErrFloorDataGas, ig, floor)
+	}
+	return nil
+}
+
+// CheckOsakaFloorAndCap applies EIP-7623's calldata floor and EIP-7825's cap
+// on the gas limit, as preCheck and TransitionDb do before Amsterdam. The vote
+// check and the pool share it.
+func CheckOsakaFloorAndCap(rules *params.Rules, data []byte, gas uint64) error {
+	if rules.IsOsaka && gas > fixedgas.MaxTxnGasLimit {
+		return fmt.Errorf("%w (cap: %d, tx: %d)", ErrGasLimitTooHigh, fixedgas.MaxTxnGasLimit, gas)
+	}
+	if rules.IsPrague {
+		if floor := vm2.FloorDataGas(data, false); gas < floor {
+			return fmt.Errorf("%w: have %d, want %d", ErrFloorDataGas, gas, floor)
+		}
 	}
 	return nil
 }
@@ -324,7 +340,7 @@ func newDeferredTxRules(config *params.ChainConfig, hdr *block.Header) *deferred
 		number:   number,
 		gasLimit: hdr.GasLimit,
 		baseFee:  hdr.BaseFee,
-		rules:    config.RulesWithTimestamp(number, hdr.Time),
+		rules:    config.TxRules(number, hdr.Time),
 
 		senders:     make(map[types.Address]struct{}),
 		authorities: make(map[types.Address]struct{}),
@@ -412,6 +428,9 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 	if config.IsProfile1() && t.Type() == transaction.SetCodeTxType {
 		// Profile 1 holds a set-code transaction to the EIP-7702 shape
 		// in execution (C3); one execution refuses is not includable.
+		if !rules.IsPrague {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrTxTypeNotSupported)
+		}
 		if create {
 			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrSetCodeTxCreate)
 		}
@@ -419,7 +438,7 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrEmptyAuthList)
 		}
 	}
-	if err := CheckProfile1InitCode(config, rules.IsGlamsterdam, create, len(t.Data())); err != nil {
+	if err := CheckProfile1InitCode(config, rules.IsGlamsterdam, create && rules.IsShanghai, len(t.Data())); err != nil {
 		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 	}
 	ig, err := IntrinsicGas(t.Data(), t.AccessList(), t.AuthList(), create, rules.IsHomestead, rules.IsIstanbul, rules.IsShanghai, rules.IsPrague, rules.IsGlamsterdam, hasValue, selfTransfer)
@@ -436,6 +455,8 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 		if err := CheckGlamsterdamFloorAndCap(from, t.To(), value, t.Data(), t.AccessList(), t.Gas(), ig); err != nil {
 			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 		}
+	} else if err := CheckOsakaFloorAndCap(rules, t.Data(), t.Gas()); err != nil {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 	}
 	// Authority rule: no authority of an authorization in the block is also
 	// a sender in the block, in either order and self-sponsored included.

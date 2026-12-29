@@ -180,6 +180,16 @@ func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, state evmt
 	return NewEVMWithPrecompiles(blockCtx, txCtx, state, chainConfig, vmConfig, nil)
 }
 
+// NewSystemEVM returns an EVM for a system call of the block, which runs under
+// the block's own rules (see params.ChainConfig.TxRules).
+func NewSystemEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, state evmtypes.IntraBlockState, chainConfig *params.ChainConfig, vmConfig Config) *EVM {
+	evm := NewEVM(blockCtx, txCtx, state, chainConfig, vmConfig)
+	if rules := chainConfig.RulesWithTimestamp(blockCtx.BlockNumber, blockCtx.Time); rules != evm.chainRules {
+		evm.ResetBetweenBlocks(blockCtx, txCtx, state, vmConfig, rules)
+	}
+	return evm
+}
+
 // NewEVMWithPrecompiles returns a new EVM with a supplied precompile registry.
 // If registry is nil, falls back to legacy global maps.
 // This is the recommended constructor for new code.
@@ -190,7 +200,7 @@ func NewEVMWithPrecompiles(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxCont
 		intraBlockState:    state,
 		config:             vmConfig,
 		chainConfig:        chainConfig,
-		chainRules:         chainConfig.RulesWithTimestamp(blockCtx.BlockNumber, blockCtx.Time),
+		chainRules:         chainConfig.TxRules(blockCtx.BlockNumber, blockCtx.Time),
 		precompileRegistry: registry,
 	}
 

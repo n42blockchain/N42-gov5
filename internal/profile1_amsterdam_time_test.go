@@ -19,6 +19,79 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
+// londonRunner is a Profile-1 chain whose next block (isoundHeader) is
+// `before` seconds ahead of its Shanghai-to-Osaka time.
+func londonRunner(t *testing.T, before uint64, add map[types.Address]conf.GenesisAccount) *v3Runner {
+	t.Helper()
+	r := amsterdamTimeRunner(t, 1_000, add)
+	at := new(big.Int).SetUint64(isoundHeader(r).Time + before)
+	cfg := *r.cfg
+	cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime = at, at, at, at
+	r.cfg = &cfg
+	return r
+}
+
+// AM51 rules 13 and 15: before the Shanghai-to-Osaka time S transactions run
+// under London in the vote check and in execution alike, from S on under plain
+// Osaka; the block's system calls work on both sides.
+func TestProfile1LondonBeforeOsakaTime(t *testing.T) {
+	_, sender := v3Key(t)
+	sink := types.Address{0x01, 0x02}
+	push0 := types.Address{0x01, 0x04}
+	alloc := map[types.Address]conf.GenesisAccount{
+		sender: {Balance: v3SenderBalanceWei},
+		push0:  {Balance: "0", Code: []byte{0x5f, 0x00}},
+	}
+	ones := make([]byte, 100)
+	for i := range ones {
+		ones[i] = 0xff
+	}
+	for _, tc := range []struct {
+		name    string
+		to      *types.Address
+		gas     uint64
+		data    []byte
+		status  uint64 // before S
+		used    uint64 // before S
+		refused error  // from S on
+	}{
+		{name: "limit above 2^24", to: &sink, gas: 29_000_000, status: 1, used: 21_000, refused: ErrGasLimitTooHigh},
+		{name: "below the calldata floor", to: &sink, gas: 22_600, data: ones, status: 1, used: 22_600, refused: ErrIntrinsicGas},
+		// 53,000 + 32 zero bytes * 4; EIP-3860 adds 2 for the word.
+		{name: "creation without word gas", gas: 53_128, data: make([]byte, 32), status: 1, used: 53_128, refused: ErrIntrinsicGas},
+		{name: "PUSH0", to: &push0, gas: 50_000, status: 0, used: 50_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, before := range []uint64{1, 0} {
+				r := londonRunner(t, before, alloc)
+				tx := r.sign(tc.to, uint256.NewInt(0), tc.gas, tc.data)
+				hdr := isoundHeader(r)
+				vote := isoundCheck(r, hdr, []*transaction.Transaction{tx})
+				receipts, _, err, _ := isoundImport(r, hdr, []*transaction.Transaction{tx})
+				if (vote == nil) != (err == nil) {
+					t.Fatalf("%d s before S: vote check %v, execution %v", before, vote, err)
+				}
+				if before == 0 && tc.refused != nil {
+					if !errors.Is(err, tc.refused) {
+						t.Fatalf("from S on: %v, want %v", err, tc.refused)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%d s before S: %v", before, err)
+				}
+				got := receipts[0]
+				if before == 1 && (got.Status != tc.status || got.GasUsed != tc.used) {
+					t.Errorf("before S: status %d gas %d, want %d and %d", got.Status, got.GasUsed, tc.status, tc.used)
+				}
+				if before == 0 && got.Status != 1 {
+					t.Errorf("from S on: status %d", got.Status)
+				}
+			}
+		})
+	}
+}
+
 // amsterdamTimeRunner is a Profile-1 chain whose next block (isoundHeader) is
 // `before` seconds ahead of amsterdamTime; 0 puts it at T.
 func amsterdamTimeRunner(t *testing.T, before uint64, add map[types.Address]conf.GenesisAccount) *v3Runner {
@@ -34,9 +107,9 @@ func amsterdamTimeRunner(t *testing.T, before uint64, add map[types.Address]conf
 	return r
 }
 
-// AM51 rules 7, 9 and 11: before amsterdamTime Profile 1 has neither the 2^24
-// cap nor a calldata floor, and the vote check and execution agree; at T
-// Amsterdam's rules hold.
+// AM51 rule 14: before amsterdamTime Profile 1 has Osaka's 2^24 cap and
+// calldata floor, and the vote check and execution agree; at T Amsterdam's
+// rules hold.
 func TestProfile1GasRulesAcrossAmsterdamTime(t *testing.T) {
 	key, sender := v3Key(t)
 	sink := types.Address{0x01, 0x02}
@@ -50,18 +123,21 @@ func TestProfile1GasRulesAcrossAmsterdamTime(t *testing.T) {
 		ones[i] = 0xff
 	}
 	for _, tc := range []struct {
-		name       string
-		to         types.Address
-		gas        uint64
-		data       []byte
-		usedBefore uint64 // exact gas used before T, 0 = only "above 2^24"
-		refusedAtT error
+		name          string
+		to            types.Address
+		gas           uint64
+		data          []byte
+		usedBefore    uint64 // exact gas used before T
+		refusedBefore error
+		refusedAtT    error
 	}{
-		{name: "limit 29M, little use", to: sink, gas: 29_000_000, usedBefore: 21_000},
-		{name: "more than 2^24 really used", to: burner, gas: 29_000_000},
-		// 21,000 + 100*16; EIP-7623's floor would be 21,000 + 100*40.
-		{name: "above intrinsic, below the floor", to: sink, gas: 22_600, data: ones, usedBefore: 22_600},
-		{name: "at Amsterdam's intrinsic, below its floor", to: sink, gas: 22_600, data: make([]byte, 200), usedBefore: 21_800, refusedAtT: ErrFloorDataGas},
+		{name: "limit 2^24", to: sink, gas: fixedgas.MaxTxnGasLimit, usedBefore: 21_000},
+		{name: "limit 29M, little use", to: sink, gas: 29_000_000, refusedBefore: ErrGasLimitTooHigh},
+		{name: "limit 29M, burnt", to: burner, gas: 29_000_000, refusedBefore: ErrGasLimitTooHigh},
+		// Intrinsic 21,000 + 100*16, EIP-7623's floor 21,000 + 100*40.
+		{name: "one below Osaka's floor", to: sink, gas: 24_999, data: ones, refusedBefore: ErrIntrinsicGas},
+		{name: "at Osaka's floor", to: sink, gas: 25_000, data: ones, usedBefore: 25_000},
+		{name: "at Osaka's floor, below Amsterdam's", to: sink, gas: 41_000, data: make([]byte, 2000), usedBefore: 41_000, refusedAtT: ErrFloorDataGas},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, before := range []uint64{1, 0} {
@@ -82,6 +158,12 @@ func TestProfile1GasRulesAcrossAmsterdamTime(t *testing.T) {
 					}
 					continue
 				}
+				if tc.refusedBefore != nil {
+					if !errors.Is(err, tc.refusedBefore) {
+						t.Fatalf("before T: %v, want %v", err, tc.refusedBefore)
+					}
+					continue
+				}
 				if err != nil {
 					t.Fatalf("before T: %v", err)
 				}
@@ -89,15 +171,15 @@ func TestProfile1GasRulesAcrossAmsterdamTime(t *testing.T) {
 				if got.Status != block.ReceiptStatusSuccessful {
 					t.Fatalf("before T: status %d", got.Status)
 				}
-				if tc.usedBefore != 0 && got.GasUsed != tc.usedBefore || tc.usedBefore == 0 && got.GasUsed <= fixedgas.MaxTxnGasLimit {
-					t.Fatalf("before T: gas used %d, want %d (0: above 2^24)", got.GasUsed, tc.usedBefore)
+				if got.GasUsed != tc.usedBefore {
+					t.Fatalf("before T: gas used %d, want %d", got.GasUsed, tc.usedBefore)
 				}
 			}
 		})
 	}
 
-	// The block's gas limit still bounds a transaction before T.
-	r := amsterdamTimeRunner(t, 1, alloc)
+	// Before S the block's gas limit is the only bound.
+	r := londonRunner(t, 1, alloc)
 	over := isoundDynamic(t, r, key, 0, sink, uint256.NewInt(0), isoundHeader(r).GasLimit+1, nil)
 	refusedAndFails(t, r, []*transaction.Transaction{over}, "gas", nil, 0, ErrGasLimitReached)
 }

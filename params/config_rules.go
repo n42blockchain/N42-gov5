@@ -36,6 +36,7 @@ type rulesCacheKey struct {
 	cfg *ChainConfig
 	num uint64
 	ts  uint64
+	tx  bool // TxRules before the fork time of a Profile 1 chain
 }
 
 // Rules are queried several times per transaction. A single global RWMutex
@@ -191,6 +192,24 @@ func (c *ChainConfig) RulesWithTimestamp(num uint64, timestamp uint64) *Rules {
 	return rulesCache.put(key, rules)
 }
 
+// TxRules returns the rules a block's transactions run under. They differ from
+// RulesWithTimestamp only on a Profile 1 chain with a Shanghai-to-Osaka time
+// above 0: before it transactions run under London, while the profile's block
+// form and its system calls keep Osaka's rules from block 0 (AM51).
+func (c *ChainConfig) TxRules(num uint64, timestamp uint64) *Rules {
+	r := c.RulesWithTimestamp(num, timestamp)
+	if !c.IsProfile1() || c.OsakaTime == nil || isForked(c.OsakaTime, timestamp) {
+		return r
+	}
+	key := rulesCacheKey{cfg: c, num: num, ts: timestamp, tx: true}
+	if london, ok := rulesCache.get(key); ok {
+		return london
+	}
+	london := *r
+	london.IsShanghai, london.IsCancun, london.IsPrague, london.IsPectra, london.IsOsaka = false, false, false, false, false
+	return rulesCache.put(key, &london)
+}
+
 func (r *Rules) applyForkInheritance() {
 	if r == nil {
 		return
@@ -319,8 +338,17 @@ func (c *ChainConfig) IsShanghai(num uint64) bool {
 }
 
 // IsShanghaiTime returns whether time is either equal to the Shanghai fork time or greater.
+// It, IsCancunTime, IsPrague and IsOsaka hold from block 0 on a Profile 1
+// chain, whose block form is Osaka's throughout; TxRules has the rules of its
+// transactions.
 func (c *ChainConfig) IsShanghaiTime(time uint64) bool {
-	return isForked(c.ShanghaiTime, time)
+	return c.isFormForked(c.ShanghaiTime, time)
+}
+
+// isFormForked is isForked for the forks from Shanghai to Osaka: a Profile 1
+// chain that schedules one has its block form from block 0.
+func (c *ChainConfig) isFormForked(at *big.Int, time uint64) bool {
+	return isForked(at, time) || at != nil && c.IsProfile1()
 }
 
 // IsShanghaiAt returns whether Shanghai is active at the given block number or timestamp.
@@ -335,7 +363,7 @@ func (c *ChainConfig) IsCancun(num uint64) bool {
 
 // IsCancunTime returns whether time is either equal to the Cancun fork time or greater.
 func (c *ChainConfig) IsCancunTime(time uint64) bool {
-	return isForked(c.CancunTime, time)
+	return c.isFormForked(c.CancunTime, time)
 }
 
 // IsCancunAt returns whether Cancun-or-later semantics are active at the given block number or timestamp.
@@ -370,7 +398,7 @@ func (c *ChainConfig) IsBeijing(num uint64) bool {
 
 // IsPrague returns whether time is either equal to the Prague fork time or greater.
 func (c *ChainConfig) IsPrague(time uint64) bool {
-	return isForked(c.PragueTime, time)
+	return c.isFormForked(c.PragueTime, time)
 }
 
 // IsPectra returns whether time is either equal to the Pectra fork time or greater.
@@ -381,7 +409,7 @@ func (c *ChainConfig) IsPectra(time uint64) bool {
 
 // IsOsaka returns whether time is either equal to the Osaka fork time or greater.
 func (c *ChainConfig) IsOsaka(time uint64) bool {
-	return isForked(c.OsakaTime, time)
+	return c.isFormForked(c.OsakaTime, time)
 }
 
 // IsFusaka returns whether time is either equal to the Fusaka fork time or greater.

@@ -40,7 +40,7 @@ var profile1N42rsRefusals = map[string]string{
 	"refused_missing_leader_tenure.json":          "mandatory field \"leaderTenure\" missing",
 	"refused_missing_max_block_bytes.json":        "mandatory field \"maxBlockBytes\" missing",
 	"refused_missing_state_scheme.json":           "mandatory field \"stateScheme\" missing",
-	"refused_nonzero_fork.json":                   "config.cancunTime must be the JSON number 0",
+	"refused_nonzero_fork.json":                   "config.shanghaiTime 0, cancunTime 5, pragueTime 0 and osakaTime 0 must be equal",
 	"refused_profile_2.json":                      "config.n42Profile 2 is not implemented",
 	"refused_profile_string.json":                 "config.n42Profile \"1\" is not implemented",
 	"refused_reward_above_u64_gwei.json":          "exceeds 2^64-1 gwei",
