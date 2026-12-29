@@ -164,10 +164,6 @@ func TestP1TailBundle(t *testing.T) {
 	// Nothing appends a block to a tailed target.
 	_, err = env.run(t, p1xRun{dst: target, to: 12})
 	require.ErrorContains(t, err, "replaying source blocks up to --to 12 would sign block")
-	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{NewP1AllocDelta()}})
-	require.ErrorContains(t, err, "--p1-extend would sign")
-	_, err = env.run(t, p1xRun{dst: target, to: 6, extend: true})
-	require.ErrorContains(t, err, "--p1-extend would sign")
 	require.Equal(t, H+1, p1xReadHead(t, target).chainHead)
 	p1xAudit(t, target, env.g)
 }
@@ -221,8 +217,7 @@ func TestP1TailBundleRetryAfterExportFailure(t *testing.T) {
 	p1tSameBundle(t, cleanBundle, bundle)
 }
 
-// TestP1TailBundleRefusals: the option needs a profile-1 run without
-// --p1-extend.
+// TestP1TailBundleRefusals: the option needs a profile-1 run.
 func TestP1TailBundleRefusals(t *testing.T) {
 	cfg := DefaultConfigV2()
 	cfg.SourcePath, cfg.TargetPath = t.TempDir(), t.TempDir()
@@ -238,8 +233,6 @@ func TestP1TailBundleRefusals(t *testing.T) {
 
 	env := p1xNewEnv(t, p1xEth(1000))
 	target := t.TempDir()
-	_, err = env.run(t, p1xRun{dst: target, to: 6, extend: true, tailBundle: t.TempDir()})
-	require.ErrorContains(t, err, "cannot run with --p1-extend")
 
 	full := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(full, snapshotjoin.FileManifest), []byte("{}"), 0o644))

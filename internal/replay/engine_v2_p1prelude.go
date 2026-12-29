@@ -342,7 +342,7 @@ func (e *EngineV2) p1Prelude(ctx context.Context, dstTx kv.RwTx, histAgg *state.
 		return parentHash, number, fmt.Errorf("write prelude marker: %w", err)
 	}
 	// A reward delta (reserve-mode genesis) makes its source head the
-	// target's funded source head; runs past it extend (--p1-extend).
+	// target's funded source head; no run goes past it.
 	fundedTo, err := e.p1FundedTo()
 	if err != nil {
 		return parentHash, number, err

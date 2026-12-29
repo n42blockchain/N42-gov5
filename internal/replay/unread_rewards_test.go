@@ -52,26 +52,6 @@ func TestEngineV2StopsAtUnreadRewards(t *testing.T) {
 	require.ErrorContains(t, err, "rewards of source block 2")
 }
 
-func TestP1SourceRewardsRefusesUnreadRewards(t *testing.T) {
-	src := rpTBuildSourceChain(t, 3)
-	sum := func() error {
-		db, err := mdbx.NewMDBX(log2.New()).Path(src.Dir + "/chaindata").Label(kv.ChainDB).
-			WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
-			MapSize(1 * datasize.GB).Open(context.Background())
-		require.NoError(t, err)
-		defer db.Close()
-		return db.View(context.Background(), func(tx kv.Tx) error {
-			_, err := P1SourceRewards(tx, 1, 3)
-			return err
-		})
-	}
-	require.NoError(t, sum())
-	damageRewards(t, src.Dir, 2)
-	err := sum()
-	require.ErrorIs(t, err, rawdb.ErrRecordLength)
-	require.ErrorContains(t, err, "rewards of source block 2")
-}
-
 // The same with the rewards credited in the Profile 1 blocks.
 func TestP1ReplayStopsAtUnreadSourceRewards(t *testing.T) {
 	env := p1xNewEnv(t, p1xEth(1_000_000))

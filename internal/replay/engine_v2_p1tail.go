@@ -20,7 +20,7 @@
 //
 // The keys sign view H+1 exactly once per target. With the marker present
 // replay v2 refuses every run that would append a block (source blocks
-// left to replay, --p1-extend), and --p1-tail-bundle only completes the
+// left to replay), and --p1-tail-bundle only completes the
 // recorded stage again, into an empty directory: same bytes, nothing
 // signed. A failed export is retried that way.
 
@@ -51,34 +51,7 @@ func checkP1TailConfig(cfg *ConfigV2) error {
 	if cfg.Profile1Genesis == nil || cfg.TreeType != "qmdb" {
 		return errors.New("--p1-tail-bundle needs a profile-1 run (--p1-genesis, QMDB tree)")
 	}
-	if cfg.Profile1Extend {
-		// A complete extension records the target head it ended at, and
-		// later runs check the head against that record: a tail block
-		// after it would make the record fail.
-		return errors.New("--p1-tail-bundle cannot run with --p1-extend: the extension record names the head before the tail block; export from a separate run after the extension completes")
-	}
 	return snapshotjoin.CheckExportDir(cfg.Profile1TailBundle)
-}
-
-// p1TailCheckTarget refuses a target whose extension record would no longer
-// match its head once the tail block is appended (p1CheckRecord).
-func (e *EngineV2) p1TailCheckTarget(ctx context.Context) error {
-	if e.cfg.Profile1TailBundle == "" {
-		return nil
-	}
-	if e.p1ExtManifest != nil {
-		return errors.New("--p1-tail-bundle: this run completes a profile-1 extension whose record names the head before the tail block")
-	}
-	return e.dstDB.View(ctx, func(tx kv.Tx) error {
-		rec, err := p1ReadExtRecord(tx)
-		if err != nil {
-			return err
-		}
-		if rec != nil {
-			return fmt.Errorf("--p1-tail-bundle: the target holds the record of extension %d..%d, which names the head before the tail block", rec.From+1, rec.To)
-		}
-		return nil
-	})
 }
 
 // p1TailKey (QMDBMeta) is the tail marker (p1TailMarker JSON), written in
@@ -111,7 +84,7 @@ func p1ReadTailMarker(tx kv.Getter) (*p1TailMarker, error) {
 
 // p1TailRefuseSigning refuses a run that would sign or append a block on a
 // tailed target: one with source blocks left to replay (replay or repair,
-// any --to above the checkpoint) or --p1-extend.
+// any --to above the checkpoint).
 func (e *EngineV2) p1TailRefuseSigning(ctx context.Context, replays bool) error {
 	var m *p1TailMarker
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
@@ -124,17 +97,11 @@ func (e *EngineV2) p1TailRefuseSigning(ctx context.Context, replays bool) error 
 	if m == nil {
 		return nil
 	}
-	what := ""
-	switch {
-	case e.cfg.Profile1Extend:
-		what = "--p1-extend"
-	case replays:
-		what = fmt.Sprintf("replaying source blocks up to --to %d", e.cfg.ToBlock)
-	default:
+	if !replays {
 		return nil
 	}
-	return fmt.Errorf("the target ends in the tail block %d %x of the snapshot bundle of pivot %d (QMDBMeta %q): %s would sign block %d with the same keys; refused (re-export with --p1-tail-bundle only)",
-		m.Tail, m.TailHash, m.Pivot, p1TailKey, what, m.Tail+1)
+	return fmt.Errorf("the target ends in the tail block %d %x of the snapshot bundle of pivot %d (QMDBMeta %q): replaying source blocks up to --to %d would sign block %d with the same keys; refused (re-export with --p1-tail-bundle only)",
+		m.Tail, m.TailHash, m.Pivot, p1TailKey, e.cfg.ToBlock, m.Tail+1)
 }
 
 // p1TailBundle writes the bundle of the replay head H into
@@ -272,9 +239,6 @@ func (e *EngineV2) p1WriteTail(ctx context.Context, marker *p1TailMarker) (uint6
 		tailHash = blk.Hash()
 		// The end of a batch, for a batch of this one block.
 		if err := e.p1Flush(tx); err != nil {
-			return err
-		}
-		if err := e.p1ExtCheckFlush(tx); err != nil {
 			return err
 		}
 		if err := histAgg.Flush(tx); err != nil {
