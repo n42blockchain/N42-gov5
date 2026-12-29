@@ -56,11 +56,10 @@ var (
 		"berlinBlock", "londonBlock",
 		"mergeNetsplitBlock", "terminalTotalDifficulty",
 		"shanghaiTime", "cancunTime", "pragueTime", "osakaTime",
-		"amsterdamTime",
 	}
 	profile1ConfigKeys = append([]string{
 		"chainId", "n42Profile", "terminalTotalDifficultyPassed",
-		"consensus", "stateScheme", "hotstuff",
+		"consensus", "stateScheme", "hotstuff", "amsterdamTime",
 	}, profile1ZeroForkKeys...)
 	profile1ConfigOptionalKeys = []string{"blobSchedule", "pqTxBlock"}
 	profile1HotStuffKeys       = []string{
@@ -92,8 +91,9 @@ func ConfigJSONDeclaresProfile(raw []byte) bool {
 
 // ValidateProfile1ConfigJSON checks the raw genesis "config" object of a
 // genesis that declares n42Profile: exactly the §5 field set (exact key
-// spelling, no duplicates), every mandatory field present, the Ethereum fork
-// fields all 0 and devBlockReward a decimal string. Values with a struct
+// spelling, no duplicates), every mandatory field present, amsterdamTime a
+// whole number, the other Ethereum fork fields all 0 and devBlockReward a
+// decimal string. Values with a struct
 // representation are range-checked by ChainConfig.ValidateProfile1.
 func ValidateProfile1ConfigJSON(raw []byte) error {
 	cfg, err := decodeStrictObject(raw, "config")
@@ -114,8 +114,12 @@ func ValidateProfile1ConfigJSON(raw []byte) error {
 		dec := json.NewDecoder(bytes.NewReader(cfg[k]))
 		dec.UseNumber()
 		if err := dec.Decode(&n); err != nil || n.String() != "0" {
-			return fmt.Errorf("config.%s must be the JSON number 0 on profile 1 (every fork from genesis), got %s", k, bytes.TrimSpace(cfg[k]))
+			return fmt.Errorf("config.%s must be the JSON number 0 on profile 1 (every fork before Amsterdam from genesis), got %s", k, bytes.TrimSpace(cfg[k]))
 		}
+	}
+	// AM51: the one fork with a time of its own.
+	if err := requireJSONUint64(cfg["amsterdamTime"], "config.amsterdamTime"); err != nil {
+		return err
 	}
 	if s := string(bytes.TrimSpace(cfg["terminalTotalDifficultyPassed"])); s != "true" {
 		return fmt.Errorf("config.terminalTotalDifficultyPassed must be true on profile 1, got %s", s)
@@ -204,11 +208,13 @@ func (c *ChainConfig) ValidateProfile1() error {
 		{"terminalTotalDifficulty", c.TerminalTotalDifficulty},
 		{"shanghaiTime", c.ShanghaiTime}, {"cancunTime", c.CancunTime},
 		{"pragueTime", c.PragueTime}, {"osakaTime", c.OsakaTime},
-		{"amsterdamTime", c.AmsterdamTime},
 	} {
 		if f.v == nil || f.v.Sign() != 0 {
-			return fmt.Errorf("profile 1: config.%s must be 0 (every fork from genesis), got %v", f.name, f.v)
+			return fmt.Errorf("profile 1: config.%s must be 0 (every fork before Amsterdam from genesis), got %v", f.name, f.v)
 		}
+	}
+	if c.AmsterdamTime == nil || !c.AmsterdamTime.IsUint64() {
+		return fmt.Errorf("profile 1: config.amsterdamTime must be a time in seconds, 0 or greater, got %v", c.AmsterdamTime)
 	}
 	if !c.TerminalTotalDifficultyPassed {
 		return errors.New("profile 1: config.terminalTotalDifficultyPassed must be true")

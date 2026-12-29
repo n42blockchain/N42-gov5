@@ -2023,7 +2023,7 @@ func (e *EngineV2) stampForkHeaderFields(h *block.Header, src *block.Header) err
 		e.lastRegistryRoot = &root
 	}
 	cc := e.cfg.ChainConfig
-	if cc.IsGlamsterdam(h.Time) {
+	if cc.IsSlotNumberInHeader(h.Time) {
 		slot := h.Number.Uint64()
 		h.SlotNumber = &slot
 	}

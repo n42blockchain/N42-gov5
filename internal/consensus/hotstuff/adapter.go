@@ -832,7 +832,7 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 	}
 	// EIP-7843: the slot is part of what the transactions see, so it stands in
 	// the header before they run.
-	if h.chainConfig != nil && h.chainConfig.IsGlamsterdam(header.Time) {
+	if h.chainConfig != nil && h.chainConfig.IsSlotNumberInHeader(header.Time) {
 		slot := NativeSlotNumber(header)
 		header.SlotNumber = &slot
 	}
@@ -999,7 +999,7 @@ func (h *HotStuff) FinalizeAndAssemble(chain consensus.ChainHeaderReader, iHeade
 			rq := types.Hash(sha256.Sum256(nil))
 			header.RequestsHash = &rq
 		}
-		if cfg.IsGlamsterdam(header.Time) && header.SlotNumber == nil {
+		if cfg.IsSlotNumberInHeader(header.Time) && header.SlotNumber == nil {
 			// EIP-7843 header element 23; see NativeSlotNumber.
 			slot := NativeSlotNumber(header)
 			header.SlotNumber = &slot
@@ -1414,10 +1414,10 @@ func NativeSlotNumber(header *block.Header) uint64 {
 }
 
 // verifySlotNumber enforces the EIP-7843 header field on the native chain:
-// present from Glamsterdam (gov5's Amsterdam fork) on and equal to the block
-// number, absent before. The same fork moves MobileRegistryRoot to element 24.
+// present from Glamsterdam (gov5's Amsterdam fork) on, under Profile 1 in every
+// header, and equal to the block number, absent before. The same fork moves MobileRegistryRoot to element 24.
 func verifySlotNumber(cfg *params.ChainConfig, header *block.Header) error {
-	active := cfg.IsGlamsterdam(header.Time)
+	active := cfg.IsSlotNumberInHeader(header.Time)
 	switch {
 	case active && header.SlotNumber == nil:
 		return fmt.Errorf("missing SlotNumber at block %s after Glamsterdam activation", header.Number)

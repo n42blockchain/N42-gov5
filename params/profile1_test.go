@@ -97,6 +97,7 @@ func profile1TestConfig() map[string]any {
 	for _, k := range profile1ZeroForkKeys {
 		cfg[k] = 0
 	}
+	cfg["amsterdamTime"] = 0
 	return cfg
 }
 
@@ -140,6 +141,11 @@ func TestProfile1ConfigRefusals(t *testing.T) {
 		"validator unknown":       {func(c map[string]any) { hs(c)["validators"].([]any)[0].(map[string]any)["weight"] = 1 }, `validators[0]: unknown field(s) weight`},
 		"missing tenure":          {func(c map[string]any) { delete(hs(c), "leaderTenure") }, `mandatory field "leaderTenure" missing`},
 		"missing amsterdam":       {func(c map[string]any) { delete(c, "amsterdamTime") }, `mandatory field "amsterdamTime" missing`},
+		"null amsterdam":          {func(c map[string]any) { c["amsterdamTime"] = nil }, `amsterdamTime`},
+		"text amsterdam":          {func(c map[string]any) { c["amsterdamTime"] = "2000000000" }, `config.amsterdamTime must be a JSON number`},
+		"negative amsterdam":      {func(c map[string]any) { c["amsterdamTime"] = -1 }, `config.amsterdamTime must be a uint64 JSON number`},
+		"fraction amsterdam":      {func(c map[string]any) { c["amsterdamTime"] = 1.5 }, `config.amsterdamTime must be a uint64 JSON number`},
+		"osaka not zero":          {func(c map[string]any) { c["osakaTime"] = 1 }, `osakaTime must be the JSON number 0`},
 		"null pool":               {func(c map[string]any) { hs(c)["committeePool"] = nil }, `mandatory field "committeePool" is null`},
 		"profile 2":               {func(c map[string]any) { c["n42Profile"] = 2 }, `n42Profile 2 is not implemented`},
 		"fork not zero":           {func(c map[string]any) { c["eip158Block"] = 1 }, `eip158Block must be the JSON number 0`},
@@ -393,5 +399,41 @@ func TestProfile1RefusesQMDBStateModes(t *testing.T) {
 				t.Fatalf("%s=%q refused: %q", name, v, got)
 			}
 		}
+	}
+}
+
+// AM51: amsterdamTime is the one fork with a time of its own. It changes the
+// execution rules only: every other Profile-1 rule holds from block 0.
+func TestProfile1AmsterdamTime(t *testing.T) {
+	const at = 2_000_000_000
+	m := profile1TestConfig()
+	m["amsterdamTime"] = at
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateProfile1ConfigJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	var c ChainConfig
+	if err := json.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := NormalizeConsensus(&c).ValidateProfile1(); err != nil {
+		t.Fatal(err)
+	}
+	for _, time := range []uint64{0, at - 1, at, at + 1} {
+		r := c.RulesWithTimestamp(1, time)
+		if r.IsGlamsterdam != (time >= at) || !r.IsOsaka {
+			t.Errorf("time %d: Amsterdam %v, Osaka %v", time, r.IsGlamsterdam, r.IsOsaka)
+		}
+		if !c.IsSlotNumberInHeader(time) || !c.IsMobileRegistryRootInHeader(time) || !c.IsDeferredExecution(time) ||
+			!c.IsMobileAnchor(time) || !c.IsUnchangedAccountNoOp(time) || !c.IsStorageNetChange(time) {
+			t.Errorf("time %d: a Profile-1 rule hangs on amsterdamTime", time)
+		}
+	}
+	c.AmsterdamTime = big.NewInt(-1)
+	if err := c.ValidateProfile1(); err == nil {
+		t.Error("a negative amsterdamTime was accepted")
 	}
 }

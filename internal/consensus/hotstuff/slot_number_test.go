@@ -43,6 +43,21 @@ func TestVerifySlotNumberByFork(t *testing.T) {
 	}
 }
 
+// Under Profile 1 every header carries the slot number, before amsterdamTime
+// too (AM51).
+func TestVerifySlotNumberProfile1(t *testing.T) {
+	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, AmsterdamTime: big.NewInt(1000), GlamsterdamTime: big.NewInt(1000)}
+	slot := uint64(7)
+	for _, at := range []uint64{999, 1000} {
+		if err := verifySlotNumber(cfg, &block.Header{Number: uint256.NewInt(7), Time: at, SlotNumber: &slot}); err != nil {
+			t.Errorf("time %d: %v", at, err)
+		}
+		if verifySlotNumber(cfg, &block.Header{Number: uint256.NewInt(7), Time: at}) == nil {
+			t.Errorf("time %d: a header without a slot number was accepted", at)
+		}
+	}
+}
+
 // The registry root is in the header only under both forks.
 func TestMobileRegistryRootNeedsGlamsterdam(t *testing.T) {
 	cfg := &params.ChainConfig{MobileAnchorTime: big.NewInt(50), GlamsterdamTime: big.NewInt(100)}
