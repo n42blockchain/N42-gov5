@@ -267,7 +267,6 @@ type p1xRun struct {
 	batch      int
 	progress   func(current, total uint64, bps float64)
 	ctx        context.Context
-	txRules    bool   // --p1-source-tx-rules (the genesis config stands in for --chain)
 	gapMax     uint64 // overrides the gap cap when non-zero
 	probeOut   string // --p1-probe-out
 	probe      *P1ProbeResult
@@ -312,9 +311,6 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
-	if r.txRules {
-		cfg.Profile1TxRules = env.g.Config
-	}
 	if r.gapMax > 0 {
 		cfg.GapMaxBlocks = r.gapMax
 	}
@@ -874,12 +870,10 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	pr12, _ := env.probe(t, base, 12, cr)
 
 	// Other rules than the first run's on a new extension: refused.
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 10, extend: true, credits: cr, txRules: true})
-	require.ErrorContains(t, err, "rules differ")
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 10, extend: true, credits: cr, gapMax: 7})
 	require.ErrorContains(t, err, "rules differ")
 	// And on a plain resume inside the funded head.
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 6, txRules: true})
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 6, gapMax: 7})
 	require.ErrorContains(t, err, "rules differ")
 
 	// An extension 7..10 records its rules, genesis and source hashes.
@@ -892,7 +886,6 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	require.Equal(t, env.src.hashes[10], rec.SourceHeadHash)
 	require.NotEqual(t, types.Hash{}, rec.GenesisHash)
 	require.NotEqual(t, types.Hash{}, rec.Rules.ChainConfigDigest)
-	require.False(t, rec.Rules.SourceTxRules)
 
 	// The next extension checks the previous record.
 	bad := p1xCopy(t, ext)
@@ -907,7 +900,7 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.Rules.GapMaxBlocks++ })
 	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true})
 	require.ErrorContains(t, err, "rules differ")
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true, txRules: true})
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true, gapMax: 7})
 	require.ErrorContains(t, err, "rules differ")
 	// Unchanged, the next extension goes through.
 	prExt, _ := env.probe(t, ext, 12, nil)
@@ -921,9 +914,9 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, probe: pr12, batch: 2, ctx: ctx,
 		progress: func(uint64, uint64, float64) { cancel() }})
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, extend: true, credits: cr, batch: 2, txRules: true})
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, extend: true, credits: cr, batch: 2, gapMax: 7})
 	require.ErrorContains(t, err, "rules differ")
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, batch: 2, txRules: true})
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, batch: 2, gapMax: 7})
 	require.ErrorContains(t, err, "rules differ")
 	bad = p1xCopy(t, mid)
 	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.SourceFromHash[0] ^= 1 })

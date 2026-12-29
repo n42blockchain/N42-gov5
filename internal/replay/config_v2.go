@@ -102,11 +102,6 @@ type ConfigV2 struct {
 	// (historic APoS rewards) in its profile-1 block and lists them in the
 	// body, after the dev block reward. Off: they are dropped.
 	Profile1SourceRewards bool
-	// Profile1TxRules, when set, is the chain config the source
-	// transactions execute under instead of the profile-1 config
-	// (diagnostic: measures which outcome changes the profile-1 fork rules
-	// cause). Headers, system calls and rewards stay profile 1.
-	Profile1TxRules *params.ChainConfig
 	// Profile1RepairOut, when set, runs a genesis alloc repair pass
 	// (engine_v2_p1repair.go): fixable failures are repaired by a state
 	// injection before the transaction and the summed credits are written

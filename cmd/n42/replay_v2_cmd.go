@@ -85,7 +85,6 @@ var replayV2Command = &cli.Command{
 		&cli.Uint64Flag{Name: "bls-ramp-blocks", Usage: "Blocks over which the active pool ramps from one committee up to pool-size", Value: 1000000},
 		&cli.StringFlag{Name: "p1-genesis", Usage: "Profile-1 genesis JSON (n42Profile 1): re-derive every replayed block to the mixed production standard, profile 1, on this genesis; implies --tree qmdb and the committee evidence of its committeePool"},
 		&cli.StringFlag{Name: "p1-validator-keys", Usage: "JSON array of hex BLS secret keys of the p1 genesis's hotstuff.validators, in list order (header seals and CommitQCs)"},
-		&cli.BoolFlag{Name: "p1-source-tx-rules", Usage: "profile 1 diagnostic: execute the source transactions under the --chain config's fork rules instead of profile 1's (all forks at 0, Amsterdam)"},
 		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
 		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
 		&cli.BoolFlag{Name: "p1-prelude-inline", Usage: "profile 1 with --p1-prelude of a --funder-reserve genesis: pay the transfers at the start of the first source blocks instead of in prelude blocks, so that target and source heights agree; every run on the target needs the same flag"},
@@ -165,9 +164,6 @@ func runReplayV2(cliCtx *cli.Context) error {
 		}
 		if cfg.Profile1Extend && key == nil {
 			return errors.New("--p1-extend needs --p1-prelude and --p1-prelude-funder-key")
-		}
-		if cliCtx.Bool("p1-source-tx-rules") {
-			cfg.Profile1TxRules = cfg.ChainConfig
 		}
 	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" ||
 		cliCtx.Bool("p1-extend") || len(cliCtx.StringSlice("p1-extend-credits")) > 0 ||

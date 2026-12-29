@@ -20,7 +20,7 @@ continue the chain from its head.
 ## Owner decisions (2026-11-26)
 
 - **D1. One rule set for all history; the repair is by balances only, delivered by prelude transfers from one funder** (revised 2026-11-28).
-  - Every block executes under profile-1 / Amsterdam rules from block 0. No per-block exception to the source rules exists, no contract is predeployed, and no transaction is re-signed (historic gas limits stay). `--p1-source-tx-rules` stays a diagnostic only.
+  - Every block executes under profile-1 / Amsterdam rules from block 0. No per-block exception to the source rules exists, no contract is predeployed, and no transaction is re-signed (historic gas limits stay).
   - Root cause of the failures before the repair: a 21,000-gas transfer into a fresh account cannot pay the EIP-8037 new-account state gas (183,600). It halts with status 0 and moves no value. The recipient then cannot pay its own transactions (dropped, insufficient funds), and every later transaction of that sender is dropped on its nonce.
   - The repair credits two kinds of balance before history starts:
     - **precreate**: one wei to each fresh recipient of such a transfer. A non-empty account (EIP-161) is charged no new-account state gas.
@@ -277,8 +277,7 @@ mode appends instead.
   recovered.
 - **Rules.** The first run of a reserve-mode target records its rules in
   `replay_p1_rules`. A target built before this record gets it from its
-  first extension. The rules are `--p1-source-tx-rules` (with a digest of
-  that config), a digest of the target chain config, `--p1-source-rewards`
+  first extension. The rules are a digest of the target chain config, `--p1-source-rewards`
   and the gap settings. Every later run on the target must use the same
   rules. Each record holds them too. A new extension and a resumed one
   check the record's rules and genesis hash, the source hashes of H and

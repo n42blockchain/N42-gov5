@@ -198,7 +198,7 @@ func (e *EngineV2) p1PostTx(i int, h *block.Header, tx *transaction.Transaction,
 	}
 	// Before Amsterdam nothing but the transaction's own outcome is
 	// compared: every field must be the source's (AM51).
-	if haveSrc && !e.txRulesConfig().IsGlamsterdam(h.Time) {
+	if haveSrc && !e.cfg.ChainConfig.IsGlamsterdam(h.Time) {
 		src := e.p1SrcReceipts[i]
 		srcGas := src.CumulativeGasUsed // the source stores no other figure
 		if i > 0 && e.p1SrcReceipts[i-1] != nil {

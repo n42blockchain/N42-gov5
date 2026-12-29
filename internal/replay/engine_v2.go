@@ -1659,16 +1659,6 @@ func (e *EngineV2) replayBlockTxs(
 	return txs, receipts, usedGas, err
 }
 
-// txRulesConfig is the chain config transactions execute under: the target
-// config, or on a profile-1 replay with Profile1TxRules set, that config
-// (diagnostic: the source chain's own fork rules).
-func (e *EngineV2) txRulesConfig() *params.ChainConfig {
-	if e.cfg.Profile1TxRules != nil {
-		return e.cfg.Profile1TxRules
-	}
-	return e.cfg.ChainConfig
-}
-
 // replayTxs executes txs with srcHeader as the block context and returns the
 // transactions that applied, their receipts, the receipts' cumulative gas and
 // the header gas figure (internal.HeaderGasUsed: EIP-8037 under Amsterdam).
@@ -1682,7 +1672,7 @@ func (e *EngineV2) replayTxs(
 ) ([]*transaction.Transaction, block.Receipts, uint64, uint64, error) {
 	gp := new(common.GasPool).AddGas(srcHeader.GasLimit)
 	if len(txs) == 0 {
-		return nil, nil, 0, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, 0), nil
+		return nil, nil, 0, internal.HeaderGasUsed(e.cfg.ChainConfig, srcHeader, gp, 0), nil
 	}
 	srcBlkHash := blockHash
 	var (
@@ -1720,7 +1710,7 @@ func (e *EngineV2) replayTxs(
 
 		var pre p1TxState
 		if p1 {
-			pre = e.p1PreTx(ibs, tx, e.txRulesConfig().IsGlamsterdam(srcHeader.Time))
+			pre = e.p1PreTx(ibs, tx, e.cfg.ChainConfig.IsGlamsterdam(srcHeader.Time))
 			if e.p1Repair != nil && pre.shortGas {
 				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
 				pre.shortGas = false
@@ -1730,7 +1720,7 @@ func (e *EngineV2) replayTxs(
 		}
 		ibs.Prepare(tx.Hash(), srcBlkHash, i)
 		receipt, _, err := internal.ApplyTransaction(
-			e.txRulesConfig(), blockHashFunc, nil, &srcHeader.Coinbase,
+			e.cfg.ChainConfig, blockHashFunc, nil, &srcHeader.Coinbase,
 			gp, ibs, stateWriter, srcHeader, tx, &usedGas, vmCfg,
 		)
 		if hashErr != nil {
@@ -1767,7 +1757,7 @@ func (e *EngineV2) replayTxs(
 				}
 				ibs.Prepare(tx.Hash(), srcBlkHash, i)
 				receipt, _, err = internal.ApplyTransaction(
-					e.txRulesConfig(), blockHashFunc, nil, &srcHeader.Coinbase,
+					e.cfg.ChainConfig, blockHashFunc, nil, &srcHeader.Coinbase,
 					gp, ibs, stateWriter, srcHeader, tx, &usedGas, vmCfg,
 				)
 			}
@@ -1820,7 +1810,7 @@ func (e *EngineV2) replayTxs(
 	if hashErr != nil {
 		return nil, nil, 0, 0, hashErr
 	}
-	return replayed, receipts, usedGas, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, usedGas), nil
+	return replayed, receipts, usedGas, internal.HeaderGasUsed(e.cfg.ChainConfig, srcHeader, gp, usedGas), nil
 }
 
 // readParentInfo reads the parent hash and timestamp for the block before `from`.

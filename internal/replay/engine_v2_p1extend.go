@@ -205,10 +205,6 @@ func p1CheckProbe(r *P1ProbeResult, m *P1ExtensionManifest) error {
 // P1Rules are the run settings that decide the replayed blocks beyond the
 // genesis: every run on a reserve-mode target must use the same ones.
 type P1Rules struct {
-	// SourceTxRules is --p1-source-tx-rules; SourceTxRulesDigest the
-	// Keccak of the JSON of that source chain config (zero without it).
-	SourceTxRules       bool       `json:"sourceTxRules"`
-	SourceTxRulesDigest types.Hash `json:"sourceTxRulesDigest"`
 	// ChainConfigDigest is the Keccak of the JSON of the target chain
 	// config the run executes under.
 	ChainConfigDigest types.Hash `json:"chainConfigDigest"`
@@ -230,14 +226,9 @@ func p1ConfigDigest(v any) (types.Hash, error) {
 
 // p1Rules returns this run's rules.
 func (e *EngineV2) p1Rules() (P1Rules, error) {
-	r := P1Rules{SourceTxRules: e.cfg.Profile1TxRules != nil, SourceRewards: e.cfg.Profile1SourceRewards,
+	r := P1Rules{SourceRewards: e.cfg.Profile1SourceRewards,
 		FillGaps: e.cfg.FillGaps, GapPeriod: e.cfg.GapPeriod, GapTolerance: e.cfg.GapTolerance, GapMaxBlocks: e.cfg.GapMaxBlocks}
 	var err error
-	if r.SourceTxRules {
-		if r.SourceTxRulesDigest, err = p1ConfigDigest(e.cfg.Profile1TxRules); err != nil {
-			return r, err
-		}
-	}
 	r.ChainConfigDigest, err = p1ConfigDigest(e.cfg.ChainConfig)
 	return r, err
 }
@@ -267,7 +258,7 @@ func (e *EngineV2) p1CheckRules(want *P1Rules, what string) error {
 	if have != *want {
 		hb, _ := json.Marshal(&have)
 		wb, _ := json.Marshal(want)
-		return fmt.Errorf("the run's rules differ from %s (same --p1-genesis, --p1-source-tx-rules, --chain, --p1-source-rewards and gap flags needed): run %s, recorded %s", what, hb, wb)
+		return fmt.Errorf("the run's rules differ from %s (same --p1-genesis, --p1-source-rewards and gap flags needed): run %s, recorded %s", what, hb, wb)
 	}
 	return nil
 }
