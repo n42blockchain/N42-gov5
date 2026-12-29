@@ -17,6 +17,10 @@
 // target (gasLimit / elasticity) by summed gas limits, so the derived base
 // fee never rises during the prelude and the fee cap holds.
 //
+// With Profile1PreludeInline the transfers start the earliest source blocks
+// that have room instead (p1PlaceInline), so that target and source heights
+// agree; only those that would come too late there go to prelude blocks.
+//
 // The tip is one wei, not zero: a zero tip touches an empty coinbase without
 // crediting it, so every transfer would delete it again (EIP-161), and each
 // deletion drops the whole replay read cache (CachedStateWriter), which made
@@ -25,10 +29,12 @@
 package replay
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"sort"
 
@@ -41,6 +47,7 @@ import (
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
@@ -204,25 +211,79 @@ func p1PreludeMarker(blocks, txs uint64, digest types.Hash) []byte {
 	return append(b, digest[:]...)
 }
 
-// p1PreludePlan derives the prelude of this run from the configured deltas
-// and funder key; nil when the run has no prelude.
-func (e *EngineV2) p1PreludePlan(genesisBaseFee *uint256.Int) (txs []*transaction.Transaction, digest types.Hash, err error) {
-	if e.cfg.Profile1PreludeKey == nil {
-		return nil, types.Hash{}, nil
+// p1FirstFunding is the funding of a target's first run: the signed funder
+// transfers in nonce order, which of them start source blocks (none without
+// Profile1PreludeInline), and the digest the target records.
+type p1FirstFunding struct {
+	txs      []*transaction.Transaction
+	inline   []P1InlineBlock
+	perBlock int
+	digest   types.Hash
+}
+
+// p1PreludePlan derives the funding of this run from the configured deltas
+// and funder key; nil when the run has none. It is the same for every run on
+// a target: the placement depends on the deltas and the source alone.
+func (e *EngineV2) p1PreludePlan(ctx context.Context, genesisBaseFee *uint256.Int) (*p1FirstFunding, error) {
+	key := e.cfg.Profile1PreludeKey
+	if key == nil {
+		return nil, nil
 	}
-	transfers := P1PreludeTransfers(e.cfg.Profile1PreludeDeltas...)
-	gas := P1PreludeGasPerTx()
-	maxFee := P1PreludeMaxFee(genesisBaseFee)
-	funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
-	digest = P1PreludeDigest(funder, gas, maxFee, transfers)
-	txs, err = BuildP1PreludeTxs(e.cfg.ChainConfig.ChainID, e.cfg.Profile1PreludeKey, transfers, gas, maxFee)
-	return txs, digest, err
+	var (
+		f         = new(p1FirstFunding)
+		transfers = P1PreludeTransfers(e.cfg.Profile1PreludeDeltas...)
+		gas       = P1PreludeGasPerTx()
+		maxFee    = P1PreludeMaxFee(genesisBaseFee)
+		funder    = crypto.PubkeyToAddress(key.PublicKey)
+	)
+	if e.cfg.Profile1PreludeInline {
+		to, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+		if err != nil {
+			return nil, err
+		}
+		if to == 0 {
+			return nil, errors.New("--p1-prelude-inline needs the reward delta of a --funder-reserve genesis (--p1-prelude)")
+		}
+		if err := e.srcDB.View(ctx, func(srcTx kv.Tx) error {
+			last := rawdb.ReadHeaderByNumber(srcTx, to)
+			if last == nil {
+				return fmt.Errorf("source block %d missing", to)
+			}
+			// Before Amsterdam a transfer into an empty account costs no
+			// more than any other.
+			if !e.cfg.ChainConfig.IsGlamsterdam(last.Time) {
+				gas = params.TxGas
+			}
+			f.inline, err = e.p1PlaceInline(srcTx, e.cfg.Profile1PreludeDeltas, transfers, 0, to, maxFee, gas)
+			return err
+		}); err != nil {
+			return nil, fmt.Errorf("--p1-prelude-inline: %w", err)
+		}
+		f.digest = P1ExtensionDigest(0, to, 0, funder, gas, maxFee, transfers, f.inline)
+	} else {
+		f.digest = P1PreludeDigest(funder, gas, maxFee, transfers)
+	}
+	f.perBlock = P1PreludeTxsPerBlock(e.cfg.ChainConfig.HotStuff.GasLimit, gas)
+	var err error
+	f.txs, err = BuildP1PreludeTxs(e.cfg.ChainConfig.ChainID, key, transfers, gas, maxFee)
+	return f, err
+}
+
+// p1SetInline hands the funder transfers of the first run that start source
+// blocks to p1Block, and returns the prelude blocks of the rest.
+func (e *EngineV2) p1SetInline(f *p1FirstFunding) [][]*transaction.Transaction {
+	blocks, inline := p1SplitTransfers(f.txs, f.inline, f.perBlock)
+	if len(inline) > 0 && e.p1Inline == nil {
+		e.p1Inline = make(map[uint64][]*transaction.Transaction, len(inline))
+	}
+	maps.Copy(e.p1Inline, inline) // an extension's blocks lie above these
+	return blocks
 }
 
 // p1PreludeCheckResume refuses to continue a target whose prelude record
 // differs from this run's (a target without prelude resumed with one, or
-// the other way round, or other deltas or another funder).
-func (e *EngineV2) p1PreludeCheckResume(tx kv.Tx, genesisBaseFee *uint256.Int) error {
+// the other way round, or other deltas, placement or another funder).
+func (e *EngineV2) p1PreludeCheckResume(ctx context.Context, tx kv.Tx, genesisBaseFee *uint256.Int) error {
 	if e.p1PreludeChecked {
 		return nil
 	}
@@ -237,12 +298,14 @@ func (e *EngineV2) p1PreludeCheckResume(tx kv.Tx, genesisBaseFee *uint256.Int) e
 	if len(have) != 48 {
 		return errors.New("replay profile 1: --p1-prelude given but the target has no prelude blocks")
 	}
-	transfers := P1PreludeTransfers(e.cfg.Profile1PreludeDeltas...)
-	funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
-	digest := P1PreludeDigest(funder, P1PreludeGasPerTx(), P1PreludeMaxFee(genesisBaseFee), transfers)
-	if types.BytesToHash(have[16:]) != digest {
-		return errors.New("replay profile 1: the target's prelude differs from --p1-prelude / --p1-prelude-funder-key")
+	f, err := e.p1PreludePlan(ctx, genesisBaseFee)
+	if err != nil {
+		return err
 	}
+	if types.BytesToHash(have[16:]) != f.digest {
+		return errors.New("replay profile 1: the target's prelude differs from --p1-prelude / --p1-prelude-funder-key / --p1-prelude-inline")
+	}
+	e.p1SetInline(f)
 	return nil
 }
 
@@ -251,15 +314,16 @@ func (e *EngineV2) p1PreludeCheckResume(tx kv.Tx, genesisBaseFee *uint256.Int) e
 // number. Without a prelude it returns (parentHash, 1). The blocks are
 // sealed like any replayed block (P1Sealer: header, CommitQC, committee
 // evidence, slot-grid time one slot after the parent).
-func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
+func (e *EngineV2) p1Prelude(ctx context.Context, dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
 	genesisBaseFee *uint256.Int, parentHash types.Hash) (types.Hash, uint64, error) {
 
 	e.p1PreludeChecked = true
-	txs, digest, err := e.p1PreludePlan(genesisBaseFee)
-	if err != nil || txs == nil {
+	f, err := e.p1PreludePlan(ctx, genesisBaseFee)
+	if err != nil || f == nil || f.txs == nil {
 		return parentHash, 1, err
 	}
-	blocks := PackP1Prelude(txs, P1PreludeTxsPerBlock(e.cfg.ChainConfig.HotStuff.GasLimit, P1PreludeGasPerTx()))
+	txs := f.txs
+	blocks := e.p1SetInline(f)
 	number := uint64(1)
 	defer func() { e.p1PreludeBlock = nil }()
 	for _, btxs := range blocks {
@@ -271,7 +335,7 @@ func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 		parentHash = blk.Hash()
 		number++
 	}
-	if err := dstTx.Put(modules.QMDBMeta, p1PreludeKey, p1PreludeMarker(uint64(len(blocks)), uint64(len(txs)), digest)); err != nil {
+	if err := dstTx.Put(modules.QMDBMeta, p1PreludeKey, p1PreludeMarker(uint64(len(blocks)), uint64(len(txs)), f.digest)); err != nil {
 		return parentHash, number, fmt.Errorf("write prelude marker: %w", err)
 	}
 	// A reward delta (reserve-mode genesis) makes its source head the
@@ -290,8 +354,9 @@ func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 		}
 	}
 	e.stats.P1Diag.Add("prelude_blocks", uint64(len(blocks)))
+	e.stats.P1Diag.Add("prelude_inline_blocks", uint64(len(f.inline)))
 	e.stats.P1Diag.Add("prelude_txs", uint64(len(txs)))
-	e.log.Info("profile-1 prelude written", "blocks", len(blocks), "transfers", len(txs),
+	e.log.Info("profile-1 prelude written", "blocks", len(blocks), "inlineBlocks", len(f.inline), "transfers", len(txs),
 		"funder", crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey).Hex())
 	return parentHash, number, nil
 }

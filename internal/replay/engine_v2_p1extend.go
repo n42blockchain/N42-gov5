@@ -530,12 +530,13 @@ func p1PlaceTransfers(due []uint64, from, to uint64, capacity func(n uint64) (in
 type p1FeeBound struct {
 	cfg       *params.ChainConfig
 	prev, cur *uint256.Int
+	gasPerTx  uint64 // gas limit of one funder transfer
 }
 
 // newP1FeeBound starts at the base fee of the block after the head. The gas
 // the head itself used isn't in that fee yet: it counts as a full block.
 func newP1FeeBound(cfg *params.ChainConfig, baseFee *uint256.Int) (*p1FeeBound, error) {
-	b := &p1FeeBound{cfg: cfg, prev: baseFee, cur: baseFee}
+	b := &p1FeeBound{cfg: cfg, prev: baseFee, cur: baseFee, gasPerTx: P1PreludeGasPerTx()}
 	return b, b.add(cfg.HotStuff.GasLimit)
 }
 
@@ -569,7 +570,7 @@ func (b *p1FeeBound) room(txs []*transaction.Transaction, maxFee *uint256.Int) (
 		used += min(tx.Gas(), limit-used)
 	}
 	if used < target && !b.max().Gt(maxFee) {
-		n = int((target - used) / P1PreludeGasPerTx())
+		n = int((target - used) / b.gasPerTx)
 	}
 	if n > 0 {
 		used = target // the transfers may fill the block to the target
@@ -917,42 +918,50 @@ func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64, maxFe
 		if !inline {
 			return nil
 		}
-		dueOf := make(map[types.Address]uint64, len(x.transfers))
-		for _, d := range deltas {
-			for a, en := range d.Entries {
-				// An unknown source block counts as the first one.
-				n := min(max(en.SourceBlock, from+1), to)
-				if have, ok := dueOf[a]; !ok || n < have {
-					dueOf[a] = n
-				}
-			}
-		}
-		sort.SliceStable(x.transfers, func(i, j int) bool { return dueOf[x.transfers[i].To] < dueOf[x.transfers[j].To] })
-		due := make([]uint64, len(x.transfers))
-		for i, t := range x.transfers {
-			due[i] = dueOf[t.To]
-		}
-		// The gas limits of a block's source transactions plus its transfers
-		// stay within the gas target: every source transaction still fits,
-		// and the transfers never raise the base fee. The source
-		// transactions of earlier blocks can: a block whose base fee might
-		// exceed the fee cap takes no transfer.
-		fee, err := newP1FeeBound(e.cfg.ChainConfig, new(uint256.Int).Rsh(maxFee, 1))
-		if err != nil {
-			return err
-		}
-		_, x.inline, err = p1PlaceTransfers(due, from, to, func(n uint64) (int, error) {
-			blk, err := rawdb.ReadBlockByNumber(srcTx, n)
-			if err != nil || blk == nil {
-				return 0, fmt.Errorf("source block %d missing: %v", n, err)
-			}
-			return fee.room(blk.Transactions(), maxFee)
-		})
+		x.inline, err = e.p1PlaceInline(srcTx, deltas, x.transfers, from, to, maxFee, P1PreludeGasPerTx())
 		return err
 	}); err != nil {
 		return nil, fmt.Errorf("--p1-extend: %w", err)
 	}
 	return x, nil
+}
+
+// p1PlaceInline orders transfers by the source block that first needs them,
+// then by address, and places them into the source blocks from+1..to.
+func (e *EngineV2) p1PlaceInline(srcTx kv.Tx, deltas []*P1AllocDelta, transfers []P1PreludeTransfer, from, to uint64, maxFee *uint256.Int, gasPerTx uint64) ([]P1InlineBlock, error) {
+	dueOf := make(map[types.Address]uint64, len(transfers))
+	for _, d := range deltas {
+		for a, en := range d.Entries {
+			// An unknown source block counts as the first one.
+			n := min(max(en.SourceBlock, from+1), to)
+			if have, ok := dueOf[a]; !ok || n < have {
+				dueOf[a] = n
+			}
+		}
+	}
+	sort.SliceStable(transfers, func(i, j int) bool { return dueOf[transfers[i].To] < dueOf[transfers[j].To] })
+	due := make([]uint64, len(transfers))
+	for i, t := range transfers {
+		due[i] = dueOf[t.To]
+	}
+	// The gas limits of a block's source transactions plus its transfers
+	// stay within the gas target: every source transaction still fits,
+	// and the transfers never raise the base fee. The source
+	// transactions of earlier blocks can: a block whose base fee might
+	// exceed the fee cap takes no transfer.
+	fee, err := newP1FeeBound(e.cfg.ChainConfig, new(uint256.Int).Rsh(maxFee, 1))
+	if err != nil {
+		return nil, err
+	}
+	fee.gasPerTx = gasPerTx
+	_, inline, err := p1PlaceTransfers(due, from, to, func(n uint64) (int, error) {
+		blk, err := rawdb.ReadBlockByNumber(srcTx, n)
+		if err != nil || blk == nil {
+			return 0, fmt.Errorf("source block %d missing: %v", n, err)
+		}
+		return fee.room(blk.Transactions(), maxFee)
+	})
+	return inline, err
 }
 
 // p1ExtendPlan plans a new extension of source from+1..to on the target's

@@ -101,6 +101,7 @@ type EngineV2 struct {
 	p1SrcReceipts block.Receipts
 	p1Dropped     map[types.Address]struct{}
 	p1Unfunded    map[types.Address]struct{}
+	p1Diffs       uint64 // outcomes that differ from the source receipt
 	// p1Repair accumulates the genesis alloc delta of a repair pass (nil
 	// when cfg.Profile1RepairOut is empty).
 	p1Repair *P1AllocDelta
@@ -935,10 +936,10 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 					return err
 				}
 				// A fresh target: the prelude blocks come first.
-				if parentHash, newBlockNum, err = e.p1Prelude(dstTx, histAgg, qmdbRC, genesisHeader.BaseFee, parentHash); err != nil {
+				if parentHash, newBlockNum, err = e.p1Prelude(ctx, dstTx, histAgg, qmdbRC, genesisHeader.BaseFee, parentHash); err != nil {
 					return err
 				}
-			} else if err := e.p1PreludeCheckResume(dstTx, genesisHeader.BaseFee); err != nil {
+			} else if err := e.p1PreludeCheckResume(ctx, dstTx, genesisHeader.BaseFee); err != nil {
 				return err
 			}
 			if e.p1Ext != nil {
@@ -1719,7 +1720,7 @@ func (e *EngineV2) replayTxs(
 
 		var pre p1TxState
 		if p1 {
-			pre = e.p1PreTx(ibs, tx)
+			pre = e.p1PreTx(ibs, tx, e.txRulesConfig().IsGlamsterdam(srcHeader.Time))
 			if e.p1Repair != nil && pre.shortGas {
 				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
 				pre.shortGas = false
@@ -1803,12 +1804,12 @@ func (e *EngineV2) replayTxs(
 				)
 			}
 			if p1 {
-				e.p1PostTx(i-e.p1Funder, tx, pre, nil, err)
+				e.p1PostTx(i-e.p1Funder, srcHeader, tx, pre, nil, err)
 			}
 			continue
 		}
 		if p1 {
-			e.p1PostTx(i-e.p1Funder, tx, pre, receipt, nil)
+			e.p1PostTx(i-e.p1Funder, srcHeader, tx, pre, receipt, nil)
 		}
 		replayed = append(replayed, tx)
 		receipts = append(receipts, receipt)

@@ -175,8 +175,12 @@ func main() {
 			alloc[a] = acc
 		}
 	}
+	// The source block that first pays an address or holds a transaction
+	// from or to it: --p1-prelude-inline pays it no later.
+	var sourceFirst map[types.Address]uint64
 	if *source != "" {
-		prefund, entries, err := sourceRewards(*source, *sourceTo)
+		prefund, entries, first, err := sourceRewards(*source, *sourceTo, alloc)
+		sourceFirst = first
 		must(err)
 		total := new(big.Int)
 		for a, amt := range prefund {
@@ -212,7 +216,7 @@ func main() {
 			must(os.WriteFile(*prefundOut, enc, 0o644))
 		}
 		if reserve != nil {
-			d, err := rewardDelta(prefund, *sourceTo)
+			d, err := rewardDelta(prefund, *sourceTo, sourceFirst)
 			must(err)
 			must(replay.WriteP1AllocDelta(*rewardDeltaOut, d))
 			preludeDelta = append(preludeDelta, *rewardDeltaOut)
@@ -226,7 +230,7 @@ func main() {
 		fmt.Printf("extra alloc %s: %d addresses, %d precreated, %s wei\n", path, len(d.Entries), countPrecreates(d), d.Total().Dec())
 	}
 	if threshold.Sign() > 0 {
-		moved, zeros, kept, err := splitBalanceOnly(alloc, threshold)
+		moved, zeros, kept, err := splitBalanceOnly(alloc, threshold, sourceFirst)
 		must(err)
 		must(replay.WriteP1AllocDelta(*movedOut, moved))
 		preludeDelta = append(preludeDelta, *movedOut)
@@ -342,16 +346,25 @@ func readValidatorSecrets(path string) ([]blsSecret, error) {
 }
 
 // sourceRewards sums every source block's body rewards per address.
-func sourceRewards(dir string, to uint64) (map[types.Address]*big.Int, uint64, error) {
+func sourceRewards(dir string, to uint64, alloc conf.GenesisAlloc) (map[types.Address]*big.Int, uint64, map[types.Address]uint64, error) {
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
 	db, err := mdbx.NewMDBX(log.New()).Path(dir + "/chaindata").Label(kv.ChainDB).
 		MapSize(2 * datasize.TB).Readonly().Accede().Open(context.Background())
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer db.Close()
 	sums := map[types.Address]*big.Int{}
+	first := map[types.Address]uint64{}
+	seen := func(a *types.Address, n uint64) {
+		if a == nil || first[*a] != 0 {
+			return
+		}
+		if _, ok := alloc[*a]; ok || sums[*a] != nil {
+			first[*a] = n
+		}
+	}
 	var entries uint64
 	err = db.View(context.Background(), func(tx kv.Tx) error {
 		if to == 0 {
@@ -380,11 +393,16 @@ func sourceRewards(dir string, to uint64) (map[types.Address]*big.Int, uint64, e
 					sums[r.Address] = s
 				}
 				s.Add(s, r.Amount.ToBig())
+				seen(&r.Address, n)
+			}
+			for _, t := range blk.Transactions() {
+				seen(t.From(), n)
+				seen(t.To(), n)
 			}
 		}
 		return nil
 	})
-	return sums, entries, err
+	return sums, entries, first, err
 }
 
 func must(err error) {
@@ -437,7 +455,7 @@ func parseThresholdWei(v string) (*big.Int, error) {
 // with code, storage or a nonce and balance-only accounts at or above the
 // threshold stay. It returns the delta, the number of deleted zero-balance
 // accounts and the number of balance-only accounts kept.
-func splitBalanceOnly(alloc conf.GenesisAlloc, threshold *big.Int) (*replay.P1AllocDelta, int, int, error) {
+func splitBalanceOnly(alloc conf.GenesisAlloc, threshold *big.Int, first map[types.Address]uint64) (*replay.P1AllocDelta, int, int, error) {
 	moved := replay.NewP1AllocDelta()
 	zeros, kept := 0, 0
 	for a, acc := range alloc {
@@ -460,7 +478,7 @@ func splitBalanceOnly(alloc conf.GenesisAlloc, threshold *big.Int) (*replay.P1Al
 			if overflow {
 				return nil, 0, 0, fmt.Errorf("alloc %s: balance overflows 256 bits", a.Hex())
 			}
-			moved.Entries[a] = &replay.P1DeltaEntry{Address: a, Wei: *w}
+			moved.Entries[a] = &replay.P1DeltaEntry{Address: a, Wei: *w, SourceBlock: first[a]}
 			delete(alloc, a)
 		default:
 			kept++
@@ -484,7 +502,7 @@ func parseReserveWei(v string) (*big.Int, error) {
 
 // rewardDelta turns the summed source rewards into a reward delta carrying
 // its source head.
-func rewardDelta(prefund map[types.Address]*big.Int, sourceTo uint64) (*replay.P1AllocDelta, error) {
+func rewardDelta(prefund map[types.Address]*big.Int, sourceTo uint64, first map[types.Address]uint64) (*replay.P1AllocDelta, error) {
 	d := replay.NewP1AllocDelta()
 	d.SourceTo = sourceTo
 	for a, amt := range prefund {
@@ -492,7 +510,7 @@ func rewardDelta(prefund map[types.Address]*big.Int, sourceTo uint64) (*replay.P
 		if overflow {
 			return nil, fmt.Errorf("reward of %s overflows 256 bits", a.Hex())
 		}
-		d.Entries[a] = &replay.P1DeltaEntry{Address: a, Wei: *w}
+		d.Entries[a] = &replay.P1DeltaEntry{Address: a, Wei: *w, SourceBlock: first[a]}
 	}
 	return d, nil
 }

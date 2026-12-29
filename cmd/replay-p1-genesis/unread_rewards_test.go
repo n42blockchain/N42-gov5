@@ -47,13 +47,13 @@ func TestSourceRewardsRefusesUnreadRewards(t *testing.T) {
 		}
 		return rawdb.WriteCanonicalHash(tx, blk.Hash(), 1)
 	})
-	if sums, n, err := sourceRewards(dir, 1); err != nil || n != 1 || sums[to] == nil || sums[to].Uint64() != 7 {
+	if sums, n, first, err := sourceRewards(dir, 1, nil); err != nil || n != 1 || first[to] != 1 || sums[to] == nil || sums[to].Uint64() != 7 {
 		t.Fatalf("good record: %v, %d, %v", sums, n, err)
 	}
 	update(func(tx kv.RwTx) error {
 		return tx.Put(modules.BlockRewards, modules.BlockBodyKey(1, blk.Hash()), make([]byte, 41))
 	})
-	if _, _, err := sourceRewards(dir, 1); !errors.Is(err, rawdb.ErrRecordLength) || !strings.Contains(err.Error(), "source block 1") {
+	if _, _, _, err := sourceRewards(dir, 1, nil); !errors.Is(err, rawdb.ErrRecordLength) || !strings.Contains(err.Error(), "source block 1") {
 		t.Errorf("record of a wrong length: %v", err)
 	}
 }

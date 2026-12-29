@@ -118,6 +118,10 @@ type ConfigV2 struct {
 	// every delta address with its summed delta. The key is secret.
 	Profile1PreludeDeltas []*P1AllocDelta
 	Profile1PreludeKey    *ecdsa.PrivateKey
+	// Profile1PreludeInline pays them at the start of the earliest source
+	// blocks with room instead; prelude blocks take only what would come
+	// too late there.
+	Profile1PreludeInline bool
 	// Profile1Extend extends a reserve-mode target past its funded source
 	// head (engine_v2_p1extend.go): extension blocks after the head pay the
 	// source rewards of the new range and Profile1ExtendCredits (repair

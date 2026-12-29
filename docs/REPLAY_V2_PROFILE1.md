@@ -347,6 +347,29 @@ to the same head. The tests also cover these cases:
 - rules and record mismatches;
 - appends that do not match their probe.
 
+## Amsterdam after the history (2026-12-29)
+
+`config.amsterdamTime` of a profile-1 genesis may be a time T after the source
+head. Every replayed block then runs under Osaka's rules as the source did: no
+new-account state gas, no 2^24 gas cap, no calldata floor, no EIP-7708 logs.
+So no repair pass, precreate or top-up is needed, and the target has one block
+per source block:
+
+- Genesis: reserve mode with `--prelude-threshold`, no `--prelude-delta`.
+  `replay-p1-genesis` notes in the reward and moved-account files the source
+  block that first pays an address or holds a transaction from or to it.
+- Replay: `--p1-prelude-inline --fill-gaps=false` with both files as
+  `--p1-prelude`. The funder transfers start the first source blocks with
+  room, each no later than the block noted for its address. A transfer takes
+  21,000 gas there. Those that would come too late go to prelude blocks; the
+  log line `profile-1 prelude written` gives their number (`blocks`). Every
+  run on the target needs the flag.
+- Comparison: for blocks before T each outcome is compared with the source
+  receipt, field by field: status, gas used, logs. `p1Diag` counts
+  `src_receipt_equal` and `src_receipt_diff_<fields>`, and the log names the
+  first 1,000 differences. Where the source stored no receipts, the receipts
+  root tells the same (`ReceiptMismatch`; the funder's gas is taken out).
+
 ## Block witness is opt-in (2026-12-10)
 
 `replay-v2` no longer writes the per-block execution witness (state-read

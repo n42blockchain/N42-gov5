@@ -13,7 +13,10 @@
 package replay
 
 import (
+	"bytes"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -101,8 +104,9 @@ func p1NewAccountShort(ibs *state.IntraBlockState, tx *transaction.Transaction, 
 	return true, tx.Gas() < intrinsic+vm2.NewAccountStateGas
 }
 
-// p1PreTx inspects tx before it runs.
-func (e *EngineV2) p1PreTx(ibs *state.IntraBlockState, tx *transaction.Transaction) p1TxState {
+// p1PreTx inspects tx before it runs. Only Amsterdam charges the new-account
+// state gas.
+func (e *EngineV2) p1PreTx(ibs *state.IntraBlockState, tx *transaction.Transaction, amsterdam bool) p1TxState {
 	var s p1TxState
 	f := tx.From()
 	if f == nil {
@@ -110,15 +114,36 @@ func (e *EngineV2) p1PreTx(ibs *state.IntraBlockState, tx *transaction.Transacti
 	}
 	s.from, s.known = *f, true
 	s.nonceOK = ibs.GetNonce(s.from) == tx.Nonce()
-	if s.nonceOK {
+	if s.nonceOK && amsterdam {
 		s.newAccount, s.shortGas = p1NewAccountShort(ibs, tx, s.from)
 	}
 	return s
 }
 
-// p1PostTx records the outcome of source transaction i: receipt is nil when
-// the transaction was dropped with dropErr.
-func (e *EngineV2) p1PostTx(i int, tx *transaction.Transaction, pre p1TxState, receipt *block.Receipt, dropErr error) {
+// p1DiffLogCap bounds the outcome differences a run logs one by one.
+const p1DiffLogCap = 1000
+
+// p1SourceDiff names what differs between a source receipt and the replayed
+// one: status, gas, logs; "" when nothing does.
+func p1SourceDiff(src, got *block.Receipt, srcGas uint64) string {
+	var d []string
+	if src.Status != got.Status {
+		d = append(d, "status")
+	}
+	if srcGas != got.GasUsed {
+		d = append(d, "gas")
+	}
+	if !slices.EqualFunc(src.Logs, got.Logs, func(a, b *block.Log) bool {
+		return a.Address == b.Address && slices.Equal(a.Topics, b.Topics) && bytes.Equal(a.Data, b.Data)
+	}) {
+		d = append(d, "logs")
+	}
+	return strings.Join(d, "+")
+}
+
+// p1PostTx records the outcome of source transaction i of the block h:
+// receipt is nil when the transaction was dropped with dropErr.
+func (e *EngineV2) p1PostTx(i int, h *block.Header, tx *transaction.Transaction, pre p1TxState, receipt *block.Receipt, dropErr error) {
 	d := &e.stats.P1Diag
 	srcStatus, haveSrc := uint64(0), false
 	if i < len(e.p1SrcReceipts) && e.p1SrcReceipts[i] != nil {
@@ -169,6 +194,24 @@ func (e *EngineV2) p1PostTx(i int, tx *transaction.Transaction, pre p1TxState, r
 			}
 		} else {
 			d.Add("status0_other", 1)
+		}
+	}
+	// Before Amsterdam nothing but the transaction's own outcome is
+	// compared: every field must be the source's (AM51).
+	if haveSrc && !e.txRulesConfig().IsGlamsterdam(h.Time) {
+		src := e.p1SrcReceipts[i]
+		srcGas := src.CumulativeGasUsed // the source stores no other figure
+		if i > 0 && e.p1SrcReceipts[i-1] != nil {
+			srcGas -= e.p1SrcReceipts[i-1].CumulativeGasUsed
+		}
+		if diff := p1SourceDiff(src, receipt, srcGas); diff == "" {
+			d.Add("src_receipt_equal", 1)
+		} else {
+			d.Add("src_receipt_diff_"+diff, 1)
+			if e.p1Diffs++; e.p1Diffs <= p1DiffLogCap {
+				e.log.Warn("outcome differs from the source", "block", h.Number.Uint64(), "txIdx", i, "hash", tx.Hash(), "differs", diff,
+					"status", receipt.Status, "srcStatus", src.Status, "gas", receipt.GasUsed, "srcGas", srcGas, "gasLimit", tx.Gas(), "logs", len(receipt.Logs), "srcLogs", len(src.Logs))
+			}
 		}
 	}
 	if haveSrc {

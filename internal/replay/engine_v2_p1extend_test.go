@@ -73,7 +73,7 @@ func p1xKeys(t *testing.T, tag string) []blscommon.SecretKey {
 // p1xGenesis builds a reserve-mode profile-1 genesis the way
 // replay-p1-genesis does, from the standard genesis: the validators of sks,
 // a small committee pool, the funder holding reserve, plus alloc.
-func p1xGenesis(t *testing.T, sks []blscommon.SecretKey, funder types.Address, reserve *uint256.Int, alloc map[types.Address]*uint256.Int) *conf.Genesis {
+func p1xGenesis(t *testing.T, sks []blscommon.SecretKey, funder types.Address, reserve *uint256.Int, alloc map[types.Address]*uint256.Int, edit ...func(cfg map[string]any)) *conf.Genesis {
 	t.Helper()
 	raw, err := os.ReadFile("../testdata/profile1/standard_genesis.json")
 	require.NoError(t, err)
@@ -91,6 +91,9 @@ func p1xGenesis(t *testing.T, sks []blscommon.SecretKey, funder types.Address, r
 	hsm["gasLimit"] = p1xGasLimit
 	hsm["devBlockReward"] = "0"
 	hsm["committeePool"] = map[string]any{"seedHex": hexutil.Encode(p1tSeed[:]), "poolSize": 64, "committeeSize": 8, "rampBlocks": 4}
+	for _, f := range edit {
+		f(cfgm)
+	}
 	doc["gasLimit"] = fmt.Sprintf("0x%x", p1xGasLimit)
 	am := doc["alloc"].(map[string]any)
 	am[funder.Hex()] = map[string]any{"balance": reserve.Dec()}
@@ -273,6 +276,7 @@ type p1xRun struct {
 	witness    bool   // --block-witness
 
 	sourceRewards bool // --p1-source-rewards
+	inline        bool // --p1-prelude-inline
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -304,6 +308,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.Profile1TailBundle = r.tailBundle
 	cfg.WriteBlockWitness = r.witness
 	cfg.Profile1SourceRewards = r.sourceRewards
+	cfg.Profile1PreludeInline = r.inline
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress

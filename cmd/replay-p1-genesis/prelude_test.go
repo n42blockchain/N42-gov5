@@ -116,7 +116,7 @@ func TestSplitBalanceOnly(t *testing.T) {
 		{0x08}: {Balance: "0", Nonce: 1},                             // kept: nonce, zero
 		{0x09}: {Balance: "0x10"},                                    // moved (hex)
 	}
-	moved, zeros, kept, err := splitBalanceOnly(alloc, thr)
+	moved, zeros, kept, err := splitBalanceOnly(alloc, thr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

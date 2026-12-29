@@ -247,10 +247,10 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	// run out of gas, and later calls to that missing contract then change
 	// status or logs. cmd/replay-receipt-diff separates these classes; the
 	// full-chain result is in docs/REPLAY_V2_PROFILE1.md ("Receipt
-	// comparison against the source"). A block that starts with funder
-	// transfers counts as a mismatch: its cumulative gas holds theirs.
+	// comparison against the source"). Before Amsterdam every block must
+	// match. The gas of leading funder transfers is taken out.
 	if srcHeader != nil {
-		if hash.DeriveSha(block.Receipts(receipts[funder:])) == srcHeader.ReceiptHash && len(applied) == len(txs) {
+		if hash.DeriveSha(p1SourceReceipts(receipts, funder)) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
 		} else {
 			e.stats.ReceiptMismatch.Add(1)
@@ -274,6 +274,22 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 		}
 	}
 	return blk, nil
+}
+
+// p1SourceReceipts returns the receipts after the leading funder transfers,
+// with the cumulative gas they have without those.
+func p1SourceReceipts(receipts block.Receipts, funder int) block.Receipts {
+	if funder == 0 || len(receipts) == funder {
+		return receipts[funder:]
+	}
+	before := receipts[funder-1].CumulativeGasUsed
+	out := make(block.Receipts, len(receipts)-funder)
+	for i, r := range receipts[funder:] {
+		c := *r
+		c.CumulativeGasUsed -= before
+		out[i] = &c
+	}
+	return out
 }
 
 // p1Exec is the state transition of one profile-1 block (p1Execute).

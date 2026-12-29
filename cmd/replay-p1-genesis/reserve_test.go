@@ -38,14 +38,14 @@ func TestParseReserveWei(t *testing.T) {
 }
 
 func TestRewardDelta(t *testing.T) {
-	d, err := rewardDelta(map[types.Address]*big.Int{{0x01}: big.NewInt(5), {0x02}: big.NewInt(7)}, 9)
+	d, err := rewardDelta(map[types.Address]*big.Int{{0x01}: big.NewInt(5), {0x02}: big.NewInt(7)}, 9, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.SourceTo != 9 || len(d.Entries) != 2 || d.Total().Uint64() != 12 {
 		t.Fatalf("delta %+v", d)
 	}
-	if _, err := rewardDelta(map[types.Address]*big.Int{{0x01}: new(big.Int).Lsh(big.NewInt(1), 256)}, 1); err == nil {
+	if _, err := rewardDelta(map[types.Address]*big.Int{{0x01}: new(big.Int).Lsh(big.NewInt(1), 256)}, 1, nil); err == nil {
 		t.Error("overflow: want an error")
 	}
 }
