@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,10 +62,11 @@ type e1FramesAhead struct {
 }
 
 // queue hands every queued block above committedNum whose frames are in
-// memory to the writer, once each, and forgets entries at or below it.
-func (a *e1FramesAhead) queue(bc *BlockChain, list []*lagQueued, committedNum uint64) {
+// memory to the writer, once each, and forgets entries at or below it. It
+// returns the list's entries.
+func (a *e1FramesAhead) queue(bc *BlockChain, list []*lagQueued, committedNum uint64) map[types.Hash]*e1AheadWrite {
 	if rawdb.FrameStore() == nil {
-		return
+		return nil
 	}
 	a.once.Do(func() {
 		a.entries = make(map[types.Hash]*e1AheadWrite)
@@ -76,6 +78,7 @@ func (a *e1FramesAhead) queue(bc *BlockChain, list []*lagQueued, committedNum ui
 		go a.loop(ctx)
 	})
 	added := false
+	out := make(map[types.Hash]*e1AheadWrite, len(list))
 	a.mu.Lock()
 	for h, e := range a.entries {
 		if e.n <= committedNum {
@@ -88,15 +91,27 @@ func (a *e1FramesAhead) queue(bc *BlockChain, list []*lagQueued, committedNum ui
 		if n <= committedNum {
 			continue
 		}
-		if _, ok := a.entries[b.Hash()]; ok {
+		if e, ok := a.entries[b.Hash()]; ok {
+			out[b.Hash()] = e
 			continue
 		}
 		body, ok := b.Body().(*block.Body)
-		if !ok || !body.IsFrameBody() || len(body.FrameData) != len(body.FrameHashes) || len(body.FrameData) == 0 {
+		if !ok || len(body.FrameData) != len(body.FrameHashes) || !body.IsFrameBody() && !perfU1Bodies {
 			continue
 		}
 		e := &e1AheadWrite{n: n, hashes: body.FrameHashes, raws: body.FrameData, done: make(chan struct{})}
+		if perfU1Bodies {
+			// The block itself (header, frame list), under its own hash.
+			raw, err := b.Marshal()
+			if err != nil {
+				log.Error("e1 light: block not encoded for the frame store", "n", n, "err", err)
+				continue
+			}
+			e.hashes = append(slices.Clone(e.hashes), b.Hash())
+			e.raws = append(slices.Clone(e.raws), raw)
+		}
 		a.entries[b.Hash()] = e
+		out[b.Hash()] = e
 		a.work = append(a.work, e)
 		added = true
 	}
@@ -107,6 +122,7 @@ func (a *e1FramesAhead) queue(bc *BlockChain, list []*lagQueued, committedNum ui
 		default:
 		}
 	}
+	return out
 }
 
 // queued returns the blocks waiting for the writer.

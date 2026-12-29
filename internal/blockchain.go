@@ -99,6 +99,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := checkPerfU1Config(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	if err := checkPerfS2Config(config); err != nil {
 		cancel()
 		return nil, err

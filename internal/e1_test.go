@@ -31,13 +31,14 @@ import (
 // stored results equal the executor's, its leader gate opens on them and
 // its availability check of the next header passes against them.
 func TestE1LightFollowsExecutor(t *testing.T) {
-	for _, mode := range []string{"stored", "early", "prefetch", "lazy", "lazycheck", "ahead", "aheadprefetch"} {
+	for _, mode := range []string{"stored", "early", "prefetch", "lazy", "lazycheck", "ahead", "aheadprefetch", "u1bodies"} {
 		t.Run(mode, func(t *testing.T) {
 			defer SetE1EarlyForTest(mode != "stored")()
 			defer SetE1PrefetchForTest(mode == "prefetch" || mode == "aheadprefetch")()
 			ahead := mode == "ahead" || mode == "aheadprefetch"
 			defer SetE1FramesAheadForTest(ahead)()
-			if ahead {
+			defer SetPerfU1BodiesForTest(mode == "u1bodies")()
+			if ahead || mode == "u1bodies" {
 				fdb := memdb.New(t.TempDir())
 				defer fdb.Close()
 				defer rawdb.SetFrameStore(fdb)()
@@ -244,6 +245,10 @@ func testE1LightFollowsExecutor(t *testing.T, lazy string) {
 
 	imported, _, _, _ := E1LightStats()
 	require.GreaterOrEqual(t, imported, uint64(blocks))
+	if perfU1Bodies {
+		// Each checked block was written once, before its check passed.
+		require.Equal(t, uint64(blocks-1), light.bc.e1Ahead.blocks.Load())
+	}
 	if e1FramesAheadOn {
 		// The checked blocks' frames went through the ahead writer, and
 		// every stored block's frames are readable from the frame store.

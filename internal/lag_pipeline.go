@@ -398,6 +398,11 @@ func (bc *BlockChain) checkAvailability(blk block.IBlock, hdr *block.Header, bod
 	}
 	tResult = time.Now()
 	if b, ok := blk.(*block.Block); ok {
+		if perfU1Bodies && bc.E1Light() {
+			if err := bc.syncU1Body(b); err != nil {
+				return true, err
+			}
+		}
 		bc.RememberAvailable(b)
 		bc.enqueueLagImportTimed(b, true, time.Since(t0))
 	}
