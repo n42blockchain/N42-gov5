@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -412,6 +413,22 @@ func (s *BlockChainAPI) Accounts() []types.Address {
 	return s.api.accountManager.Accounts()
 }
 
+// maxProofKeys is how many slots one eth_getProof on an Ethereum chain may name.
+const maxProofKeys = 1024
+
+// canonicalStorageKey is the form eth_getProof names a key in: 32 bytes as data,
+// fewer as a quantity.
+func canonicalStorageKey(key string) (string, error) {
+	hash, err := decodeStorageKey(key)
+	if err != nil {
+		return "", err
+	}
+	if len(strings.TrimPrefix(strings.TrimPrefix(key, "0x"), "0X")) >= 2*types.HashLength-1 {
+		return hash.Hex(), nil
+	}
+	return hexutil.EncodeBig(hash.Big()), nil
+}
+
 // GetProof returns account and storage values with verification data.
 //
 // Proof generation is intentionally routed through the blockchain's configured
@@ -431,6 +448,16 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 	if err != nil {
 		return nil, err
 	}
+	if isEthereumChain(s.api.GetChainConfig()) {
+		if len(storageKeys) > maxProofKeys {
+			return nil, &engineInvalidParamsError{msg: fmt.Sprintf("too many keys: %d, max %d", len(storageKeys), maxProofKeys)}
+		}
+		for i, key := range storageKeys {
+			if storageKeys[i], err = canonicalStorageKey(key); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if src := s.api.proofSource; src != nil {
 		if n, ok := proofBlockNumber(tx, blockNrOrHash); ok {
 			res, err := src.ProveAt(ctx, tx, address, storageKeys, n)
@@ -441,6 +468,11 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 				return nil, err
 			}
 		}
+	}
+
+	if isEthereumChain(s.api.GetChainConfig()) {
+		// A client checks the proof against a header: no placeholder.
+		return nil, errors.New("eth_getProof: this node has no Merkle proof for the block")
 	}
 
 	ibs := s.api.State(tx, blockNrOrHash)
