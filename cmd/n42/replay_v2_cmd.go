@@ -119,6 +119,9 @@ func runReplayV2(cliCtx *cli.Context) error {
 		return fmt.Errorf("unknown replay target chain %q", chainName)
 	}
 	if path := cliCtx.String("p1-genesis"); path != "" {
+		if cliCtx.Bool("auto-topup") {
+			return errors.New("--auto-topup credits coins the source never had; it can't go with --p1-genesis")
+		}
 		g, keys, err := loadReplayProfile1(path, cliCtx.String("p1-validator-keys"))
 		if err != nil {
 			return err

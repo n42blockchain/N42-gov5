@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/urfave/cli/v2"
+
 	"github.com/n42blockchain/N42/internal/node"
 	"github.com/n42blockchain/N42/params"
 )
@@ -50,5 +52,20 @@ func TestReplayTargetNetworkBinding(t *testing.T) {
 	err = validateReplayTargetNetworkBinding(target, "mainnet", mainnetCfg)
 	if !errors.Is(err, node.ErrDatadirNetworkMismatch) {
 		t.Fatalf("mismatched target error = %v, want %v", err, node.ErrDatadirNetworkMismatch)
+	}
+}
+
+// A profile-1 replay never credits a sender; the flag is refused before the
+// genesis or a key is read.
+func TestReplayP1RefusesAutoTopup(t *testing.T) {
+	app := &cli.App{Commands: []*cli.Command{replayV2Command}}
+	run := func(extra ...string) error {
+		return app.Run(append([]string{"n42", "replay-v2", "--source", t.TempDir(), "--target", t.TempDir(), "--p1-genesis", "missing.json"}, extra...))
+	}
+	if err := run("--auto-topup"); err == nil || !strings.Contains(err.Error(), "--auto-topup") {
+		t.Fatalf("with --auto-topup: %v", err)
+	}
+	if err := run(); err == nil || strings.Contains(err.Error(), "--auto-topup") {
+		t.Fatalf("without --auto-topup: %v", err)
 	}
 }
