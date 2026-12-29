@@ -3,7 +3,8 @@ groups:
   - name: n42
     rules:
       - record: n42:final_block
-        expr: (n42_committed_number or reth_blockchain_tree_finalized_block_height or n42_final_block) > 0 # 0 after a start until the first commit
+        # A follower counts no commits, and a validator none before the first after its start: then its head.
+        expr: (n42_committed_number or reth_blockchain_tree_finalized_block_height or n42_final_block) > 0 or n42_head_number
       - record: n42:view
         expr: hotstuff_current_view or n42_committed_view or reth_n42_consensus_view or n42_view
       - record: n42:validators
