@@ -255,15 +255,15 @@ func (l *StructLogger) GetResult() (json.RawMessage, error) {
 	failed := l.err != nil
 	returnData := common.CopyBytes(l.output)
 	// Return data when successful and revert reason when reverted, otherwise empty.
-	returnVal := fmt.Sprintf("%x", returnData)
+	returnVal := hexutil.Encode(returnData)
 	if failed && l.err != vm.ErrExecutionReverted {
-		returnVal = ""
+		returnVal = "0x"
 	}
 	return json.Marshal(&ExecutionResult{
 		Gas:         l.usedGas,
 		Failed:      failed,
 		ReturnValue: returnVal,
-		StructLogs:  formatLogs(l.StructLogs()),
+		StructLogs:  l.formatLogs(),
 	})
 }
 
@@ -437,11 +437,15 @@ type StructLogRes struct {
 	Stack         *[]string          `json:"stack,omitempty"`
 	Memory        *[]string          `json:"memory,omitempty"`
 	Storage       *map[string]string `json:"storage,omitempty"`
+	ReturnData    hexutil.Bytes      `json:"returnData,omitempty"`
 	RefundCounter uint64             `json:"refund,omitempty"`
 }
 
 // formatLogs formats EVM returned structured logs for json output
-func formatLogs(logs []StructLog) []StructLogRes {
+func (l *StructLogger) formatLogs() []StructLogRes {
+	logs := l.logs
+	// Opcode 0x44 has a name of its own from the merge on.
+	merged := l.env != nil && l.env.Context().PrevRanDao != nil
 	formatted := make([]StructLogRes, len(logs))
 	for index, trace := range logs {
 		formatted[index] = StructLogRes{
@@ -451,7 +455,11 @@ func formatLogs(logs []StructLog) []StructLogRes {
 			GasCost:       trace.GasCost,
 			Depth:         trace.Depth,
 			Error:         trace.ErrorString(),
+			ReturnData:    trace.ReturnData,
 			RefundCounter: trace.RefundCounter,
+		}
+		if merged && trace.Op == vm.DIFFICULTY {
+			formatted[index].Op = "PREVRANDAO"
 		}
 		if trace.Stack != nil {
 			stack := make([]string, len(trace.Stack))
@@ -470,7 +478,7 @@ func formatLogs(logs []StructLog) []StructLogRes {
 		if trace.Storage != nil {
 			storage := make(map[string]string)
 			for i, storageValue := range trace.Storage {
-				storage[fmt.Sprintf("%x", i)] = fmt.Sprintf("%x", storageValue)
+				storage[i.Hex()] = storageValue.Hex()
 			}
 			formatted[index].Storage = &storage
 		}

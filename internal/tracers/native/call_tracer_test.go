@@ -193,6 +193,9 @@ func TestCallTracerWithLogCapturesLOG(t *testing.T) {
 	if len(frame.Logs) != 1 {
 		t.Fatalf("expected 1 log entry, got %d: %s", len(frame.Logs), res)
 	}
+	if frame.Logs[0]["index"] != "0x0" || frame.Logs[0]["position"] != "0x0" {
+		t.Fatalf("log without index and position: %s", res)
+	}
 }
 
 func TestCallTracerWithLogSkippedWhenDisabled(t *testing.T) {

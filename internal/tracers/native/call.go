@@ -46,6 +46,10 @@ type callLog struct {
 	Address common.Address `json:"address"`
 	Topics  []common.Hash  `json:"topics"`
 	Data    hexutil.Bytes  `json:"data"`
+	// Index is the log's index in the block, Position the number of subcalls
+	// the frame had made before it.
+	Index    hexutil.Uint `json:"index"`
+	Position hexutil.Uint `json:"position"`
 }
 
 type callFrame struct {
@@ -106,6 +110,7 @@ type callFrameMarshaling struct {
 
 type callTracer struct {
 	noopTracer
+	env       vm.VMInterface
 	callstack []callFrame
 	config    callTracerConfig
 	gasLimit  uint64
@@ -144,6 +149,10 @@ func (t *callTracer) CaptureStart(env vm.VMInterface, from common.Address, to co
 		typ = vm.CREATE
 	}
 
+	t.env = env
+	if t.gasLimit != 0 {
+		gas = t.gasLimit // the transaction's limit, as gasUsed is the transaction's
+	}
 	toCopy := to
 	t.callstack[0] = callFrame{
 		Type:  typ,
@@ -165,7 +174,7 @@ func (t *callTracer) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, sco
 	if !t.config.WithLog {
 		return
 	}
-	if t.config.OnlyTopCall && depth > 0 {
+	if t.config.OnlyTopCall && depth > 1 {
 		return
 	}
 	if atomic.LoadUint32(&t.interrupt) > 0 {
@@ -189,8 +198,14 @@ func (t *callTracer) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, sco
 		}
 
 		data := scope.Memory.GetCopy(int64(mStart.Uint64()), int64(mSize.Uint64()))
-		log := callLog{Address: scope.Contract.Address(), Topics: topics, Data: hexutil.Bytes(data)}
-		t.callstack[len(t.callstack)-1].Logs = append(t.callstack[len(t.callstack)-1].Logs, log)
+		frame := &t.callstack[len(t.callstack)-1]
+		log := callLog{Address: scope.Contract.Address(), Topics: topics, Data: hexutil.Bytes(data), Position: hexutil.Uint(len(frame.Calls))}
+		if t.env != nil {
+			if s, ok := t.env.IntraBlockState().(interface{ LogSize() uint }); ok {
+				log.Index = hexutil.Uint(s.LogSize())
+			}
+		}
+		frame.Logs = append(frame.Logs, log)
 	}
 }
 
