@@ -367,6 +367,8 @@ func isBatch(raw json.RawMessage) bool {
 	return false
 }
 
+var blockNumberOrHashType = reflect.TypeOf(BlockNumberOrHash{})
+
 func parsePositionalArguments(rawArgs json.RawMessage, types []reflect.Type) ([]reflect.Value, error) {
 	dec := json.NewDecoder(bytes.NewReader(rawArgs))
 	var args []reflect.Value
@@ -383,6 +385,11 @@ func parsePositionalArguments(rawArgs json.RawMessage, types []reflect.Type) ([]
 		return nil, errors.New("non-array args")
 	}
 	for i := len(args); i < len(types); i++ {
+		if types[i] == blockNumberOrHashType {
+			// A state query without a block asks for the latest one.
+			args = append(args, reflect.ValueOf(BlockNumberOrHashWithNumber(LatestBlockNumber)))
+			continue
+		}
 		if types[i].Kind() != reflect.Ptr {
 			return nil, fmt.Errorf("missing value for required argument %d", i)
 		}
