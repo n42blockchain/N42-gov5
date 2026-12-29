@@ -1285,7 +1285,7 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 		return nil, err
 	}
 
-	evm, vmError, err := api.newEvm(msg, ibs, header, &vm2.Config{NoBaseFee: true}, api.ancestorHeaderIn(tx))
+	evm, vmError, err := api.newEvm(msg, ibs, header, &vm2.Config{NoBaseFee: true, NoTxGasCap: isEthereumChain(api.GetChainConfig())}, api.ancestorHeaderIn(tx))
 	if err != nil {
 		return nil, err
 	}

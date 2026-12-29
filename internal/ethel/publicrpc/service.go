@@ -192,6 +192,9 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 	}
 
 	svc := &Service{cfg: cfg, chainCfg: chainCfg, db: db, rpc: srv}
+	if err := srv.RegisterName("eth", api.NewEthereumSimulateAPI(core, headBlockNumber)); err != nil {
+		return nil, fmt.Errorf("register eth: %w", err)
+	}
 	if err := srv.RegisterName("eth", CapabilitiesAPI{svc}); err != nil {
 		return nil, fmt.Errorf("register eth: %w", err)
 	}
