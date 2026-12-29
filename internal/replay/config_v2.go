@@ -98,10 +98,6 @@ type ConfigV2 struct {
 	// its hotstuff.validators in list order (header seals and CommitQCs).
 	Profile1Genesis *conf.Genesis
 	Profile1Keys    []blscommon.SecretKey
-	// Profile1SourceRewards credits each source block's body rewards
-	// (historic APoS rewards) in its profile-1 block and lists them in the
-	// body, after the dev block reward. Off: they are dropped.
-	Profile1SourceRewards bool
 	// Profile1Funding holds every payment of the replay with its block
 	// (--p1-funding), signed with Profile1FunderKey, which is secret.
 	Profile1Funding   *P1Funding

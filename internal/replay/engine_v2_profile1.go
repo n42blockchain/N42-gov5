@@ -232,17 +232,10 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	}
 
 	// Observation against the source: the replayed receipts root in the
-	// source's encoding versus the source header's ReceiptHash. This is a
-	// counter, not a gate. Profile 1 runs the source transactions under its
-	// own rules from genesis, so most blocks with transactions differ by
-	// design: EIP-7708 adds a transfer log to every value-moving tx, and
-	// EIP-8037/8038 reprice gas. A small, deterministic share also differs in
-	// outcome: the repricing can make a source-successful contract creation
-	// run out of gas, and later calls to that missing contract then change
-	// status or logs. cmd/replay-receipt-diff separates these classes; the
-	// full-chain result is in docs/REPLAY_V2_PROFILE1.md ("Receipt
-	// comparison against the source"). Before Amsterdam every block must
-	// match. The gas of leading funder transfers is taken out.
+	// source's encoding versus the source header's ReceiptHash, the gas of
+	// leading funder transfers taken out. This is a counter, not a gate:
+	// before Amsterdam every block must match, after it most blocks with
+	// transactions differ by design.
 	if srcHeader != nil {
 		if hash.DeriveSha(p1SourceReceipts(receipts, funder)) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
@@ -368,19 +361,6 @@ func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 		return p1Exec{}, fmt.Errorf("block %d end (requests): %w", number, err)
 	}
 	rewards := p1Rewards(cfg, ibs, h.Coinbase)
-	if e.cfg.Profile1SourceRewards && src != nil {
-		if bd, ok := src.Body().(*block.Body); ok && bd != nil {
-			if _, err := bd.Unread(); err != nil {
-				return p1Exec{}, fmt.Errorf("rewards of source block %d: %w", src.Number64().Uint64(), err)
-			}
-			for _, r := range bd.Rewards {
-				if r.Amount != nil && !r.Amount.IsZero() {
-					ibs.AddBalance(r.Address, r.Amount)
-					rewards = append(rewards, &block.Reward{Address: r.Address, Amount: r.Amount.Clone()})
-				}
-			}
-		}
-	}
 	if err := ibs.FinalizeTx(rules, noop); err != nil {
 		return p1Exec{}, fmt.Errorf("finalize block %d: %w", number, err)
 	}

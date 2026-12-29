@@ -266,8 +266,7 @@ type p1xRun struct {
 	tailBundle string // --p1-tail-bundle
 	witness    bool   // --block-witness
 
-	sourceRewards bool       // --p1-source-rewards
-	funding       *P1Funding // --p1-funding, the environment's when nil
+	funding *P1Funding // --p1-funding, the environment's when nil
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -295,7 +294,6 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.AutoTopup = r.autoTopup
 	cfg.Profile1TailBundle = r.tailBundle
 	cfg.WriteBlockWitness = r.witness
-	cfg.Profile1SourceRewards = r.sourceRewards
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
@@ -497,7 +495,10 @@ func TestP1RangeAndRulesAreKept(t *testing.T) {
 	require.ErrorContains(t, err, "goes past it")
 	_, err = env.run(t, p1xRun{dst: dst, from: 6, to: 6})
 	require.ErrorContains(t, err, "skips source blocks")
-	_, err = env.run(t, p1xRun{dst: dst, to: 6, sourceRewards: true})
+	g, c := *env.g, *env.g.Config
+	c.AmsterdamTime, c.GlamsterdamTime = big.NewInt(1<<41), nil
+	g.Config = &c
+	_, err = env.run(t, p1xRun{dst: dst, to: 6, g: &g})
 	require.ErrorContains(t, err, "rules differ")
 	_, err = env.run(t, p1xRun{dst: dst, to: 6})
 	require.NoError(t, err)

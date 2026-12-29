@@ -278,7 +278,6 @@ type P1Rules struct {
 	// ChainConfigDigest is the Keccak of the JSON of the target chain
 	// config the run executes under.
 	ChainConfigDigest types.Hash `json:"chainConfigDigest"`
-	SourceRewards     bool       `json:"sourceRewards"`
 }
 
 // p1ConfigDigest is the Keccak of the JSON of v.
@@ -292,7 +291,7 @@ func p1ConfigDigest(v any) (types.Hash, error) {
 
 // p1Rules returns this run's rules.
 func (e *EngineV2) p1Rules() (P1Rules, error) {
-	r := P1Rules{SourceRewards: e.cfg.Profile1SourceRewards}
+	var r P1Rules
 	var err error
 	r.ChainConfigDigest, err = p1ConfigDigest(e.cfg.ChainConfig)
 	return r, err
@@ -329,7 +328,7 @@ func (e *EngineV2) p1CheckTargetRules(tx kv.Tx) error {
 		return err
 	}
 	if have != want {
-		return fmt.Errorf("the run's rules differ from the ones the target was built with (same --p1-genesis and --p1-source-rewards needed): run %+v, recorded %+v", have, want)
+		return fmt.Errorf("the run's rules differ from the ones the target was built with (same --p1-genesis needed): run %+v, recorded %+v", have, want)
 	}
 	return nil
 }

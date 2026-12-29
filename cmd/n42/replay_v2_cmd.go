@@ -88,9 +88,8 @@ var replayV2Command = &cli.Command{
 		&cli.StringFlag{Name: "p1-funding", Usage: "profile 1: the funding file of replay-p1-genesis --funding-out; its payments start the source blocks it names, signed with --p1-prelude-funder-key; every run on the target needs the same file"},
 		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the funder (replay-p1-genesis --prelude-funder-key)"},
 		&cli.BoolFlag{Name: "block-witness", Usage: "Write each block's execution witness (state-read stream) to the BlockWitness table; off by default (about half of a replayed target's size; only the archive tools n42-ancient/n42-ancient-seal read it)", Value: false},
-		&cli.StringFlag{Name: "p1-tail-bundle", Usage: "profile 1: once the range is replayed and committed (head H), append one empty tail block H+1 (a gap block on the next slot, sealed and committed by the replay keys at view H+1) and write the snapshot bundle of pivot H, anchored by QC(H+1), into this directory (must hold no bundle files); the target head becomes H+1 and the tail marker (QMDBMeta p1_tail) makes the target final for this tool: any later run that would append a block (a higher --to) is refused, and --p1-tail-bundle with an empty directory re-exports the same bundle without signing (also the retry after a failed export); the keys have signed view H+1 (vote floor >= H+1; a node started from the bundle enforces VAT(H+2))"},
+		&cli.StringFlag{Name: "p1-tail-bundle", Usage: "profile 1: once the range is replayed and committed (head H), append one empty tail block H+1 (on the next slot, sealed and committed by the replay keys at view H+1) and write the snapshot bundle of pivot H, anchored by QC(H+1), into this directory (must hold no bundle files); the target head becomes H+1 and the tail marker (QMDBMeta p1_tail) makes the target final for this tool: any later run that would append a block (a higher --to) is refused, and --p1-tail-bundle with an empty directory re-exports the same bundle without signing (also the retry after a failed export); the keys have signed view H+1 (vote floor >= H+1; a node started from the bundle enforces VAT(H+2))"},
 		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
-		&cli.BoolFlag{Name: "p1-source-rewards", Usage: "profile 1: credit each source block's body rewards (historic APoS rewards) and list them in the replayed body"},
 		&cli.IntFlag{Name: "pprof.port", Usage: "If >0, serve net/http/pprof on this port for profiling", Value: 0},
 	},
 	Action: runReplayV2,
@@ -125,7 +124,6 @@ func runReplayV2(cliCtx *cli.Context) error {
 			return err
 		}
 		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
-		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
 		if cfg.Profile1Funding, cfg.Profile1FunderKey, err = loadReplayProfile1Funding(cliCtx.String("p1-funding"), cliCtx.String("p1-prelude-funder-key")); err != nil {
 			return err
 		}
