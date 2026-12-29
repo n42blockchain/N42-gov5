@@ -25,9 +25,11 @@ package api
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -972,7 +974,10 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	var va uint256.Int
-	k := types.HexToHash(key)
+	k, err := decodeStorageKey(key)
+	if err != nil {
+		return nil, err
+	}
 	state.GetState(address, &k, &va)
 	if err := stateReadError(state); err != nil {
 		return nil, err
@@ -981,12 +986,35 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 	return b32[:], nil
 }
 
-// GetStorageValues returns multiple storage values for a contract in a single call.
-// EIP-7834: batch storage value retrieval.
-func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Address, keys []string, blockNrOrHash *uint64) ([]string, error) {
+// decodeStorageKey reads a storage key: hex of at most 32 bytes, with or without
+// 0x and leading zeros.
+func decodeStorageKey(key string) (types.Hash, error) {
+	digits := strings.TrimPrefix(strings.TrimPrefix(key, "0x"), "0X")
+	if len(digits) > 2*types.HashLength {
+		return types.Hash{}, &engineInvalidParamsError{msg: fmt.Sprintf("storage key too long (want at most 32 bytes): %q", key)}
+	}
+	if len(digits)%2 == 1 {
+		digits = "0" + digits
+	}
+	raw, err := hex.DecodeString(digits)
+	if err != nil {
+		return types.Hash{}, &engineInvalidParamsError{msg: fmt.Sprintf("invalid hex in storage key: %q", key)}
+	}
+	return types.BytesToHash(raw), nil
+}
+
+// GetStorageValues returns storage values of several accounts in a single call.
+func (s *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[types.Address][]string, blockNrOrHash jsonrpc.BlockNumberOrHash) (map[types.Address][]hexutil.Bytes, error) {
 	const maxKeys = 1024
-	if len(keys) > maxKeys {
-		return nil, fmt.Errorf("too many keys: %d, max %d", len(keys), maxKeys)
+	total := 0
+	for _, keys := range requests {
+		total += len(keys)
+	}
+	if total == 0 {
+		return nil, &engineInvalidParamsError{msg: "empty request"}
+	}
+	if total > maxKeys {
+		return nil, &engineInvalidParamsError{msg: fmt.Sprintf("too many keys: %d, max %d", total, maxKeys)}
 	}
 
 	tx, err := s.api.db.BeginRo(ctx)
@@ -995,30 +1023,28 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 	}
 	defer tx.Rollback()
 
-	// Convert *uint64 to BlockNumberOrHash; nil means latest.
-	var bnOrHash jsonrpc.BlockNumberOrHash
-	if blockNrOrHash != nil {
-		bn := jsonrpc.BlockNumber(int64(*blockNrOrHash))
-		bnOrHash = jsonrpc.BlockNumberOrHashWithNumber(bn)
-	} else {
-		bnOrHash = jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber)
-	}
-
-	ibs := s.api.State(tx, bnOrHash)
+	ibs := s.api.State(tx, blockNrOrHash)
 	if ibs == nil {
-		if err := s.api.StateUnavailableError(tx, bnOrHash); err != nil {
+		if err := s.api.StateUnavailableError(tx, blockNrOrHash); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("state not available")
 	}
 
-	results := make([]string, len(keys))
-	for i, key := range keys {
-		var va uint256.Int
-		k := types.HexToHash(key)
-		ibs.GetState(address, &k, &va)
-		b32 := va.Bytes32()
-		results[i] = hexutil.Encode(b32[:])
+	results := make(map[types.Address][]hexutil.Bytes, len(requests))
+	for address, keys := range requests {
+		values := make([]hexutil.Bytes, len(keys))
+		for i, key := range keys {
+			k, err := decodeStorageKey(key)
+			if err != nil {
+				return nil, err
+			}
+			var va uint256.Int
+			ibs.GetState(address, &k, &va)
+			b32 := va.Bytes32()
+			values[i] = b32[:]
+		}
+		results[address] = values
 	}
 	if err := stateReadError(ibs); err != nil {
 		return nil, err

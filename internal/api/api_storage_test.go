@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/params"
+	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
 
 // setupStorageTestAPI creates a BlockChainAPI backed by a memdb with a
@@ -110,17 +111,18 @@ func TestGetStorageValues_Basic(t *testing.T) {
 		"0x0000000000000000000000000000000000000000000000000000000000000003",
 	}
 
-	results, err := bca.GetStorageValues(context.Background(), contract, keys, nil)
+	results, err := bca.GetStorageValues(context.Background(), map[types.Address][]string{contract: keys}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
 	if err != nil {
 		t.Fatalf("GetStorageValues() error = %v", err)
 	}
 
-	if len(results) != 3 {
-		t.Fatalf("expected 3 results, got %d", len(results))
+	if len(results[contract]) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(results[contract]))
 	}
 
 	// Verify each returned value is a valid hex-encoded 32-byte value.
-	for i, res := range results {
+	for i, value := range results[contract] {
+		res := value.String()
 		if !strings.HasPrefix(res, "0x") {
 			t.Errorf("result[%d] = %q, expected 0x prefix", i, res)
 		}
@@ -142,7 +144,7 @@ func TestGetStorageValues_TooManyKeys(t *testing.T) {
 		keys[i] = "0x0000000000000000000000000000000000000000000000000000000000000001"
 	}
 
-	_, err := bca.GetStorageValues(context.Background(), contract, keys, nil)
+	_, err := bca.GetStorageValues(context.Background(), map[types.Address][]string{contract: keys}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
 	if err == nil {
 		t.Fatal("expected error for >1024 keys, got nil")
 	}
@@ -156,11 +158,8 @@ func TestGetStorageValues_EmptyKeys(t *testing.T) {
 
 	contract := types.HexToAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-	results, err := bca.GetStorageValues(context.Background(), contract, []string{}, nil)
-	if err != nil {
-		t.Fatalf("GetStorageValues() error = %v", err)
-	}
-	if len(results) != 0 {
-		t.Fatalf("expected 0 results for empty keys, got %d", len(results))
+	_, err := bca.GetStorageValues(context.Background(), map[types.Address][]string{contract: {}}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
+	if err == nil || err.Error() != "empty request" {
+		t.Fatalf("GetStorageValues() error = %v, want an empty request", err)
 	}
 }
