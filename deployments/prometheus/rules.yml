@@ -3,13 +3,13 @@ groups:
   - name: n42
     rules:
       - record: n42:final_block
-        expr: (n42_committed_number or n42_rpc_committed_head_number or n42_final_block) > 0 # 0 after a start until the first commit
+        expr: (n42_committed_number or reth_blockchain_tree_finalized_block_height or n42_final_block) > 0 # 0 after a start until the first commit
       - record: n42:view
-        expr: hotstuff_current_view or n42_committed_view or n42_consensus_view or n42_view
+        expr: hotstuff_current_view or n42_committed_view or reth_n42_consensus_view or n42_view
       - record: n42:validators
-        expr: hotstuff_consensus_peers or n42_authenticated_validator_peers or n42_peers or 6 - n42_p2p_allowlist_members_unconnected
+        expr: hotstuff_consensus_peers or n42_peers or 6 - n42_p2p_allowlist_members_unconnected or 6 - reth_n42_peer_allowlist_members_unconnected
       - record: n42:equivocations
-        expr: n42_equivocations_total
+        expr: n42_equivocations_total or reth_n42_equivocations_detected_total
       - alert: NodeDown
         expr: up{job=~"n42.*"} == 0
         for: 1m
@@ -26,4 +26,4 @@ groups:
       - alert: DoubleSignature
         expr: n42:equivocations > 0
       - alert: SafetyHalt
-        expr: max by (job, instance) ({__name__=~"hotstuff_safety_halted|n42_h2_(safety_halted|voting_halted|fatal)"}) > 0
+        expr: max by (job, instance) ({__name__=~"hotstuff_safety_halted|reth_n42_profile1_halted|n42_h2_(safety_halted|voting_halted|fatal)"}) > 0
