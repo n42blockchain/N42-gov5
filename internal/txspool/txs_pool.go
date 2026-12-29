@@ -733,44 +733,19 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	}
 
 	current := pool.bc.CurrentBlock()
-	isPrague := pool.chainconfig != nil && current != nil && pool.chainconfig.IsPrague(current.Time())
-	isShanghai := pool.chainconfig != nil && current != nil && current.Number64() != nil && pool.chainconfig.IsShanghai(current.Number64().Uint64()+1)
-	isGlamsterdam := pool.chainconfig != nil && current != nil && pool.chainconfig.IsGlamsterdam(current.Time())
-	isOsaka := pool.chainconfig != nil && current != nil && pool.chainconfig.IsOsaka(current.Time())
-	// Per-transaction gas cap, as the state transition enforces it: EIP-7825
-	// from Osaka, EIP-8037's TX_MAX_TOTAL_GAS_LIMIT from Glamsterdam. A
-	// transaction above it would fail every block build while it sat here.
-	if isGlamsterdam {
-		if tx.Gas() > params.MaxTxTotalGasEIP8037 {
-			return internal.ErrGasLimitTooHigh
-		}
-	} else if isOsaka && tx.Gas() > fixedgas.MaxTxnGasLimit {
-		return internal.ErrGasLimitTooHigh
+	var at uint64
+	if current != nil {
+		at = pool.nextBlockTime(current.Time())
 	}
+	isPrague := pool.chainconfig != nil && current != nil && pool.chainconfig.IsPrague(at)
+	isShanghai := pool.chainconfig != nil && current != nil && current.Number64() != nil && pool.chainconfig.IsShanghai(current.Number64().Uint64()+1)
+	isGlamsterdam := pool.chainconfig != nil && current != nil && pool.chainconfig.IsGlamsterdam(at)
+	isOsaka := pool.chainconfig != nil && current != nil && pool.chainconfig.IsOsaka(at)
 	if sc := tx.BlobTxSidecar(); isOsaka && sc != nil && sc.Version == transaction.BlobSidecarVersion0 {
 		return ErrLegacyBlobSidecar
 	}
-	// Profile 1 caps the initcode of a creation from block 0, as execution
-	// does (C6).
-	if err := internal.CheckProfile1InitCode(pool.chainconfig, isGlamsterdam, tx.To() == nil, len(tx.Data())); err != nil {
+	if err := pool.checkForkGas(tx, addr, isShanghai, isPrague, isOsaka, isGlamsterdam); err != nil {
 		return err
-	}
-	hasValue := tx.Value() != nil && !tx.Value().IsZero()
-	isSelfTransfer := tx.To() != nil && fromPtr != nil && *tx.To() == *fromPtr
-	intrGas, err := internal.IntrinsicGas(tx.Data(), tx.AccessList(), tx.AuthList(), tx.To() == nil, true, pool.istanbul, isShanghai, isPrague, isGlamsterdam, hasValue, isSelfTransfer)
-	if err != nil {
-		return err
-	}
-	if tx.Gas() < intrGas {
-		return internal.ErrIntrinsicGas
-	}
-	// Profile 1: the calldata floor and the 2^24 cap on max(intrinsic,
-	// floor) are static includability rules; a transaction breaking them is
-	// never included, so refuse it here with the same computation.
-	if isGlamsterdam && pool.chainconfig.IsProfile1() {
-		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas); err != nil {
-			return err
-		}
 	}
 
 	// SetCode (EIP-7702) transactions are only valid from Prague, must target an
@@ -816,6 +791,78 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 		}
 	}
 	return nil
+}
+
+// checkForkGas applies the gas and initcode rules a fork sets for every
+// transaction, by the given forks.
+func (pool *TxsPool) checkForkGas(tx *transaction.Transaction, from types.Address, isShanghai, isPrague, isOsaka, isGlamsterdam bool) error {
+	profile1 := pool.chainconfig.IsProfile1()
+	// Per-transaction gas cap, as the state transition enforces it: EIP-7825
+	// from Osaka (not on Profile 1, AM51 rule 7), EIP-8037's
+	// TX_MAX_TOTAL_GAS_LIMIT from Glamsterdam. A transaction above it would
+	// fail every block build while it sat here.
+	if isGlamsterdam {
+		if tx.Gas() > params.MaxTxTotalGasEIP8037 {
+			return internal.ErrGasLimitTooHigh
+		}
+	} else if isOsaka && !profile1 && tx.Gas() > fixedgas.MaxTxnGasLimit {
+		return internal.ErrGasLimitTooHigh
+	}
+	// Profile 1 caps the initcode of a creation from block 0, as execution
+	// does (C6).
+	if err := internal.CheckProfile1InitCode(pool.chainconfig, isGlamsterdam, tx.To() == nil, len(tx.Data())); err != nil {
+		return err
+	}
+	hasValue := tx.Value() != nil && !tx.Value().IsZero()
+	isSelfTransfer := tx.To() != nil && *tx.To() == from
+	intrGas, err := internal.IntrinsicGas(tx.Data(), tx.AccessList(), tx.AuthList(), tx.To() == nil, true, pool.istanbul, isShanghai, isPrague, isGlamsterdam, hasValue, isSelfTransfer)
+	if err != nil {
+		return err
+	}
+	if tx.Gas() < intrGas {
+		return internal.ErrIntrinsicGas
+	}
+	// Profile 1: from Amsterdam the calldata floor and the 2^24 cap on
+	// max(intrinsic, floor) are static includability rules; a transaction
+	// breaking them is never included, so refuse it here with the same
+	// computation. Before it there is no floor (AM51 rule 11).
+	if isGlamsterdam && profile1 {
+		return internal.CheckGlamsterdamFloorAndCap(from, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas)
+	}
+	return nil
+}
+
+// nextBlockTime is the time whose fork rules admission applies: the head's,
+// and on Profile 1 the next slot's, the time of the block to be built (AM51).
+func (pool *TxsPool) nextBlockTime(head uint64) uint64 {
+	if ms := pool.chainconfig.Profile1SlotMs(); ms != 0 {
+		return params.Profile1SlotStartMs(head, ms, head, time.Now()) / 1000
+	}
+	return head
+}
+
+// dropRefusedByAmsterdam removes, once, at the first reset onto an Amsterdam
+// head of a Profile 1 chain, the transactions admitted before amsterdamTime
+// that Amsterdam's gas rules refuse. Admission judges by the next slot, so
+// none is added after that. Call it with pool.mu held.
+func (pool *TxsPool) dropRefusedByAmsterdam(head block.IBlock) {
+	if pool.amsterdamSwept || head == nil || !pool.chainconfig.IsProfile1() || !pool.chainconfig.IsGlamsterdam(head.Time()) {
+		return
+	}
+	pool.amsterdamSwept = true
+	var refused []types.Hash
+	pool.all.Range(func(hash types.Hash, tx *transaction.Transaction, _ bool) bool {
+		if from := tx.From(); from != nil && pool.checkForkGas(tx, *from, true, true, true, true) != nil {
+			refused = append(refused, hash)
+		}
+		return true
+	}, true, true)
+	for _, hash := range refused {
+		pool.removeTx(hash, true)
+	}
+	if len(refused) > 0 {
+		log.Info("Dropped transactions Amsterdam refuses", "count", len(refused))
+	}
 }
 
 // nextBlockNumber is the height of the block a transaction admitted now can be
@@ -1041,6 +1088,7 @@ func (pool *TxsPool) reset(oldBlock, newBlock block.IBlock) {
 	// are revalidated against the state of the block that just arrived, so they
 	// read it directly rather than through a batch taken before it.
 	pool.addTxsLocked(reinject, false, nil)
+	pool.dropRefusedByAmsterdam(newBlock)
 	pool.evictCodeSenders(authorities, fullSweep)
 
 	// Update all fork indicators by next pending block number.

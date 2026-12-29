@@ -245,6 +245,9 @@ type TxsPool struct {
 	// when the version-0 blob sidecars then in the pool are queued for
 	// conversion (see convertLegacySidecars).
 	legacySidecarsConverted atomic.Bool
+	// amsterdamSwept is set at the first reset onto an Amsterdam head of a
+	// Profile 1 chain (see dropRefusedByAmsterdam). Guarded by mu.
+	amsterdamSwept bool
 	// reorgWaiting is set while a reorg waits for pool.mu; inserters yield
 	// to it (see addTxs).
 	reorgWaiting atomic.Bool
