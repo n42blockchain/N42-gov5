@@ -74,6 +74,7 @@ func main() {
 	noTopups := flag.Bool("no-topups", false, "take the balances of the source chain's own genesis, without the top-ups an earlier replay under later rules needed; for a chain whose amsterdamTime lies after the history")
 	funderReserve := flag.String("funder-reserve", "", "reserve mode: the prelude funder's genesis balance (wei, decimal), independent of --source-to; the source rewards stay out of the alloc and go to --reward-delta-out; needs --prelude-funder-key, --source, --source-to")
 	rewardDeltaOut := flag.String("reward-delta-out", "", "reserve mode: write the summed source rewards as a delta file (public data, carries --source-to); pass it to replay-v2 as one more --p1-prelude file")
+	fundingOut := flag.String("funding-out", "", "lean form: the genesis holds the system contracts, the grant account and the funder, and every other coin is a funder transfer listed in this file (public data; replay-v2 --p1-funding); needs --source, --source-to and --prelude-funder-key. The dev faucet's address and sum come from --std")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
 	blockIntervalMs := flag.Uint64("block-interval-ms", 8000, "hotstuff.blockIntervalMs, the slot interval (whole seconds, as replay-v2 requires)")
 	baseTimeoutMs := flag.Uint64("base-timeout-ms", 0, "hotstuff.baseTimeoutMs; 0 keeps the standard genesis value")
@@ -89,7 +90,7 @@ func main() {
 		"pool-seed-file": *seedFile, "validator-secrets-file": *secretsFile, "prelude-funder-key": *preludeKey,
 	}))
 	must(checkOutFiles(*chainID, map[string]string{
-		"out": *out, "keys": *keysOut, "prefund-out": *prefundOut, "prelude-moved-out": *movedOut, "reward-delta-out": *rewardDeltaOut,
+		"out": *out, "keys": *keysOut, "prefund-out": *prefundOut, "prelude-moved-out": *movedOut, "reward-delta-out": *rewardDeltaOut, "funding-out": *fundingOut,
 	}))
 	threshold, err := parseThresholdWei(*preludeThreshold)
 	must(err)
@@ -109,11 +110,19 @@ func main() {
 	} else if *rewardDeltaOut != "" {
 		must(errors.New("--reward-delta-out needs --funder-reserve"))
 	}
-	if len(preludeDelta) == 0 && threshold.Sign() == 0 && *preludeKey != "" && reserve == nil {
+	if len(preludeDelta) == 0 && threshold.Sign() == 0 && *preludeKey != "" && reserve == nil && *fundingOut == "" {
 		must(errors.New("--prelude-delta and --prelude-funder-key go together"))
 	}
 	if len(preludeDelta) > 0 && *preludeKey == "" {
 		must(errors.New("--prelude-delta and --prelude-funder-key go together"))
+	}
+	if *fundingOut != "" {
+		if *source == "" || *preludeKey == "" {
+			must(errors.New("--funding-out needs --source, --source-to and --prelude-funder-key"))
+		}
+		if reserve != nil || threshold.Sign() > 0 || len(preludeDelta)+len(extraAlloc) > 0 || *prefundOut != "" || *noTopups {
+			must(errors.New("--funding-out is the whole funding: no other funding flag goes with it"))
+		}
 	}
 	secret := *seedFile != "" || *secretsFile != ""
 
@@ -183,7 +192,14 @@ func main() {
 	// The source block that first pays an address or holds a transaction
 	// from or to it: --p1-prelude-inline pays it no later.
 	var sourceFirst map[types.Address]uint64
-	if *source != "" {
+	if *fundingOut != "" {
+		enc, err := json.Marshal(doc)
+		must(err)
+		g := new(conf.Genesis)
+		must(json.Unmarshal(enc, g))
+		alloc, err = writeLean(*fundingOut, *source, *sourceTo, *preludeKey, internal.GenesisByChainName("mainnet").Alloc, src.Alloc[hardForkGrant], sg, g.Config)
+		must(err)
+	} else if *source != "" {
 		prefund, entries, first, err := sourceRewards(*source, *sourceTo, alloc)
 		sourceFirst = first
 		must(err)
