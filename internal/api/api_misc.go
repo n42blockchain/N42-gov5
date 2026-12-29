@@ -10,16 +10,17 @@ import (
 	"github.com/holiman/uint256"
 	avmtypes "github.com/n42blockchain/N42/common/avmtypes"
 	"github.com/n42blockchain/N42/common/block"
-	"github.com/n42blockchain/N42/common/transaction"
-	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/api/rpchelper"
+	"github.com/n42blockchain/N42/internal/consensus/misc"
+	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/params"
-	"github.com/n42blockchain/N42/internal/api/rpchelper"
-	"github.com/n42blockchain/N42/internal/testhooks"
 )
 
 // n42API provides an API to access metadata related information.
@@ -49,6 +50,19 @@ func (s *n42API) GasPrice(ctx context.Context) (*hexutil.Big, error) {
 		}
 	}
 	return (*hexutil.Big)(tipcap), nil
+}
+
+// BaseFee returns the base fee of the next block (eth_baseFee), null before London.
+func (s *n42API) BaseFee(ctx context.Context) (*hexutil.Big, error) {
+	head := blockHeader(s.api.BlockChain().CurrentBlock())
+	if head == nil {
+		return nil, errors.New("current block is nil")
+	}
+	cfg := s.api.GetChainConfig()
+	if !cfg.IsLondon(uint256ToUint64OrZero(head.Number) + 1) {
+		return nil, nil
+	}
+	return (*hexutil.Big)(misc.CalcBaseFee(cfg, head)), nil
 }
 
 // MaxPriorityFeePerGas returns a suggestion for a gas tip cap for dynamic fee transactions.
