@@ -33,12 +33,13 @@ services:
       - "20013:20013"
 
   prometheus:
-    image: prom/prometheus:v2.47.0
+    image: prom/prometheus:v3.17.0
     user: ${DOCKER_UID:-1000}:${DOCKER_GID:-1000}
-    command: --log.level=warn --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=150d --web.console.libraries=/usr/share/prometheus/console_libraries --web.console.templates=/usr/share/prometheus/consoles
+    command: --log.level=warn --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=150d
     ports: [ "9090:9090" ]
     volumes:
       - ${N42_PROMETHEUS_CONFIG:-./deployments/prometheus/prometheus.yml}:/etc/prometheus/prometheus.yml
+      - ./deployments/prometheus/rules.yml:/etc/prometheus/rules.yml
       - ${XDG_DATA_HOME:-~/.local/share}/n42-prometheus:/prometheus
     restart: unless-stopped
     networks:
@@ -46,7 +47,7 @@ services:
         ipv4_address: 172.18.0.9
 
   grafana:
-    image: grafana/grafana:10.1.2
+    image: grafana/grafana:13.4.1
     user: "472:0" # required for grafana version >= 7.3
     ports: [ "3000:3000" ]
     volumes:

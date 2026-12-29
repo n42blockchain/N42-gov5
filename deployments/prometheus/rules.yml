@@ -1,0 +1,29 @@
+# One name for each key figure, whichever client serves it. The dashboard and the alerts use only these.
+groups:
+  - name: n42
+    rules:
+      - record: n42:final_block
+        expr: (n42_committed_number or n42_rpc_committed_head_number or n42_final_block) > 0 # 0 after a start until the first commit
+      - record: n42:view
+        expr: hotstuff_current_view or n42_committed_view or n42_consensus_view or n42_view
+      - record: n42:validators
+        expr: hotstuff_consensus_peers or n42_authenticated_validator_peers or n42_peers or 6 - n42_p2p_allowlist_members_unconnected
+      - record: n42:equivocations
+        expr: n42_equivocations_total
+      - alert: NodeDown
+        expr: up{job=~"n42.*"} == 0
+        for: 1m
+      - alert: NoFinalBlock
+        # Also a node that answers, but has seen no commit since its start.
+        expr: changes(n42:final_block[2m]) == 0 or (up{job=~"n42.*"} == 1 unless on (job, instance) n42:final_block)
+        for: 1m
+      - alert: NodeBehind
+        expr: scalar(max(n42:final_block)) - n42:final_block > 20
+        for: 2m
+      - alert: FewValidators
+        expr: n42:validators < 4
+        for: 2m
+      - alert: DoubleSignature
+        expr: n42:equivocations > 0
+      - alert: SafetyHalt
+        expr: max by (job, instance) ({__name__=~"hotstuff_safety_halted|n42_h2_(safety_halted|voting_halted|fatal)"}) > 0
