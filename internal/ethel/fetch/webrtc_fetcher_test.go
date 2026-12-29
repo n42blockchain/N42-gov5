@@ -204,6 +204,7 @@ func TestWebRTCFetcher_SignalingServerError(t *testing.T) {
 
 	f := NewWebRTCFetcher(WebRTCFetcherOptions{
 		Client:        srv.Client(),
+		ICEServers:    []webrtc.ICEServer{}, // Local signaling needs no public STUN server.
 		GatherTimeout: 5 * time.Second,
 	})
 	asset := Asset{
