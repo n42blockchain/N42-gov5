@@ -428,7 +428,7 @@ Each member goes through the steps below, inside the window.
    one has run (section 1).
 4. **Start** with the same arguments as before (section 2). No floor is needed
    for a plain in-place restart: a node with its own journal continues from its
-   journalled view (docs/REPLAY_V2_PROFILE1.md:372; the flag text at
+   journalled view (docs/REPLAY_V2_PROFILE1.md, "Live continuation"; the flag text at
    cmd/n42/cmd.go:150 says it is for a lost journal and "never lowers a
    journalled floor"). Pass `--consensus.vote-floor` only when starting from a
    snapshot or tail bundle (or with a lost journal and fewer than 2f+1 other
