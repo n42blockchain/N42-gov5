@@ -129,7 +129,10 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 	// execution budget, capped at TX_MAX_GAS_LIMIT - intrinsic, and the
 	// state-gas reservoir that takes the rest.
 	evmGas := st.gas - intrinsic
-	st.gas = minGas(fixedgas.MaxTxnGasLimit-intrinsic, evmGas)
+	st.gas = evmGas
+	if !st.evm.Config().NoTxGasCap {
+		st.gas = minGas(fixedgas.MaxTxnGasLimit-intrinsic, evmGas)
+	}
 	budget := vm2.StateGasBudget{Reservoir: evmGas - st.gas}
 
 	var (
@@ -194,6 +197,7 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 	return &ExecutionResult{
 		UsedGas:      gasUsed,
 		BlockGasUsed: gasUsed,
+		MaxUsedGas:   max(usedBeforeRefund, floorDataGas),
 		TxExecGas:    txExec,
 		TxStateGas:   txState,
 		Err:          vmerr,

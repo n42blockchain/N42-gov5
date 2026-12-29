@@ -70,6 +70,9 @@ func (evm *EVM) precompile(addr types.Address) (PrecompiledContract, bool) {
 	return evm.precompileLegacy(addr)
 }
 
+// Precompile returns the precompiled contract that is active at addr.
+func (evm *EVM) Precompile(addr types.Address) (PrecompiledContract, bool) { return evm.precompile(addr) }
+
 // precompileLegacy provides backward compatibility with global precompile maps.
 // This will be removed once migration to Registry is complete.
 func (evm *EVM) precompileLegacy(addr types.Address) (PrecompiledContract, bool) {
