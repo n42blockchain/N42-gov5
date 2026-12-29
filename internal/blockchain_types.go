@@ -250,6 +250,7 @@ type BlockChain struct {
 	mptEnabled      bool
 
 	qmdbRootComputer *commitment.QMDBRootComputer
+	startupMiner     *commitment.QMDBRootComputer
 	minerRC          *commitment.QMDBRootComputer // persistent speculative-build computer (guarded by minerRCMu; see NewMinerRootComputer)
 	minerRCMu        sync.Mutex                   // serializes the startup pre-warm against the first leader build; guards minerLoaded, minerLoadedSlot
 	minerPendingUndo []minerRewind                // reverted blocks the miner tree has not peeled yet (guarded by minerUndoMu; newest last)

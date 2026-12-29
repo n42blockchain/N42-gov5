@@ -866,43 +866,54 @@ func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, t
 	}
 }
 
-// PrewarmMinerRootComputer performs the startup pre-warm reload AND the
-// cold-reader detach inside ONE minerRCMu critical section. The old
-// pattern (NewMinerRootComputer, then SetCold(nil) outside the lock)
-// could interleave with a real build acquiring the lock in between: the
-// stale detach then nulled the cold reader the build was actively
-// faulting through, panicking the miner group.
+// PreloadMinerTree runs alongside the live reload during node construction.
+// Keep the builder private until Start has finished all repairs.
+func (bc *BlockChain) PreloadMinerTree(tx kv.Tx) error {
+	bc.startupMiner = nil
+	rc := commitment.NewQMDBRootComputer()
+	rc.SetCold(tx)
+	defer rc.SetCold(nil)
+	if err := rc.ReloadForBuild(tx); err != nil {
+		return err
+	}
+	bc.startupMiner = rc
+	return nil
+}
+
+// PrewarmMinerRootComputer reports whether a new builder was installed.
 func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
+	ok, _ := bc.prewarmMinerRootComputer(tx)
+	return ok
+}
+
+func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
 	if !bc.qmdbEnabled {
-		return false
+		return false, nil
 	}
 	bc.minerRCMu.Lock()
 	defer bc.minerRCMu.Unlock()
 	if bc.minerRC != nil {
-		// A real build already created (and is possibly actively using)
-		// the shared computer OUTSIDE this lock — reloading or detaching
-		// it here would peel the in-flight build's appends and null the
-		// reader it is faulting through. The warm-up goal is met anyway.
-		return false
+		return false, nil // A build already owns the tree.
 	}
-	rc := commitment.NewQMDBRootComputer()
-	rc.EnableUndoRecording()
-	bc.setMinerTree(rc)
+	rc := bc.startupMiner
+	bc.startupMiner = nil
+	// An unwind can remove slots. Trust no part of a changed index.
+	live := bc.qmdbRootComputer
+	if rc == nil || live == nil || rc.NextSlot() != live.NextSlot() || rc.Root() != live.Root() {
+		rc = commitment.NewQMDBRootComputer()
+	}
 	rc.SetCold(tx)
-	if undo := rc.TakeUndo(); undo != nil {
-		if err := rc.ApplyUndo(undo); err != nil {
-			log.Debug("miner speculative tree candidate peel failed; full reload", "err", err)
-			rc.VoidIndexTrust()
-		}
-	}
-	ok := true
+	defer rc.SetCold(nil)
 	if err := rc.ReloadForBuild(tx); err != nil {
-		log.Warn("miner QMDB speculative pre-warm reload failed", "err", err)
-		ok = false
+		return false, err
 	}
+	if live != nil && (rc.Root() != live.Root() || rc.NextSlot() != live.NextSlot()) {
+		return false, errors.New("QMDB startup tree roots differ")
+	}
+	rc.EnableUndoRecording()
 	bc.noteMinerLoaded(rc, tx)
-	rc.SetCold(nil) // detach before the pre-warm tx dies — under the lock
-	return ok
+	bc.setMinerTree(rc)
+	return true, nil
 }
 
 // AppliedHeadIs reports whether the QMDB applied marker names exactly the
@@ -1022,31 +1033,15 @@ func (bc *BlockChain) Start() error {
 		return err
 	}
 
-	// Pre-warm the speculative build computer off the leader's critical path:
-	// the FIRST build after a restart otherwise pays the full ~5s index
-	// rebuild inside its 6s view window (caught by the build-phase breakdown -
-	// every other build rides the ~0.4s trusted reload). This must run AFTER all
-	// startup state repair/revert operations: an earlier snapshot can leave the
-	// trusted miner index pointing at slots that a startup unwind removed.
-	//
-	// SYNCHRONOUS since round 35z2 (2026-09-08): run in the background it
-	// held minerRCMu for the whole ~3.5 min load while HotStuff was already
-	// running -- every leader's build of those minutes blocked on the lock,
-	// eleven consecutive views timed out, and when the lock freed, the
-	// stale candidates from all of them surfaced at one height: a sibling
-	// storm, branch switches on every node, and the root divergence that
-	// aborted rounds 35z and 35z2. Consensus starts after this returns, so
-	// the first view finds a warm builder.
+	// Finish or repeat the pre-warm after repairs, before consensus can
+	// start a leader build. An unwind may have removed slots from the index.
 	if bc.qmdbEnabled {
-		t0 := time.Now()
 		err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
-			if bc.PrewarmMinerRootComputer(tx) {
-				log.Info("miner speculative computer pre-warmed", "elapsed", time.Since(t0))
-			}
-			return nil
+			_, err := bc.prewarmMinerRootComputer(tx)
+			return err
 		})
-		if err != nil && bc.ctx.Err() == nil {
-			log.Warn("miner speculative computer pre-warm failed", "err", err)
+		if err != nil {
+			return fmt.Errorf("pre-warm QMDB builder tree: %w", err)
 		}
 	}
 	// After every startup repair: alignCanonicalToAppliedOnStartup can pull

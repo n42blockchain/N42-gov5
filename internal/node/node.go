@@ -1224,12 +1224,17 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 				if err != nil {
 					return nil, fmt.Errorf("open QMDB forest reload view: %w", err)
 				}
+				builder := make(chan error, 1)
+				go func() { builder <- chainKv.View(ctx, realBC.PreloadMinerTree) }()
 				qmdbRC.SetCold(rtx)
 				loadErr = qmdbRC.LoadFrom(rtx)
 				rtx.Rollback()
 				// rtx is dead from here; detach so nothing faults through it (the
 				// first block's execution re-points at a live tx).
 				qmdbRC.SetCold(nil)
+				if err := <-builder; err != nil && loadErr == nil {
+					loadErr = fmt.Errorf("builder tree: %w", err)
+				}
 				if loadErr == nil {
 					break
 				}
