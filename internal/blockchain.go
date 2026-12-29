@@ -887,20 +887,16 @@ func (bc *BlockChain) PreloadMinerTree() error {
 	})
 }
 
-// PrewarmMinerRootComputer reports whether a new builder was installed.
-func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
-	ok, _ := bc.prewarmMinerRootComputer(tx)
-	return ok
-}
-
-func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
+// PrewarmMinerRootComputer finishes loading the builder after startup repairs.
+// Running it in the background would hold the builder lock while consensus runs.
+func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) error {
 	if !bc.qmdbEnabled {
-		return false, nil
+		return nil
 	}
 	bc.minerRCMu.Lock()
 	defer bc.minerRCMu.Unlock()
 	if bc.minerRC != nil {
-		return false, nil // A build already owns the tree.
+		return nil // A build already owns the tree.
 	}
 	start := time.Now()
 	rc := bc.startupMiner
@@ -913,16 +909,16 @@ func (bc *BlockChain) prewarmMinerRootComputer(tx kv.Tx) (bool, error) {
 	rc.SetCold(tx)
 	defer rc.SetCold(nil)
 	if err := rc.ReloadForBuild(tx); err != nil {
-		return false, err
+		return err
 	}
 	if live != nil && (rc.Root() != live.Root() || rc.NextSlot() != live.NextSlot()) {
-		return false, errStartupTreeMismatch
+		return errStartupTreeMismatch
 	}
 	rc.EnableUndoRecording()
 	bc.noteMinerLoaded(rc, tx)
 	bc.setMinerTree(rc)
 	log.Info("QMDB builder pre-warmed", "elapsed", bc.startupMinerLoad+time.Since(start), "reused", !rc.IndexRebuilt())
-	return true, nil
+	return nil
 }
 
 // AppliedHeadIs reports whether the QMDB applied marker names exactly the
@@ -1045,10 +1041,7 @@ func (bc *BlockChain) Start() error {
 	// Finish or repeat the pre-warm after repairs, before consensus can
 	// start a leader build. An unwind may have removed slots from the index.
 	if bc.qmdbEnabled {
-		err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
-			_, err := bc.prewarmMinerRootComputer(tx)
-			return err
-		})
+		err := bc.ChainDB.View(bc.ctx, bc.PrewarmMinerRootComputer)
 		if bc.ctx.Err() != nil {
 			return bc.ctx.Err()
 		}

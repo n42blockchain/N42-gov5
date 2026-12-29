@@ -38,8 +38,8 @@ func newBuilderChain(t *testing.T, n, window uint64) *builderChain {
 	c.bc.tdCache, _ = lru.New[types.Hash, *uint256.Int](4)
 	c.bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
 	c.view(func(tx kv.Tx) {
-		if !c.bc.PrewarmMinerRootComputer(tx) {
-			t.Fatal("no builder tree")
+		if err := c.bc.PrewarmMinerRootComputer(tx); err != nil {
+			t.Fatal(err)
 		}
 	})
 	return c

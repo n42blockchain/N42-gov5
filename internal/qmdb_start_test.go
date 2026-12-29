@@ -24,7 +24,7 @@ func (startupReadError) GetOne(string, []byte) ([]byte, error) {
 
 func TestQMDBStartupRejectsPartialBuilder(t *testing.T) {
 	bc := &BlockChain{qmdbEnabled: true}
-	if bc.PrewarmMinerRootComputer(startupReadError{}) || bc.minerRC != nil {
+	if err := bc.PrewarmMinerRootComputer(startupReadError{}); err == nil || !strings.Contains(err.Error(), "startup read failed") || bc.minerRC != nil {
 		t.Fatal("failed load published a builder")
 	}
 }
@@ -57,20 +57,14 @@ func TestQMDBStartupBuilderView(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.db.View(bc.ctx, func(tx kv.Tx) error {
-			ok, err := bc.prewarmMinerRootComputer(tx)
-			if err != nil {
-				return err
-			}
-			if !ok || bc.startupMiner != nil || bc.minerRC == c.rc || bc.minerRC.Root() != c.rc.Root() {
-				t.Fatal("builder did not match the live tree")
-			}
-			if changed == (bc.minerRC == staged) {
-				t.Fatalf("wrong builder reuse for changed=%v", changed)
-			}
-			return nil
-		}); err != nil {
+		if err := c.db.View(bc.ctx, bc.PrewarmMinerRootComputer); err != nil {
 			t.Fatal(err)
+		}
+		if bc.startupMiner != nil || bc.minerRC == nil || bc.minerRC == c.rc || bc.minerRC.Root() != c.rc.Root() {
+			t.Fatal("builder did not match the live tree")
+		}
+		if changed == (bc.minerRC == staged) {
+			t.Fatalf("wrong builder reuse for changed=%v", changed)
 		}
 	}
 }
@@ -82,8 +76,8 @@ func TestQMDBStartupRootMismatch(t *testing.T) {
 	if err := bc.PreloadMinerTree(); err != nil {
 		t.Fatal(err)
 	}
-	err := c.db.View(bc.ctx, func(tx kv.Tx) error { _, err := bc.prewarmMinerRootComputer(tx); return err })
-	if err == nil || !strings.Contains(err.Error(), "roots differ") || bc.minerRC != nil {
+	err := c.db.View(bc.ctx, bc.PrewarmMinerRootComputer)
+	if !errors.Is(err, errStartupTreeMismatch) || bc.minerRC != nil {
 		t.Fatalf("mismatched builder: %v", err)
 	}
 }

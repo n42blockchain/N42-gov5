@@ -71,10 +71,7 @@ func leadInstallQMDB(t *testing.T, f *mnTChainFixture) {
 	}))
 	rc.EnableUndoRecording()
 	f.Chain.SetQMDBRootComputer(rc)
-	require.NoError(t, f.DB.View(context.Background(), func(tx kv.Tx) error {
-		require.True(t, f.Chain.PrewarmMinerRootComputer(tx))
-		return nil
-	}))
+	require.NoError(t, f.DB.View(context.Background(), f.Chain.PrewarmMinerRootComputer))
 }
 
 // leadBuild runs one non-speculative leader build on parent (zero: the local

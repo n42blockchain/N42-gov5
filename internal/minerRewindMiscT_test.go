@@ -50,7 +50,8 @@ func TestPrewarmMinerRootComputerDisabledWhenQMDBOff(t *testing.T) {
 	require.False(t, bc.qmdbEnabled)
 
 	require.NoError(t, fx.DB.View(context.Background(), func(tx kv.Tx) error {
-		require.False(t, bc.PrewarmMinerRootComputer(tx))
+		require.NoError(t, bc.PrewarmMinerRootComputer(tx))
+		require.Nil(t, bc.minerRC)
 		return nil
 	}))
 }
