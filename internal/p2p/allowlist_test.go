@@ -350,6 +350,13 @@ func TestConnectionAllowlistStaleMemberError(t *testing.T) {
 			}
 		}
 	}
+	// Forming the mesh can take longer than the shortened stale interval
+	// under -race. Check only reports made after all connection attempts.
+	for _, nd := range nodes {
+		nd.log.mu.Lock()
+		nd.log.lines = nil
+		nd.log.mu.Unlock()
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	ready := func() bool {
 		for i, nd := range nodes {
