@@ -230,9 +230,6 @@ func newEESTNode(dbDir string, fx *eestBlockchainFixture) (*eestNode, error) {
 	if err != nil {
 		return nil, eestHarnessSkip{err.Error()}
 	}
-	if !cfg.IsLondon(0) || cfg.TerminalTotalDifficulty == nil {
-		return nil, eestHarnessSkip{"pre-merge network: eth-el imports post-merge blocks only"}
-	}
 	genesis, err := eestGenesis(cfg, fx)
 	if err != nil {
 		return nil, err

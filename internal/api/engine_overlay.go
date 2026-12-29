@@ -182,9 +182,14 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 			*slot = *header.SlotNumber
 		}
 	}
+	uncleHash := hash.EmptyUncleHash
+	// Proof of work; a genesis header is written without its hash of uncles.
+	if header.Difficulty != nil && !header.Difficulty.IsZero() && header.UncleHash != (types.Hash{}) {
+		uncleHash = header.UncleHash
+	}
 	return hash.RlpHash(&ethRPCHeader{
 		ParentHash:          header.ParentHash,
-		UncleHash:           hash.EmptyUncleHash,
+		UncleHash:           uncleHash,
 		Coinbase:            header.Coinbase,
 		Root:                header.Root,
 		TxHash:              header.TxHash,

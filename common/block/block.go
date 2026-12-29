@@ -49,6 +49,9 @@ import (
 type Block struct {
 	header *Header
 	body   *Body
+	// uncles of an Ethereum proof-of-work block, on its way to execution:
+	// neither the wire form nor the stored body of a block has them.
+	uncles []IHeader
 
 	hash   atomic.Value
 	size   atomic.Value
@@ -431,9 +434,11 @@ func (b *Block) SendersToTxs(senders []types.Address) {
 	// this method is kept for interface compatibility.
 }
 
-func (b *Block) Uncles() []*Header {
-	return nil
-}
+// Uncles returns the headers given to SetUncles.
+func (b *Block) Uncles() []IHeader { return b.uncles }
+
+// SetUncles attaches the uncles of an Ethereum proof-of-work block.
+func (b *Block) SetUncles(uncles []IHeader) { b.uncles = uncles }
 
 // parallelTxDecodeMin is the transaction count from which a block's
 // transactions are decoded across goroutines.

@@ -100,6 +100,14 @@ func validateExecutionPayloadHeader(header, parent *block.Header, cfg *params.Ch
 		return fmt.Errorf("invalid block number: have %d, want %d", headerNumber.Uint64(), parentNumber.Uint64()+1)
 	}
 	blockNumber := headerNumber.Uint64()
+	// EIP-3675: once merged, no proof-of-work block follows. A miner reward
+	// goes with the difficulty, so this holds the state too.
+	if cfg != nil && header.Difficulty != nil && !header.Difficulty.IsZero() {
+		merged := cfg.TerminalTotalDifficulty != nil && cfg.TerminalTotalDifficulty.Sign() == 0
+		if merged || blockNumber > 1 && (parent.Difficulty == nil || parent.Difficulty.IsZero()) {
+			return fmt.Errorf("invalid difficulty: have %s, want 0 after the merge", header.Difficulty)
+		}
+	}
 	if cfg != nil && cfg.IsLondon(blockNumber) {
 		if err := misc.VerifyEip1559Header(cfg, parent, header); err != nil {
 			return err

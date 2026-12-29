@@ -179,6 +179,9 @@ func (e *EngineAPIV1) ImportSyncedBlock(ctx context.Context, blk *block.Block, w
 	if err := validateWireBlockForkFields(blk, withdrawals, e.chainConfig()); err != nil {
 		return e.invalidPayloadStatus(err.Error(), blk, blockHash, latestValidHashForParent(header.ParentHash, parent), body), nil
 	}
+	if err := validateUncles(blk, e.parentHeader, e.chainConfig()); err != nil {
+		return e.invalidPayloadStatus(err.Error(), blk, blockHash, latestValidHashForParent(header.ParentHash, parent), body), nil
+	}
 	// EIP-7934: a synced block is held to the same RLP size cap as a payload.
 	if err := validateExecutionPayloadBlockRLPSize(blk, body.Transactions, e.chainConfig(), enginePayloadHashOptions{
 		includeWithdrawals: header.WithdrawalsHash != nil,
@@ -859,7 +862,7 @@ func (e *EngineAPIV1) validateStagedBranch(head types.Hash) (bool, error) {
 			requests = body.executionRequests
 		}
 		// A copy: execution seals the block.
-		blk := block.NewBlock(header, staged.Transactions())
+		blk := blockCopy(header, staged)
 		status, err := e.executeOrValidateWithBody(blk, hash, header.ParentHash, header.ParentBeaconRoot, requests, body)
 		if err != nil {
 			return false, err
@@ -937,7 +940,7 @@ func (e *EngineAPIV1) persistForkchoiceHead(headHash types.Hash) error {
 		result, err := e.stateAdapter.executePayloadDetailed(
 			// A copy: execution seals the block, and one that fails later must
 			// leave the staged block as it came.
-			block.NewBlock(header, payload.blk.Transactions()).(*block.Block),
+			blockCopy(header, payload.blk),
 			parentBeaconRoot,
 			executionRequests,
 			bodyWithdrawals(payload.body),
@@ -1190,8 +1193,16 @@ func cloneExecutionValidationBlock(blk block.IBlock) (block.IBlock, bool) {
 		requestsHash := *header.RequestsHash
 		headerCopy.RequestsHash = &requestsHash
 	}
-	txs := append([]*transaction.Transaction(nil), concreteBlock.Transactions()...)
-	return block.NewBlock(&headerCopy, txs), true
+	return blockCopy(&headerCopy, concreteBlock), true
+}
+
+// blockCopy returns a block with header and the body of blk.
+func blockCopy(header *block.Header, blk block.IBlock) *block.Block {
+	c := block.NewBlock(header, append([]*transaction.Transaction(nil), blk.Transactions()...)).(*block.Block)
+	if b, ok := blk.(*block.Block); ok {
+		c.SetUncles(b.Uncles())
+	}
+	return c
 }
 
 func bodyWithdrawals(body *ExecutionPayloadBodyV1) []*Withdrawal {

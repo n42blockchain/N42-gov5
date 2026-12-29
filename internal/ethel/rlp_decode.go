@@ -16,6 +16,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/rlp"
 )
 
@@ -234,9 +235,7 @@ type GethBodyResult struct {
 // The freezer reader above receives headers and bodies separately (and Snappy
 // compressed), while Hive supplies one uncompressed block per file. Keeping
 // this decoder here makes both paths use the same transaction and withdrawal
-// handling. Ommers are decoded for structural validation but are not attached
-// to block.Block: eth-el's payload execution path is post-merge and does not
-// process ommer rewards.
+// handling.
 func DecodeRawBlock(data []byte) (*block.Block, []*Withdrawal, error) {
 	var elems []rlp.RawValue
 	if err := rlp.DecodeBytes(data, &elems); err != nil {
@@ -255,14 +254,18 @@ func DecodeRawBlock(data []byte) (*block.Block, []*Withdrawal, error) {
 		return nil, nil, err
 	}
 
-	// Decode the ommer list so malformed input is not silently accepted. The
-	// header already commits to its hash and modern eth-el fixtures have none.
-	var ommers []rlp.RawValue
-	if err := rlp.DecodeBytes(elems[2], &ommers); err != nil {
-		return nil, nil, fmt.Errorf("ethel: decode block ommers: %w", err)
+	if got := crypto.Keccak256Hash(elems[2]); got != header.UncleHash {
+		return nil, nil, fmt.Errorf("ethel: invalid uncle hash: have %s, want %s", header.UncleHash.Hex(), got.Hex())
 	}
-	if len(ommers) != 0 {
-		return nil, nil, fmt.Errorf("ethel: ommer blocks are unsupported by eth-el RLP import")
+	var rawUncles []rlp.RawValue
+	if err := rlp.DecodeBytes(elems[2], &rawUncles); err != nil {
+		return nil, nil, fmt.Errorf("ethel: decode block uncles: %w", err)
+	}
+	uncles := make([]block.IHeader, len(rawUncles))
+	for i, raw := range rawUncles {
+		if uncles[i], err = DecodeUncleHeader(raw); err != nil {
+			return nil, nil, fmt.Errorf("ethel: decode uncle %d: %w", i, err)
+		}
 	}
 
 	var withdrawals []*Withdrawal
@@ -272,7 +275,9 @@ func DecodeRawBlock(data []byte) (*block.Block, []*Withdrawal, error) {
 			return nil, nil, err
 		}
 	}
-	return block.NewBlock(header, txs).(*block.Block), withdrawals, nil
+	blk := block.NewBlock(header, txs).(*block.Block)
+	blk.SetUncles(uncles)
+	return blk, withdrawals, nil
 }
 
 // DecodeGethBody decodes a Geth-format RLP-encoded body.

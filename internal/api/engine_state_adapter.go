@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/consensus/misc"
 	"github.com/n42blockchain/N42/internal/cs"
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/internal/testhooks"
@@ -731,6 +732,9 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	if specBAL {
 		ibs.EnableBlockAccessList()
 	}
+	if cfg := a.chainCfg; cfg.DAOForkSupport && cfg.DAOForkBlock != nil && cfg.DAOForkBlock.Cmp(header.Number.ToBig()) == 0 {
+		misc.ApplyDAOHardFork(ibs)
+	}
 	if err := internalcore.ProcessExecutionBlockStart(parentBeaconRoot, a.chainCfg, ibs, header, a.engine); err != nil {
 		return nil, executionError(ibs, err)
 	}
@@ -819,6 +823,11 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			}
 		}
 		if receipt != nil {
+			// Before Byzantium a receipt carries the state root after its
+			// transaction (EIP-658 replaced it with the status).
+			if !a.chainCfg.IsByzantium(blockNum) {
+				receipt.PostState = ibs.IntermediateRoot().Bytes()
+			}
 			receipts = append(receipts, receipt)
 		}
 	}
@@ -932,6 +941,12 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		return &enginePayloadExecutionResult{
 			validationError: fmt.Errorf("gas mismatch: got %d, want %d", usedGas, header.GasUsed),
 		}, nil
+	}
+	// A proof-of-work block pays its miner.
+	if header.Difficulty != nil && !header.Difficulty.IsZero() && a.engine != nil && a.engine.Type() == params.EtHashConsensus {
+		if _, _, err := a.engine.Finalize(nil, header, ibs, blk.Transactions(), blk.Uncles()); err != nil {
+			return nil, executionError(ibs, err)
+		}
 	}
 	if err := finalizeExecutionStateChanges(a.chainCfg, header, ibs); err != nil {
 		return nil, err

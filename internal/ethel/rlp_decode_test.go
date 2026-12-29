@@ -9,6 +9,7 @@ import (
 	"github.com/golang/snappy"
 	"github.com/holiman/uint256"
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/rlp"
@@ -372,6 +373,14 @@ func TestDecodeRawBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := DecodeRawBlock(raw); err == nil {
+		t.Fatal("a header without the hash of its uncles was accepted")
+	}
+	header.UncleHash = hash.EmptyUncleHash
+	raw, err = rlp.EncodeToBytes([]interface{}{header, []rlp.RawValue{}, []rlp.RawValue{}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	decoded, withdrawals, err := DecodeRawBlock(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -387,6 +396,7 @@ func TestDecodeRawBlock(t *testing.T) {
 func TestDecodeRawBlockRejectsBlobNetworkWrapper(t *testing.T) {
 	header := &block.Header{
 		Difficulty: uint256.NewInt(0),
+		UncleHash:  hash.EmptyUncleHash,
 		Number:     uint256.NewInt(1),
 		GasLimit:   30_000_000,
 		Time:       1,

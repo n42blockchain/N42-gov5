@@ -39,6 +39,7 @@ type ethRLPLog struct {
 }
 
 // EncodeIndex writes the Ethereum-compatible RLP encoding of receipt i.
+// Pre-Byzantium:  RLP([PostState, CumulativeGasUsed, Bloom, Logs])
 // Post-Byzantium: RLP([Status, CumulativeGasUsed, Bloom, Logs])
 // EIP-2718:       type || RLP([Status, CumulativeGasUsed, Bloom, Logs])
 //
@@ -61,7 +62,11 @@ func (rs ethReceiptList) EncodeIndex(i int, w *bytes.Buffer) {
 	for _, log := range r.Logs {
 		logsContent += ethLogRLPSize(log)
 	}
-	receiptContent := uint64(rlp.IntSize(r.Status)+rlp.IntSize(r.CumulativeGasUsed)) +
+	outcomeSize := uint64(rlp.IntSize(r.Status))
+	if len(r.PostState) > 0 {
+		outcomeSize = rlp.BytesSize(r.PostState)
+	}
+	receiptContent := outcomeSize + uint64(rlp.IntSize(r.CumulativeGasUsed)) +
 		rlp.BytesSize(bloom[:]) + rlp.ListSize(logsContent)
 
 	// The exact size is known, so append directly into bytes.Buffer's spare
@@ -70,7 +75,11 @@ func (rs ethReceiptList) EncodeIndex(i int, w *bytes.Buffer) {
 	w.Grow(int(rlp.ListSize(receiptContent)))
 	out := w.AvailableBuffer()
 	out = appendRLPListPrefix(out, receiptContent)
-	out = rlp.AppendUint64(out, r.Status)
+	if len(r.PostState) > 0 {
+		out = appendRLPString(out, r.PostState)
+	} else {
+		out = rlp.AppendUint64(out, r.Status)
+	}
 	out = rlp.AppendUint64(out, r.CumulativeGasUsed)
 	out = appendRLPString(out, bloom[:])
 	out = appendRLPListPrefix(out, logsContent)
