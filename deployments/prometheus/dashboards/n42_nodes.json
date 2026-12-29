@@ -1,0 +1,244 @@
+{
+ "uid": "n42-five",
+ "title": "N42 nodes of all clients",
+ "schemaVersion": 42,
+ "refresh": "10s",
+ "time": {
+  "from": "now-1h",
+  "to": "now"
+ },
+ "panels": [
+  {
+   "id": 1,
+   "title": "Nodes that answer",
+   "type": "stat",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "up{job=~\"n42.*\"}",
+     "legendFormat": "{{instance}}",
+     "instant": true
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "title": "Alerts now",
+   "type": "stat",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "ALERTS{alertstate=\"firing\"}",
+     "legendFormat": "{{alertname}} {{instance}}",
+     "instant": true
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "title": "Final block",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "n42:final_block",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "title": "Blocks behind the highest",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "scalar(max(n42:final_block)) - n42:final_block",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "title": "Final blocks in a minute",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "rate(n42:final_block[5m]) * 60",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "title": "Views without a block in 10 minutes",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "clamp_min(delta(n42:view[10m]) - delta(n42:final_block[10m]), 0)",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "title": "Validators connected",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 24,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "n42:validators",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  },
+  {
+   "id": 8,
+   "title": "Double signatures seen",
+   "type": "timeseries",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 24,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "n42:equivocations",
+     "legendFormat": "{{instance}}",
+     "instant": false
+    }
+   ]
+  }
+ ]
+}
