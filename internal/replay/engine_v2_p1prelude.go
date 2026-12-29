@@ -229,6 +229,9 @@ func (e *EngineV2) p1PreludePlan(ctx context.Context, genesisBaseFee *uint256.In
 	if key == nil {
 		return nil, nil
 	}
+	if e.cfg.Profile1Funding != nil {
+		return e.cfg.Profile1Funding.plan(e.cfg.ChainConfig.ChainID, key)
+	}
 	var (
 		f         = new(p1FirstFunding)
 		transfers = P1PreludeTransfers(e.cfg.Profile1PreludeDeltas...)
@@ -340,7 +343,7 @@ func (e *EngineV2) p1Prelude(ctx context.Context, dstTx kv.RwTx, histAgg *state.
 	}
 	// A reward delta (reserve-mode genesis) makes its source head the
 	// target's funded source head; runs past it extend (--p1-extend).
-	fundedTo, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+	fundedTo, err := e.p1FundedTo()
 	if err != nil {
 		return parentHash, number, err
 	}

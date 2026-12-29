@@ -113,6 +113,9 @@ type ConfigV2 struct {
 	// every delta address with its summed delta. The key is secret.
 	Profile1PreludeDeltas []*P1AllocDelta
 	Profile1PreludeKey    *ecdsa.PrivateKey
+	// Profile1Funding, with the key, is every payment of the replay with its
+	// block (--p1-funding); it takes the place of the deltas.
+	Profile1Funding *P1Funding
 	// Profile1PreludeInline pays them at the start of the earliest source
 	// blocks with room instead; prelude blocks take only what would come
 	// too late there.

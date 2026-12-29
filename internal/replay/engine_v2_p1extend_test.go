@@ -274,8 +274,9 @@ type p1xRun struct {
 	tailBundle string // --p1-tail-bundle
 	witness    bool   // --block-witness
 
-	sourceRewards bool // --p1-source-rewards
-	inline        bool // --p1-prelude-inline
+	sourceRewards bool       // --p1-source-rewards
+	inline        bool       // --p1-prelude-inline
+	funding       *P1Funding // --p1-funding
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -298,6 +299,9 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.Profile1Keys = env.sks
 	cfg.Profile1PreludeDeltas = []*P1AllocDelta{env.rewards}
 	cfg.Profile1PreludeKey = env.funder
+	if cfg.Profile1Funding = r.funding; r.funding != nil {
+		cfg.Profile1PreludeDeltas = nil
+	}
 	cfg.Profile1Extend = r.extend
 	cfg.Profile1ExtendCredits = r.credits
 	cfg.Profile1RepairOut = r.repairOut

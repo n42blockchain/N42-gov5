@@ -88,6 +88,7 @@ var replayV2Command = &cli.Command{
 		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
 		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
 		&cli.BoolFlag{Name: "p1-prelude-inline", Usage: "profile 1 with --p1-prelude of a --funder-reserve genesis: pay the transfers at the start of the first source blocks instead of in prelude blocks, so that target and source heights agree; every run on the target needs the same flag"},
+		&cli.StringFlag{Name: "p1-funding", Usage: "profile 1: the funding file of replay-p1-genesis --funding-out; its payments start the source blocks it names, signed with --p1-prelude-funder-key; every run on the target needs the same file"},
 		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
 		&cli.BoolFlag{Name: "block-witness", Usage: "Write each block's execution witness (state-read stream) to the BlockWitness table; off by default (about half of a replayed target's size; only the archive tools n42-ancient/n42-ancient-seal read it)", Value: false},
 		&cli.BoolFlag{Name: "p1-extend", Usage: "profile 1: extend a reserve-mode target (replay-p1-genesis --funder-reserve) from its funded source head H to --to H': the prelude funder pays the source rewards of H+1..H' and the --p1-extend-credits at the start of the replayed blocks (in extra blocks after H only when they do not fit in time); needs the same --p1-prelude flags; writes p1-extension-<H+1>-<H'>.json and p1-extensions.json into the target dir"},
@@ -133,7 +134,16 @@ func runReplayV2(cliCtx *cli.Context) error {
 		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
 		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
 		cfg.Profile1RepairOut = cliCtx.String("p1-repair-out")
-		deltas, key, err := loadReplayProfile1Prelude(cliCtx.StringSlice("p1-prelude"), cliCtx.String("p1-prelude-funder-key"))
+		deltaPaths := cliCtx.StringSlice("p1-prelude")
+		if p := cliCtx.String("p1-funding"); p != "" {
+			if len(deltaPaths) > 0 || cliCtx.Bool("p1-extend") {
+				return errors.New("--p1-funding holds every payment: no --p1-prelude, no --p1-extend")
+			}
+			if cfg.Profile1Funding, err = replay.ReadP1Funding(p); err != nil {
+				return err
+			}
+		}
+		deltas, key, err := loadReplayProfile1Prelude(deltaPaths, cfg.Profile1Funding != nil, cliCtx.String("p1-prelude-funder-key"))
 		if err != nil {
 			return err
 		}
@@ -165,10 +175,10 @@ func runReplayV2(cliCtx *cli.Context) error {
 		if cfg.Profile1Extend && key == nil {
 			return errors.New("--p1-extend needs --p1-prelude and --p1-prelude-funder-key")
 		}
-	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" ||
+	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-funding") != "" || cliCtx.String("p1-prelude-funder-key") != "" ||
 		cliCtx.Bool("p1-extend") || len(cliCtx.StringSlice("p1-extend-credits")) > 0 ||
 		cliCtx.String("p1-probe-out") != "" || cliCtx.String("p1-extend-probe") != "" || cliCtx.String("p1-tail-bundle") != "" {
-		return fmt.Errorf("--p1-repair-out, --p1-prelude, --p1-extend and --p1-tail-bundle need --p1-genesis")
+		return fmt.Errorf("--p1-repair-out, --p1-prelude, --p1-funding, --p1-extend and --p1-tail-bundle need --p1-genesis")
 	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
@@ -393,14 +403,15 @@ func loadReplayProfile1Genesis(path string) (*conf.Genesis, error) {
 }
 
 // loadReplayProfile1Prelude reads the prelude deltas and the funder key of
-// replay-v2 --p1-prelude. Both or neither must be given. Errors never quote
+// replay-v2 --p1-prelude. Payments (deltas or a funding file) and the key go
+// together. Errors never quote
 // key material.
-func loadReplayProfile1Prelude(deltaPaths []string, keyPath string) ([]*replay.P1AllocDelta, *ecdsa.PrivateKey, error) {
-	if len(deltaPaths) == 0 && keyPath == "" {
+func loadReplayProfile1Prelude(deltaPaths []string, funding bool, keyPath string) ([]*replay.P1AllocDelta, *ecdsa.PrivateKey, error) {
+	if len(deltaPaths) == 0 && !funding && keyPath == "" {
 		return nil, nil, nil
 	}
-	if len(deltaPaths) == 0 || keyPath == "" {
-		return nil, nil, errors.New("--p1-prelude and --p1-prelude-funder-key go together")
+	if len(deltaPaths) == 0 && !funding || keyPath == "" {
+		return nil, nil, errors.New("--p1-prelude or --p1-funding and --p1-prelude-funder-key go together")
 	}
 	key, err := crypto.LoadECDSA(keyPath)
 	if err != nil {

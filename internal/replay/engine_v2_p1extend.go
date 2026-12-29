@@ -692,7 +692,7 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if e.cfg.Profile1Extend {
 			return false, errors.New("--p1-extend needs a target that already holds replayed blocks")
 		}
-		f, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+		f, err := e.p1FundedTo()
 		if err != nil {
 			return false, err
 		}
