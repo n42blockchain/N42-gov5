@@ -98,9 +98,7 @@ func (e *ConsensusEngine) broadcastPrepareQCThenSelfVote(view ViewNumber, blockH
 		log.Error("hotstuff: not casting the leader's CommitVote, signing is latched (AM50)", "view", view, "err", err)
 		return nil
 	}
-	if e.commitCollector != nil {
-		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
-	}
+	e.addOwnCommitVote(commitSig)
 	if err := e.tryFormCommitQC(); err != nil {
 		return err
 	}

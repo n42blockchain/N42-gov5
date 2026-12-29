@@ -389,9 +389,7 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		log.Error("hotstuff: not casting the leader's CommitVote, signing is latched (AM50)", "view", view, "err", err)
 		return nil
 	}
-	if e.commitCollector != nil {
-		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
-	}
+	e.addOwnCommitVote(commitSig)
 
 	if err := e.tryFormCommitQC(); err != nil {
 		return err
@@ -435,7 +433,7 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 		log.Error("hotstuff: not casting the held leader CommitVote, signing is latched (AM50)", "view", view, "err", err)
 		return nil
 	}
-	_ = e.commitCollector.AddVote(e.myIndex, commitSig)
+	e.addOwnCommitVote(commitSig)
 	return e.tryFormCommitQC()
 }
 
@@ -618,6 +616,7 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 	e.viewTiming.CommitVoteCount = uint32(commitVoteCount)
 
 	log.Info("block committed!", "view", view, "blockHash", blockHash)
+	logU1CommitQC(commitQC)
 
 	if e.trailingActive {
 		// The view already moved on (pipelinePropose): keep its phase.

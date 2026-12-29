@@ -858,6 +858,7 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 			"view", view, "blockHash", hash, "err", err)
 		return err
 	}
+	logU1VoteSynced(view, hash)
 	e.roundState.RecordCommitVoteHash(view, hash)
 	return nil
 }
