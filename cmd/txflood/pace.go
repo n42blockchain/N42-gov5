@@ -48,5 +48,11 @@ func (p *framePace) wait(k int64) {
 	}
 }
 
-// accepted records that frame k of this generator is delivered (or given up).
-func (p *framePace) accepted(k int64) { p.done[p.index].Store(k + 1) }
+// accepted records that frame k of this generator is delivered (or given up)
+// at every peer. With several peers two frames may end at the same moment in
+// different goroutines, so the counter only goes up.
+func (p *framePace) accepted(k int64) {
+	d := &p.done[p.index]
+	for old := d.Load(); old < k+1 && !d.CompareAndSwap(old, k+1); old = d.Load() {
+	}
+}
