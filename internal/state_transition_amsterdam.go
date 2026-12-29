@@ -137,7 +137,7 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 		vmerr error
 	)
 	if contractCreation {
-		ret, vmerr = st.executeCreateAmsterdam(sender, value, &budget)
+		ret, vmerr = st.executeCreateAmsterdam(sender, value, gasBailout, &budget)
 	} else {
 		ret, vmerr = st.executeCallAmsterdam(sender, value, hasValue, gasBailout, &budget)
 	}
@@ -202,13 +202,22 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 }
 
 // haltTopFrame ends the transaction before its first frame runs: execution
-// gas is burned, the reservoir is kept.
-func haltTopFrame(gas *uint64, budget *vm2.StateGasBudget) error {
-	*gas, *budget = budget.Exit(*gas, vm2.ErrOutOfGas)
+// gas is burned, the reservoir is kept. A tracer gets that frame with its error.
+func (st *StateTransition) haltTopFrame(to types.Address, create bool, value *uint256.Int, bailout bool, budget *vm2.StateGasBudget) error {
+	gas := st.gas
+	st.gas, *budget = budget.Exit(gas, vm2.ErrOutOfGas)
+	if st.evm.Config().Debug {
+		// Tracers read the balances as they are after the transfer.
+		snapshot := st.state.Snapshot()
+		st.evm.Context().Transfer(st.state, st.msg.From(), to, value, bailout)
+		st.evm.Config().Tracer.CaptureStart(st.evm, st.msg.From(), to, create, st.data, gas, value)
+		st.state.RevertToSnapshot(snapshot)
+		st.evm.Config().Tracer.CaptureEnd(nil, gas-st.gas, vm2.ErrOutOfGas)
+	}
 	return vm2.ErrOutOfGas
 }
 
-func (st *StateTransition) executeCreateAmsterdam(sender vm2.AccountRef, value *uint256.Int, budget *vm2.StateGasBudget) ([]byte, error) {
+func (st *StateTransition) executeCreateAmsterdam(sender vm2.AccountRef, value *uint256.Int, bailout bool, budget *vm2.StateGasBudget) ([]byte, error) {
 	from := st.msg.From()
 	addr := crypto.CreateAddress(from, st.state.GetNonce(from))
 	charged := false
@@ -216,7 +225,7 @@ func (st *StateTransition) executeCreateAmsterdam(sender vm2.AccountRef, value *
 		if !budget.Charge(&st.gas, vm2.NewAccountStateGas) {
 			// The nonce bump evm.Create would do still happens.
 			st.state.SetNonce(from, st.state.GetNonce(from)+1)
-			return nil, haltTopFrame(&st.gas, budget)
+			return nil, st.haltTopFrame(addr, true, value, bailout, budget)
 		}
 		charged = true
 	}
@@ -241,7 +250,7 @@ func (st *StateTransition) executeCallAmsterdam(sender vm2.AccountRef, value *ui
 	snapshot := st.state.Snapshot()
 	if !st.applyAuthorizationsAmsterdam(hasValue, budget) || !st.chargeCallRecipient(value, budget) {
 		st.state.RevertToSnapshot(snapshot)
-		return nil, haltTopFrame(&st.gas, budget)
+		return nil, st.haltTopFrame(to, false, value, bailout, budget)
 	}
 	st.evm.SetStateGasReservoir(budget.Reservoir)
 	budget.Reservoir = 0
