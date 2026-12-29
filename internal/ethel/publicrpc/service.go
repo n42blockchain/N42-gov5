@@ -18,11 +18,13 @@ package publicrpc
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/datc"
@@ -30,6 +32,7 @@ import (
 	"github.com/n42blockchain/N42/internal/ethel/rpccaps"
 	"github.com/n42blockchain/N42/internal/ethel/snapshotreader"
 	"github.com/n42blockchain/N42/internal/tracers"
+	_ "github.com/n42blockchain/N42/internal/tracers/native" // callTracer, prestateTracer, ...
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -142,6 +145,10 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 	core := api.NewAPI(chain, db, engine, txspool, nil, chainCfg)
 	core.SetStateReaderProvider(stateReader)
 
+	gpo := conf.FullNodeGPO
+	gpo.Default = big.NewInt(params.GWei / 1000) // the tip suggested over empty blocks, as geth
+	core.SetGpo(api.NewOracle(chain, nil, chainCfg, gpo))
+
 	srv := rpc.NewServer()
 
 	// eth / web3 / net from the shared handlers. The n42 namespace remains
@@ -149,6 +156,11 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 	// construction and standard eth_sendRawTransaction.
 	for _, a := range core.Apis() {
 		switch a.Namespace {
+		case "txpool":
+			if txspool == nil {
+				continue
+			}
+			fallthrough
 		case "eth", "web3", "net":
 			if err := srv.RegisterName(a.Namespace, a.Service); err != nil {
 				return nil, fmt.Errorf("register %s: %w", a.Namespace, err)
@@ -175,7 +187,15 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 		}
 	}
 
+	if err := srv.RegisterName("debug", api.NewRawAPI(core)); err != nil {
+		return nil, fmt.Errorf("register debug: %w", err)
+	}
+
 	svc := &Service{cfg: cfg, chainCfg: chainCfg, db: db, rpc: srv}
+	if err := srv.RegisterName("eth", CapabilitiesAPI{svc}); err != nil {
+		return nil, fmt.Errorf("register eth: %w", err)
+	}
+	proofs := proofSources{trieSource{}}
 	if cfg.DATCDir != "" {
 		a, err := datc.OpenArchive(cfg.DATCDir, datc.ArchiveOptions{})
 		if err != nil {
@@ -193,13 +213,14 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 			}
 			svc.headers = src.headers
 		}
-		core.SetProofSource(src)
+		proofs = proofSources{src, trieSource{}}
 		core.SetHistoricalStateSource(src)
 		svc.archive = a
 		start, head := a.Range()
 		log.Info("eth-el: eth_getProof served from the DATC archive", "dir", cfg.DATCDir, "blocks", fmt.Sprintf("[%d, %d)", start, head),
 			"verify", verify, "headers", cfg.DATCHeaders)
 	}
+	core.SetProofSource(proofs)
 	return svc, nil
 }
 
