@@ -738,7 +738,7 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 		at = pool.nextBlockTime(current.Time())
 	}
 	isPrague := pool.chainconfig != nil && current != nil && pool.chainconfig.IsPrague(at)
-	isShanghai := pool.chainconfig != nil && current != nil && current.Number64() != nil && pool.chainconfig.IsShanghai(current.Number64().Uint64()+1)
+	isShanghai := pool.chainconfig != nil && current != nil && current.Number64() != nil && pool.chainconfig.IsShanghaiAt(current.Number64().Uint64()+1, at)
 	isGlamsterdam := pool.chainconfig != nil && current != nil && pool.chainconfig.IsGlamsterdam(at)
 	isOsaka := pool.chainconfig != nil && current != nil && pool.chainconfig.IsOsaka(at)
 	if sc := tx.BlobTxSidecar(); isOsaka && sc != nil && sc.Version == transaction.BlobSidecarVersion0 {
@@ -796,16 +796,14 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 // checkForkGas applies the gas and initcode rules a fork sets for every
 // transaction, by the given forks.
 func (pool *TxsPool) checkForkGas(tx *transaction.Transaction, from types.Address, isShanghai, isPrague, isOsaka, isGlamsterdam bool) error {
-	profile1 := pool.chainconfig.IsProfile1()
 	// Per-transaction gas cap, as the state transition enforces it: EIP-7825
-	// from Osaka (not on Profile 1, AM51 rule 7), EIP-8037's
-	// TX_MAX_TOTAL_GAS_LIMIT from Glamsterdam. A transaction above it would
-	// fail every block build while it sat here.
+	// from Osaka, EIP-8037's TX_MAX_TOTAL_GAS_LIMIT from Glamsterdam. A
+	// transaction above it would fail every block build while it sat here.
 	if isGlamsterdam {
 		if tx.Gas() > params.MaxTxTotalGasEIP8037 {
 			return internal.ErrGasLimitTooHigh
 		}
-	} else if isOsaka && !profile1 && tx.Gas() > fixedgas.MaxTxnGasLimit {
+	} else if isOsaka && tx.Gas() > fixedgas.MaxTxnGasLimit {
 		return internal.ErrGasLimitTooHigh
 	}
 	// Profile 1 caps the initcode of a creation from block 0, as execution
@@ -822,14 +820,16 @@ func (pool *TxsPool) checkForkGas(tx *transaction.Transaction, from types.Addres
 	if tx.Gas() < intrGas {
 		return internal.ErrIntrinsicGas
 	}
-	// Profile 1: from Amsterdam the calldata floor and the 2^24 cap on
-	// max(intrinsic, floor) are static includability rules; a transaction
-	// breaking them is never included, so refuse it here with the same
-	// computation. Before it there is no floor (AM51 rule 11).
-	if isGlamsterdam && profile1 {
+	// Profile 1: the calldata floor and the 2^24 cap are static includability
+	// rules; a transaction breaking them is never included, so refuse it here
+	// with the same computation.
+	if !pool.chainconfig.IsProfile1() {
+		return nil
+	}
+	if isGlamsterdam {
 		return internal.CheckGlamsterdamFloorAndCap(from, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas)
 	}
-	return nil
+	return internal.CheckOsakaFloorAndCap(&params.Rules{IsPrague: isPrague, IsOsaka: isOsaka}, tx.Data(), tx.Gas())
 }
 
 // nextBlockTime is the time whose fork rules admission applies: the head's,

@@ -50,13 +50,14 @@ func TestNextBlockTime(t *testing.T) {
 	}
 }
 
-// Before amsterdamTime the pool of a Profile-1 chain takes a gas limit above
-// 2^24 and a limit below the calldata floor (AM51 rules 7 and 11).
+// Before amsterdamTime the pool of a Profile-1 chain holds a transaction to
+// Osaka's 2^24 cap and calldata floor, from it to Amsterdam's (AM51 rule 14).
 func TestCheckForkGasProfile1BeforeAmsterdam(t *testing.T) {
 	p1, outside := glamsterdamP1Configs()
 	zeros := make([]byte, 2000)
 	high, from := staticGasTx(t, 29_000_000, nil, nil)
 	low, _ := staticGasTx(t, 29_000, zeros, nil) // intrinsic 29,000, EIP-7623 floor 41,000
+	mid, _ := staticGasTx(t, 41_000, zeros, nil)
 	for _, tc := range []struct {
 		name      string
 		cfg       *params.ChainConfig
@@ -64,11 +65,12 @@ func TestCheckForkGasProfile1BeforeAmsterdam(t *testing.T) {
 		amsterdam bool
 		ok        bool
 	}{
-		{"above 2^24 before T", p1, high, false, true},
+		{"above 2^24 before T", p1, high, false, false},
 		{"above 2^24 from T", p1, high, true, true},
 		{"above 2^24 on an Osaka chain", outside, high, false, false},
-		{"below the floor before T", p1, low, false, true},
-		{"below the floor from T", p1, low, true, false},
+		{"below Osaka's floor before T", p1, low, false, false},
+		{"above Osaka's floor before T", p1, mid, false, true},
+		{"below Amsterdam's floor from T", p1, mid, true, false},
 	} {
 		err := staticGasPool(tc.cfg, from).checkForkGas(tc.tx, from, true, true, true, tc.amsterdam)
 		if (err == nil) != tc.ok {
@@ -105,7 +107,7 @@ func TestReset_Profile1DropsWhatAmsterdamRefuses(t *testing.T) {
 		return tx
 	}
 	zeros := make([]byte, 2000)
-	keep, pend, queued := add(0, 100_000, nil), add(1, 29_000, zeros), add(5, 29_000, zeros)
+	keep, pend, queued := add(0, 100_000, nil), add(1, 41_000, zeros), add(5, 41_000, zeros)
 
 	block := func(n byte, parent types.Hash, time uint64) *timedBlockStub {
 		return &timedBlockStub{&txpoolBlockStub{header: &txpoolHeaderStub{number: uint256.NewInt(uint64(n)), hash: types.Hash{n}},
