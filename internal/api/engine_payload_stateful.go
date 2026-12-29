@@ -335,7 +335,14 @@ func (e *EngineAPIV1) buildExecutionPayloadV1Stateful(parent block.IBlock, paren
 }
 
 func (e *EngineAPIV1) buildExecutionPayloadStateful(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV1, withdrawals []*Withdrawal, parentBeaconRoot *types.Hash) *statefulPayloadBuildResult {
-	return e.buildExecutionPayloadStatefulWithSlot(parent, parentHash, attrs, withdrawals, parentBeaconRoot, nil, nil)
+	return e.buildExecutionPayloadStatefulWithSlot(parent, parentHash, attrs, withdrawals, parentBeaconRoot, nil, nil, nil)
+}
+
+// givenPayload is what a caller of the testing methods sets itself.
+type givenPayload struct {
+	txs   []*transaction.Transaction // in this order and all of them; nil: from the pool
+	extra []byte
+	err   error // why no payload came out
 }
 
 // buildExecutionPayloadStatefulWithSlot builds a payload on parent's state.
@@ -344,7 +351,7 @@ func (e *EngineAPIV1) buildExecutionPayloadStateful(parent block.IBlock, parentH
 // 0 for the pre-execution system calls, i+1 for transaction i, n+1 for the
 // withdrawals and the post-execution system calls. Its gas limit moves from
 // the parent's towards targetGasLimit when the consensus client sets one.
-func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV1, withdrawals []*Withdrawal, parentBeaconRoot *types.Hash, slotNumber, targetGasLimit *uint64) *statefulPayloadBuildResult {
+func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV1, withdrawals []*Withdrawal, parentBeaconRoot *types.Hash, slotNumber, targetGasLimit *uint64, given *givenPayload) *statefulPayloadBuildResult {
 	if e == nil || e.api == nil || e.api.api == nil || e.api.api.engine == nil || e.api.api.txspool == nil {
 		return nil
 	}
@@ -376,10 +383,15 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 			}
 			ibs.EnableBlockAccessList()
 		}
+		var givenTxs []*transaction.Transaction
+		if given != nil {
+			header.Extra = given.extra
+			givenTxs = given.txs
+		}
 		if err := internalcore.ProcessExecutionBlockStart(parentBeaconRoot, e.chainConfig(), ibs, header, e.api.api.engine); err != nil {
 			return err
 		}
-		txs, receipts, err := e.executePayloadTransactions(tx, parentHeader, header, ibs, pending)
+		txs, receipts, err := e.executePayloadTransactions(tx, parentHeader, header, ibs, pending, givenTxs)
 		if err != nil {
 			return err
 		}
@@ -441,6 +453,9 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		err = withParentState(db, parentHeader.Number.Uint64(), parentState, build)
 	}
 	if err != nil {
+		if given != nil {
+			given.err = err
+		}
 		log.Warn("stateful engine payload build failed", "err", err)
 		return nil
 	}
@@ -554,8 +569,11 @@ func buildStatefulPayloadHeader(parentHeader *block.Header, parentHash types.Has
 	return header
 }
 
-func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header *block.Header, ibs *state.IntraBlockState, pending map[types.Address][]*transaction.Transaction) ([]*transaction.Transaction, block.Receipts, error) {
-	if len(pending) == 0 {
+func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header *block.Header, ibs *state.IntraBlockState, pending map[types.Address][]*transaction.Transaction, given []*transaction.Transaction) ([]*transaction.Transaction, block.Receipts, error) {
+	if given != nil {
+		pending = nil
+	}
+	if len(pending) == 0 && len(given) == 0 {
 		return []*transaction.Transaction{}, block.Receipts{}, nil
 	}
 	var blockHashes blockHashSource = internalcore.NewBlockHashes(header, e.payloadAncestors(tx, header.ParentHash, parentHeader))
@@ -603,6 +621,11 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 		return nil
 	}
 
+	for _, txn := range given {
+		if err := commitTx(txn); err != nil {
+			return nil, nil, err
+		}
+	}
 	for gasPool.Gas() >= params.TxGas {
 		txn := txSet.Peek()
 		if txn == nil {

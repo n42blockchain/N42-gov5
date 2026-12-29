@@ -74,6 +74,8 @@ type Config struct {
 	// endpoint has no authentication.
 	Peers PeerSet
 	Admin bool
+	// Testing is the service of the testing_ methods, nil (the default) for none.
+	Testing interface{}
 }
 
 // PeerSet is the part of the devp2p service the public RPC uses.
@@ -192,6 +194,11 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 	}
 
 	svc := &Service{cfg: cfg, chainCfg: chainCfg, db: db, rpc: srv}
+	if cfg.Testing != nil {
+		if err := srv.RegisterName("testing", cfg.Testing); err != nil {
+			return nil, fmt.Errorf("register testing: %w", err)
+		}
+	}
 	if err := srv.RegisterName("eth", api.NewEthereumSimulateAPI(core, headBlockNumber)); err != nil {
 		return nil, fmt.Errorf("register eth: %w", err)
 	}
