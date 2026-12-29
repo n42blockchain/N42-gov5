@@ -266,16 +266,3 @@ func TestDropWitnessChaindataDirAndRefusals(t *testing.T) {
 		t.Fatal("want error for missing source")
 	}
 }
-
-func TestHoldersSeesOpenFile(t *testing.T) {
-	f := filepath.Join(t.TempDir(), "mdbx.dat")
-	fh, err := os.Create(f)
-	must(t, err)
-	defer fh.Close()
-	if h := holders(f, false); len(h) == 0 {
-		t.Fatal("holders did not report this process")
-	}
-	if h := holders(f, true); len(h) != 0 {
-		t.Fatalf("unexpected holders: %v", h)
-	}
-}

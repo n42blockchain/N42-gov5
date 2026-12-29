@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -75,5 +77,18 @@ func TestScriptRefusesLeftoverPartial(t *testing.T) {
 	})
 	if code != 2 || !strings.Contains(errOut, "unfinished earlier run") || strings.Contains(errOut, "stub-ran") {
 		t.Fatalf("want refusal before the tool runs, exit %d\n%s", code, errOut)
+	}
+}
+
+func TestHoldersSeesOpenFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "mdbx.dat")
+	fh, err := os.Create(f)
+	must(t, err)
+	defer fh.Close()
+	if h := holders(f, false); len(h) == 0 {
+		t.Fatal("holders did not report this process")
+	}
+	if h := holders(f, true); len(h) != 0 {
+		t.Fatalf("unexpected holders: %v", h)
 	}
 }
