@@ -30,7 +30,7 @@ func (e *ConsensusEngine) addOwnCommitVote(sig common.Signature) {
 
 func logU1VoteSynced(view ViewNumber, hash types.Hash) {
 	if perfU1Bodies {
-		log.Info("PERF U1: commit vote record synced", "view", view, "hash", hash, "tMs", time.Now().UnixMilli())
+		log.Info("PERF U1: commit vote record synced", "view", view, "hash", hash.Hex(), "tMs", time.Now().UnixMilli())
 	}
 }
 
@@ -44,5 +44,5 @@ func logU1CommitQC(qc *QuorumCertificate) {
 			signers = append(signers, i)
 		}
 	}
-	log.Info("PERF U1: commit certificate", "view", qc.View, "hash", qc.BlockHash, "signers", signers, "tMs", time.Now().UnixMilli())
+	log.Info("PERF U1: commit certificate", "view", qc.View, "hash", qc.BlockHash.Hex(), "signers", signers, "tMs", time.Now().UnixMilli())
 }

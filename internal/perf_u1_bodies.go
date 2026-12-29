@@ -92,7 +92,7 @@ func (bc *BlockChain) syncU1Body(b *block.Block) error {
 	for _, raw := range e.raws {
 		size += len(raw)
 	}
-	log.Info("PERF U1: block synced before the vote", "n", n, "hash", b.Hash(), "records", len(e.raws), "bytes", size,
+	log.Info("PERF U1: block synced before the vote", "n", n, "hash", b.Hash().Hex(), "records", len(e.raws), "bytes", size,
 		"waitUs", time.Since(t0).Microseconds(), "ioUs", e.times.IO.Microseconds(), "batchBlocks", e.batchBlocks,
 		"count", u1BodiesSynced.Add(1), "tMs", time.Now().UnixMilli())
 	return nil
