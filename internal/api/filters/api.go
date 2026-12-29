@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
+	"github.com/n42blockchain/N42/params"
 )
 
 // deferRecover is a deferred panic handler for filter subscription goroutines.
@@ -404,8 +405,8 @@ const maxFilterBlockRange = 10000
 // only, so a {fromBlock:0, toBlock:latest} query is bounded rather than
 // falling through to a full-chain scan. The original begin/end (still
 // carrying any pending sentinel) are what the caller passes to the filter.
-// A range that is reversed or ends above the head is an error, not an empty
-// answer: the caller would take the missing blocks for blocks without logs.
+// On an Ethereum chain a range that is reversed or ends above the head is an
+// error, not an empty answer; other chains answer with what is there.
 func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 	rb, re := begin, end
 	if bc := filterApi.api.BlockChain(); bc != nil {
@@ -417,10 +418,12 @@ func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 			if re < 0 {
 				re = head
 			}
-			if re < rb {
+			cfg := bc.Config()
+			ethereum := cfg != nil && cfg.Consensus == params.EtHashConsensus
+			if ethereum && re < rb {
 				return invalidRangeError("invalid block range params")
 			}
-			if re > head {
+			if ethereum && re > head {
 				return invalidRangeError("block range extends beyond current head block")
 			}
 		}
