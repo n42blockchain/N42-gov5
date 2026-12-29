@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -227,6 +228,25 @@ func readSource(dir string, to uint64, each func(*sourceBlock) error) error {
 		return err
 	}
 	defer db.Close()
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		// The last canonical block: a copied source can lack the head pointer.
+		c, err := tx.Cursor(modules.HeaderCanonical)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		k, h, err := c.Last()
+		if err != nil {
+			return err
+		}
+		if len(k) != 8 || len(h) != types.HashLength {
+			return fmt.Errorf("the source's last canonical block does not read: key %x", k)
+		}
+		fmt.Printf("source head: block %d 0x%x\n", binary.BigEndian.Uint64(k), h)
+		return nil
+	}); err != nil {
+		return err
+	}
 	type result struct {
 		blocks []sourceBlock
 		err    error
