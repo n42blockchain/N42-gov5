@@ -512,7 +512,7 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 		// newPayload and the pool.
 		// Amsterdam lifts the cap on the limit itself: the excess becomes the
 		// EIP-8037 state-gas reservoir (checked in transitionAmsterdam).
-			if st.evm.ChainRules().IsOsaka && !st.evm.ChainRules().IsGlamsterdam && st.msg.Gas() > fixedgas.MaxTxnGasLimit {
+		if st.evm.ChainRules().IsOsaka && !st.evm.ChainRules().IsGlamsterdam && st.msg.Gas() > fixedgas.MaxTxnGasLimit {
 			return fmt.Errorf("%w (cap: %d, tx: %d)", ErrGasLimitTooHigh, fixedgas.MaxTxnGasLimit, st.msg.Gas())
 		}
 		if st.evm.ChainRules().IsGlamsterdam && st.msg.Gas() > params.MaxTxTotalGasEIP8037 {
