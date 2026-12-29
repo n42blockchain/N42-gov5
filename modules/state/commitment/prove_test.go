@@ -115,4 +115,33 @@ func TestProveMPT(t *testing.T) {
 	if _, err := commitment.ProveMPT(context.Background(), tx, 2, 2, root1, address(0), nil); !errors.Is(err, commitment.ErrProofRoot) {
 		t.Fatalf("wrong root: %v", err)
 	}
+
+	// The changes of block 2 made to the state after block 1 give its root, and
+	// a wiped account keeps only the slots it is given.
+	first, last := address(0), address(accounts-1)
+	got, err := commitment.RootMPT(context.Background(), tx, 1, 2, commitment.StateChanges{
+		Accounts: map[types.Address]*account.StateAccount{first: acc(2), last: acc(1)},
+		Storage:  map[types.Address]map[types.Hash]*uint256.Int{first: {gone: new(uint256.Int), fresh: uint256.NewInt(7)}},
+	})
+	if err != nil || got != root2 {
+		t.Fatalf("root of the changes %x (%v), want %x", got, err, root2)
+	}
+	kept := types.Hash{31: 201}
+	got, err = commitment.RootMPT(context.Background(), tx, 2, 2, commitment.StateChanges{
+		Accounts: map[types.Address]*account.StateAccount{last: nil},
+		Storage:  map[types.Address]map[types.Hash]*uint256.Int{first: {kept: uint256.NewInt(3)}},
+		Wiped:    map[types.Address]struct{}{first: {}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for slot := range values {
+		values[slot] = new(uint256.Int)
+	}
+	values[fresh], values[kept] = new(uint256.Int), uint256.NewInt(3)
+	want, err := trc.ComputeRoot(map[types.Address]*account.StateAccount{first: acc(2), last: nil},
+		map[types.Address]map[types.Hash]*uint256.Int{first: values})
+	if err != nil || got != want {
+		t.Fatalf("root of the wiped account %x, want %x (%v)", got, want, err)
+	}
 }
