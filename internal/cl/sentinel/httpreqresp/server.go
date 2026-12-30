@@ -32,6 +32,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/n42blockchain/N42/internal/cl/sentinel/communication"
 )
 
 const (
@@ -139,6 +140,18 @@ func NewRequestHandler(host host.Host) http.HandlerFunc {
 		// we have 5 seconds to read the next byte. this is the 5 TTFB_TIMEOUT in the spec
 		stream.SetReadDeadline(time.Now().Add(5 * time.Second))
 		n, err := io.ReadFull(stream, code)
+		// A range can legitimately have zero response chunks, e.g. before
+		// the sidecars arrive. An empty status response is still an error.
+		if err == io.EOF {
+			switch topic {
+			case communication.BeaconBlocksByRangeProtocolV2, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, communication.DataColumnSidecarsByRangeProtocolV1:
+				w.Header().Set(ResponseCodeHeader, "0")
+				w.Header().Set(PeerIdHeader, peerIdBase58)
+				w.Header().Set(TopicHeader, topic)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
 		if err != nil {
 			http.Error(w, "Read Code: "+err.Error()+", readBytes="+strconv.Itoa(n)+", bytesWritten="+strconv.FormatInt(bytesWritten, 10)+", contentLength="+strconv.FormatInt(r.ContentLength, 10)+", topic="+topic+", peer="+peerIdBase58, http.StatusBadRequest)
 			return
