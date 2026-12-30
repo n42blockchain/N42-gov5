@@ -116,6 +116,7 @@ type StructLogger struct {
 
 	storage  map[common.Address]Storage
 	logs     []StructLog
+	lastStep *StructLog
 	output   []byte
 	err      error
 	gasLimit uint64
@@ -141,6 +142,7 @@ func (l *StructLogger) Reset() {
 	l.storage = make(map[common.Address]Storage)
 	l.output = nil
 	l.logs = l.logs[:0]
+	l.lastStep = nil
 	l.err = nil
 }
 
@@ -152,6 +154,7 @@ func (l *StructLogger) CaptureStart(env vm.VMInterface, from common.Address, to 
 // CaptureState logs a new structured log message and pushes it out to the environment.
 // It also tracks SLOAD/SSTORE ops for storage change tracking.
 func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	l.lastStep = nil
 	if atomic.LoadUint32(&l.interrupt) > 0 {
 		return
 	}
@@ -222,11 +225,17 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 		RefundCounter: l.env.IntraBlockState().GetRefund(),
 		Err:           err,
 	})
+	l.lastStep = &l.logs[len(l.logs)-1]
 }
 
 // CaptureFault implements the EVMLogger interface to trace an execution fault
 // while running an opcode.
 func (l *StructLogger) CaptureFault(pc uint64, op vm.OpCode, gas, cost uint64, scope *vm.ScopeContext, depth int, err error) {
+	// A fault follows CaptureState. A completed REVERT isn't an exceptional halt.
+	step := l.lastStep
+	if step != nil && step.Pc == pc && step.Op == op && step.Depth == depth && err != vm.ErrExecutionReverted {
+		step.Err = err
+	}
 }
 
 // CaptureEnd is called after the call finishes to finalize the tracing.
