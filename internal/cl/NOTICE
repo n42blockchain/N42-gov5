@@ -1,0 +1,5 @@
+The Gloas type updates in this Caplin port are derived from Erigon v3.9.0
+(https://github.com/erigontech/erigon/commit/f18cfaa3360c3709a333cbf5f29125732c40716c).
+The common CL source for the three-way merge is 419521c1b35eb46841f86fec89e42e31feeb04fb.
+The Erigon Authors retain their copyrights. Original file headers and licences apply.
+Local adaptations include the n42el build constraint, dependency shims and preset support.
