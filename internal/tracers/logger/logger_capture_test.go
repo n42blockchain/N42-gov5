@@ -232,3 +232,21 @@ func TestNewMarkdownLoggerDefaultsConfig(t *testing.T) {
 		t.Fatalf("expected default config to be set")
 	}
 }
+
+func TestStructLoggerFaultStep(t *testing.T) {
+	l := NewStructLogger(&Config{Limit: 2})
+	l.env = newLoggerEVM(t)
+	scope := newLoggerScope(t, common.Address{}, nil, nil)
+	l.CaptureState(0, vm.INVALID, 100, 0, scope, nil, 1, nil)
+	fault := &vm.ErrInvalidOpCode{}
+	l.CaptureFault(0, vm.INVALID, 100, 0, scope, 1, fault)
+	l.CaptureState(1, vm.REVERT, 100, 3, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.REVERT, 100, 3, scope, 1, vm.ErrExecutionReverted)
+	// A later iteration at the same PC is outside the recording limit.
+	l.CaptureState(1, vm.REVERT, 100, 3, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.REVERT, 100, 3, scope, 1, vm.ErrOutOfGas)
+	logs := l.formatLogs()
+	if len(logs) != 2 || logs[0].Error != fault.Error() || logs[1].Error != "" {
+		t.Fatalf("unexpected fault entries: %+v", logs)
+	}
+}
