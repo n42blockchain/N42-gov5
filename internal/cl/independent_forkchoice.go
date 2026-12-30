@@ -204,8 +204,12 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc)
-	go s.blockSyncLoop(fc, beaconRpc, ethClock)
-	go s.gossipBlockLoop(fc, p2pManager, ethClock, beaconCfg)
+	importer := &blockImporter{store: fc, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
+		return envs, err
+	}}
+	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
+	go s.gossipBlockLoop(importer, p2pManager, ethClock, beaconCfg)
 	s.headDriveLoop(fc, beaconCfg) // blocks until ctx done
 }
 
@@ -228,7 +232,7 @@ func (s *Service) forkChoiceTickLoop(fc *forkchoice.ForkChoiceStore) {
 // feeds them into fork choice with full validation. It handles both catchup
 // (anchor → tip) and live following (new slots) by always requesting up to the
 // current clock slot. Blocks arrive from many peers, not a single trusted source.
-func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.BeaconRpcP2P, ethClock eth_clock.EthereumClock) {
+func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockImporter, beaconRpc *rpc.BeaconRpcP2P, ethClock eth_clock.EthereumClock) {
 	nextSlot := fc.AnchorSlot() + 1
 	ticker := time.NewTicker(blockSyncInterval)
 	defer ticker.Stop()
@@ -255,8 +259,12 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.B
 				if len(blocks) == 0 {
 					break
 				}
+				envelopes := rangeEnvelopes(blocks, func() ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+					envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRangeReq(s.ctx, nextSlot, count)
+					return envs, err
+				})
 				next := applyBlockRange(nextSlot, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
-					return fc.OnBlock(s.ctx, blk, true, true, false)
+					return importer.importBlock(s.ctx, blk, envelopes)
 				})
 				if next == nextSlot {
 					break // retry the same range next tick
@@ -290,7 +298,7 @@ func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock
 // optimization layered on top of blockSyncLoop, which remains the reliable
 // backstop (and covers fork-digest transitions, where the gossip topic name
 // changes — this loop subscribes to the current fork digest only).
-func (s *Service) gossipBlockLoop(fc *forkchoice.ForkChoiceStore, p2pManager clp2p.P2PManager, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig) {
+func (s *Service) gossipBlockLoop(importer *blockImporter, p2pManager clp2p.P2PManager, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig) {
 	ps := p2pManager.Pubsub()
 	if ps == nil {
 		return
@@ -367,7 +375,7 @@ func (s *Service) gossipBlockLoop(fc *forkchoice.ForkChoiceStore, p2pManager clp
 		if !ok {
 			continue
 		}
-		if err := fc.OnBlock(s.ctx, blk, true, true, false); err != nil {
+		if err := importer.importBlock(s.ctx, blk, nil); err != nil {
 			log.Trace("Caplin independent fork choice: gossip OnBlock rejected", "slot", blk.Block.Slot, "err", err)
 		}
 	}

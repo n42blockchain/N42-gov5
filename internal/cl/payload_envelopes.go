@@ -1,0 +1,98 @@
+//go:build n42el
+
+// Copyright 2026 The N42 Authors
+// This file is part of the N42 library.
+
+package cl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/n42blockchain/N42/internal/cl/clparams"
+	"github.com/n42blockchain/N42/internal/cl/cltypes"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
+	log "github.com/n42blockchain/N42/lib/log/v3"
+)
+
+// envelopeMap holds payload envelopes by the root of their beacon block.
+type envelopeMap map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+
+// importStore is the part of ForkChoiceStore that takes in blocks and, from
+// Gloas on, the payload envelopes that travel apart from them.
+type importStore interface {
+	OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvailability bool) error
+	OnExecutionPayload(ctx context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error
+}
+
+// blockImporter feeds blocks and their envelopes into fork choice.
+type blockImporter struct {
+	store  importStore
+	byRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error)
+}
+
+// importBlock takes in blk and, if envelopes has it, its payload. A block built
+// on a payload that is not here yet waits for that one, asked for by root.
+func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeaconBlock, envelopes envelopeMap) error {
+	err := b.store.OnBlock(ctx, blk, true, true, false)
+	if errors.Is(err, forkchoice.ErrParentEnvelopePending) {
+		if perr := b.fetchEnvelope(ctx, blk.Block.ParentRoot); perr != nil {
+			return fmt.Errorf("%w: %w", err, perr)
+		}
+		err = b.store.OnBlock(ctx, blk, true, true, false)
+	}
+	if err != nil || len(envelopes) == 0 {
+		return err
+	}
+	root, err := blk.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
+	if env := envelopes[root]; env != nil {
+		// The block stands without its payload; a child that needs it asks again.
+		if err := b.store.OnExecutionPayload(ctx, env, false, true); err != nil {
+			log.Debug("Caplin independent fork choice: payload envelope rejected", "slot", blk.Block.Slot, "err", err)
+		}
+	}
+	return nil
+}
+
+// fetchEnvelope asks a peer for the envelope of the block root and takes it in.
+func (b *blockImporter) fetchEnvelope(ctx context.Context, root common.Hash) error {
+	envs, err := b.byRoot(ctx, root)
+	if err != nil {
+		return err
+	}
+	for _, env := range envs {
+		if env != nil && env.Message != nil && env.Message.BeaconBlockRoot == root {
+			return b.store.OnExecutionPayload(ctx, env, false, true)
+		}
+	}
+	return errors.New("no peer answer with the envelope")
+}
+
+// rangeEnvelopes asks for the envelopes of the range the blocks came from. Before
+// Gloas there are none. What is missing is asked for by root when a child needs it.
+func rangeEnvelopes(blocks []*cltypes.SignedBeaconBlock, request func() ([]*cltypes.SignedExecutionPayloadEnvelope, error)) envelopeMap {
+	gloas := false
+	for _, blk := range blocks {
+		gloas = gloas || blk != nil && blk.Version() >= clparams.GloasVersion
+	}
+	if !gloas {
+		return nil
+	}
+	envs, err := request()
+	if err != nil {
+		log.Trace("Caplin independent fork choice: envelope range req failed", "err", err)
+		return nil
+	}
+	out := make(envelopeMap, len(envs))
+	for _, env := range envs {
+		if env != nil && env.Message != nil {
+			out[env.Message.BeaconBlockRoot] = env
+		}
+	}
+	return out
+}
