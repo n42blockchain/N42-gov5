@@ -11,7 +11,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/fork"
-	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 )
 
@@ -82,11 +81,8 @@ func (g *gossipChain) headerResult(h *cltypes.PartialDataColumnHeader, now uint6
 	if !utils.IsValidMerkleBranch(must(h.KzgCommitments.HashSSZ()), proof[:], uint64(len(proof)), 11, b.BodyRoot) {
 		return "reject"
 	}
-	s := must(parent.post.Copy())
-	if err := (&eth2.Impl{}).ProcessSlots(s, b.Slot); err != nil {
-		panic(err)
-	}
-	if b.ProposerIndex != must(s.GetBeaconProposerIndex()) {
+	s := g.atEpoch(b.ParentRoot, epoch)
+	if b.ProposerIndex != s.GetProposerLookahead().Get(int(b.Slot%cfg.SlotsPerEpoch)) {
 		return "reject"
 	}
 	return "valid"

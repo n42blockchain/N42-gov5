@@ -12,7 +12,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
-	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
 )
 
 type proposalKey struct {
@@ -123,18 +122,17 @@ func (g *gossipChain) preference(x *cltypes.SignedProposerPreferences, now uint6
 	if !possible {
 		return "ignore"
 	}
-	s := must(n.post.Copy())
-	if s.Slot() < start {
-		if err := (&eth2.Impl{}).ProcessSlots(s, start); err != nil {
-			panic(err)
-		}
-	}
-	if s.GetProposerLookahead().Get(int(p.ProposalSlot-start)) != p.ValidatorIndex {
+	s := n.post
+	if p.ValidatorIndex >= uint64(s.ValidatorLength()) {
 		return "reject"
 	}
 	pub := must(s.ValidatorPublicKey(int(p.ValidatorIndex)))
-	root := must(fork.ComputeSigningRoot(p, must(s.GetDomain(cfg.DomainProposerPreferences, epoch))))
+	root := must(fork.ComputeSigningRoot(p, must(gossipDomain(s, cfg.DomainProposerPreferences, epoch))))
 	if !gossipSignatureValid(x.Signature[:], root[:], pub[:]) {
+		return "reject"
+	}
+	s = g.atEpoch(p.DependentRoot, start/cfg.SlotsPerEpoch)
+	if s.GetProposerLookahead().Get(int(p.ProposalSlot-start)) != p.ValidatorIndex {
 		return "reject"
 	}
 	prefs[key] = p
@@ -295,14 +293,16 @@ func (g *gossipChain) bid(x *cltypes.SignedExecutionPayloadBid, now uint64, pref
 	if b.PrevRandao != s.GetRandaoMixes(state.Epoch(s)) {
 		return "reject"
 	}
-	s = must(s.Copy())
-	if err := (&eth2.Impl{}).ProcessSlots(s, b.Slot); err != nil {
-		panic(err)
-	}
 	if b.BuilderIndex >= uint64(s.GetBuilders().Len()) {
 		return "reject"
 	}
 	builder := s.GetBuilders().Get(int(b.BuilderIndex))
+	root := must(fork.ComputeSigningRoot(b, must(gossipDomain(s, cfg.DomainBeaconBuilder, epoch))))
+	if !gossipSignatureValid(x.Signature[:], root[:], builder.Pubkey[:]) {
+		return "reject"
+	}
+	s = g.atEpoch(b.ParentBlockRoot, epoch)
+	builder = s.GetBuilders().Get(int(b.BuilderIndex))
 	if builder.Version != cfg.PayloadBuilderVersion || !state.IsActiveBuilder(s, b.BuilderIndex) {
 		return "reject"
 	}
@@ -319,10 +319,6 @@ func (g *gossipChain) bid(x *cltypes.SignedExecutionPayloadBid, now uint64, pref
 				return "ignore"
 			}
 		}
-	}
-	root := must(fork.ComputeSigningRoot(b, must(s.GetDomain(cfg.DomainBeaconBuilder, epoch))))
-	if !gossipSignatureValid(x.Signature[:], root[:], builder.Pubkey[:]) {
-		return "reject"
 	}
 	seen.counts[key]++
 	seen.best[parent] = b.Value

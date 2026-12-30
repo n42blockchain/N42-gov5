@@ -81,11 +81,8 @@ func (g *gossipChain) blockResult(x *cltypes.SignedBeaconBlock, now uint64, seen
 	if uint64(x.GetBlobKzgCommitments().Len()) > cfg.GetBlobParameters(epoch).MaxBlobsPerBlock {
 		return "reject"
 	}
-	s := must(parent.post.Copy())
-	if err := (&eth2.Impl{}).ProcessSlots(s, b.Slot); err != nil {
-		panic(err)
-	}
-	if b.ProposerIndex != must(s.GetBeaconProposerIndex()) {
+	s := g.atEpoch(b.ParentRoot, epoch)
+	if b.ProposerIndex != s.GetProposerLookahead().Get(int(b.Slot%cfg.SlotsPerEpoch)) {
 		return "reject"
 	}
 	if bid != nil && !full && bid.Message.ParentBlockHash != s.GetLatestBlockHash() {

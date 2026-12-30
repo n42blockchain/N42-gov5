@@ -31,7 +31,12 @@ type gossipNode struct {
 	block *cltypes.BeaconBlock
 	post  *state.CachingBeaconState
 }
+type branchEpoch struct {
+	root  common.Hash
+	epoch uint64
+}
 type gossipChain struct {
+	advanced   map[branchEpoch]*state.CachingBeaconState
 	gloasEpoch uint64
 	payloads   map[common.Hash]*cltypes.ExecutionPayloadEnvelope
 	nodes      map[common.Hash]gossipNode
@@ -82,6 +87,41 @@ func (c vector) gossipChain(meta gossipMeta) *gossipChain {
 	}
 	return g
 }
+
+// Gossip checks read the proposer lookahead and validator sets, which do
+// not change during empty slots of an epoch. Never mutate a cached state.
+func (g *gossipChain) atEpoch(root common.Hash, epoch uint64) *state.CachingBeaconState {
+	base := g.nodes[root].post
+	if state.Epoch(base) >= epoch {
+		return base
+	}
+	key := branchEpoch{root, epoch}
+	if s := g.advanced[key]; s != nil {
+		return s
+	}
+	s := must(base.Copy())
+	if err := (&eth2.Impl{}).ProcessSlots(s, epoch*s.BeaconConfig().SlotsPerEpoch); err != nil {
+		panic(err)
+	}
+	if g.advanced == nil {
+		g.advanced = make(map[branchEpoch]*state.CachingBeaconState)
+	}
+	g.advanced[key] = s
+	return s
+}
+
+func TestGossipEpochCacheSeparatesBranches(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	a, b := common.Hash{1}, common.Hash{2}
+	base := state.New(&cfg)
+	left, right := state.New(&cfg), state.New(&cfg)
+	g := gossipChain{nodes: map[common.Hash]gossipNode{a: {post: base}, b: {post: base}}, advanced: map[branchEpoch]*state.CachingBeaconState{{a, 1}: left, {b, 1}: right}}
+	if g.atEpoch(a, 1) != left || g.atEpoch(b, 1) != right || g.atEpoch(a, 0) != base {
+		t.Fatal("wrong branch or epoch")
+	}
+}
+
 func (g *gossipChain) ancestor(root common.Hash, slot uint64) common.Hash {
 	for {
 		n, ok := g.nodes[root]
@@ -180,12 +220,26 @@ func (c vector) checkVote(g *gossipChain, msg gossipMessage, seen seenVotes, sen
 	if epoch != d.Slot/slots {
 		return "reject"
 	}
-	if state.Epoch(s) < epoch {
-		s = must(s.Copy())
-		if err := (&eth2.Impl{}).ProcessSlots(s, epoch*slots); err != nil {
-			panic(err)
+	if sender >= uint64(s.ValidatorLength()) {
+		return "reject"
+	}
+	pk := must(s.ValidatorPublicKey(int(sender)))
+	root := must(fork.ComputeSigningRoot(d, must(gossipDomain(s, cfg.DomainBeaconAttester, epoch))))
+	if agg == nil {
+		if !gossipSignatureValid(single.Signature[:], root[:], pk[:]) {
+			return "reject"
+		}
+	} else {
+		m := agg.Message
+		var slot [32]byte
+		binary.LittleEndian.PutUint64(slot[:], d.Slot)
+		selection := utils.Sha256(slot[:], must(gossipDomain(s, cfg.DomainSelectionProof, epoch)))
+		proof := must(fork.ComputeSigningRoot(m, must(gossipDomain(s, cfg.DomainAggregateAndProof, epoch))))
+		if !gossipSignatureValid(m.SelectionProof[:], selection[:], pk[:]) || !gossipSignatureValid(agg.Signature[:], proof[:], pk[:]) {
+			return "reject"
 		}
 	}
+	s = g.atEpoch(d.BeaconBlockRoot, epoch)
 	count := s.CommitteeCount(epoch)
 	if index >= count {
 		return "reject"
@@ -194,23 +248,14 @@ func (c vector) checkVote(g *gossipChain, msg gossipMessage, seen seenVotes, sen
 	if !slices.Contains(committee, sender) {
 		return "reject"
 	}
-	pk := must(s.ValidatorPublicKey(int(sender)))
-	root := must(fork.ComputeSigningRoot(d, must(s.GetDomain(cfg.DomainBeaconAttester, epoch))))
 	if agg == nil {
-		if msg.SubnetID != subnets.ComputeSubnetForAttestation(count, d.Slot, index, slots, 64) || !gossipSignatureValid(single.Signature[:], root[:], pk[:]) {
+		if msg.SubnetID != subnets.ComputeSubnetForAttestation(count, d.Slot, index, slots, 64) {
 			return "reject"
 		}
 	} else {
 		m := agg.Message
 		a := m.Aggregate
 		if a.AggregationBits.Bits() != len(committee) || !state.IsAggregator(cfg, uint64(len(committee)), index, m.SelectionProof) {
-			return "reject"
-		}
-		var slot [32]byte
-		binary.LittleEndian.PutUint64(slot[:], d.Slot)
-		selection := utils.Sha256(slot[:], must(s.GetDomain(cfg.DomainSelectionProof, epoch)))
-		proof := must(fork.ComputeSigningRoot(m, must(s.GetDomain(cfg.DomainAggregateAndProof, epoch))))
-		if !gossipSignatureValid(m.SelectionProof[:], selection[:], pk[:]) || !gossipSignatureValid(agg.Signature[:], proof[:], pk[:]) {
 			return "reject"
 		}
 		var keys [][]byte
