@@ -150,14 +150,7 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	// Check that block is later than the finalized epoch slot (optimization to reduce calls to get_ancestor)
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
-	// After checkpoint sync, the anchor block may sit inside (not at the start of)
-	// the finalized epoch. The fork graph only contains the anchor and its descendants,
-	// so Ancestor() cannot trace past the anchor. Cap finalizedSlot to the anchor slot
-	// so the descendant check stays within the fork graph's horizon.
-	if anchorSlot := f.forkGraph.AnchorSlot(); finalizedSlot < anchorSlot {
-		finalizedSlot = anchorSlot
-	}
+	finalizedSlot := f.finalizedAncestorSlot(finalizedCheckpoint.Epoch)
 	if block.Block.Slot <= finalizedSlot {
 		return ErrNotFinalizedDescendant
 	}

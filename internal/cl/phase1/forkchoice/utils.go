@@ -26,8 +26,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/transition"
 
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -240,4 +240,10 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 	// Cache in memory what we are left with.
 	f.checkpointStates.Store(checkpoint, checkpointState)
 	return checkpointState, nil
+}
+
+// The graph starts at the checkpoint anchor, which may be inside its epoch.
+// Neither block admission nor head selection can trace ancestors before it.
+func (f *ForkChoiceStore) finalizedAncestorSlot(epoch uint64) uint64 {
+	return max(f.computeStartSlotAtEpoch(epoch), f.forkGraph.AnchorSlot())
 }

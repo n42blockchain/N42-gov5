@@ -256,3 +256,46 @@ func TestForkChoiceTickAtSecondBoundary(t *testing.T) {
 		}
 	})
 }
+
+// The votes vector skips the start of epoch one (slot 8). Restart from
+// the state after slot 9 and follow the next three blocks.
+func TestHeadFromMidEpochAnchor(t *testing.T) {
+	c, fc, steps := openVectorCase(t, "votes", t.TempDir())
+	importer := &blockImporter{store: fc, slotsPerEpoch: c.cfg.SlotsPerEpoch}
+	for _, s := range steps {
+		if s.Tick != nil {
+			fc.OnTick(*s.Tick)
+		}
+		if s.Block == "" {
+			continue
+		}
+		blk := c.block(s.Block)
+		if err := importer.importBlock(context.Background(), blk, nil); err != nil {
+			t.Fatal(err)
+		}
+		root, err := blk.Block.HashSSZ()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch blk.Block.Slot {
+		case 9:
+			anchor, err := fc.GetStateAtBlockRoot(root, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), c.cfg)
+			fc, err = newForkChoice(t.TempDir(), anchor, c.cfg, clock, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			importer = &blockImporter{store: fc, slotsPerEpoch: c.cfg.SlotsPerEpoch}
+		case 12:
+			got, slot, err := fc.GetHead(nil)
+			if err != nil || slot != 12 || got != root || fc.AnchorSlot() != 9 {
+				t.Fatalf("anchor %d, head %d %x, want 12 %x: %v", fc.AnchorSlot(), slot, got, root, err)
+			}
+			return
+		}
+	}
+	t.Fatal("missing blocks")
+}

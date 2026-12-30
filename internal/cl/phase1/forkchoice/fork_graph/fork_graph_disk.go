@@ -532,9 +532,9 @@ func (f *forkGraphDisk) getState(blockRoot common.Hash, alwaysCopy bool, addChai
 	for copyReferencedState == nil {
 		block, isSegmentPresent := f.GetBlock(currentIteratorRoot)
 		if !isSegmentPresent {
-			// check if it is in the header
+			// The anchor is always dumped, even off the regular interval.
 			bHeader, ok := f.GetHeader(currentIteratorRoot)
-			if ok && bHeader.Slot%dumpSlotFrequency == 0 {
+			if ok && (currentIteratorRoot == f.anchorRoot || bHeader.Slot%dumpSlotFrequency == 0) {
 				copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
 				if err != nil {
 					log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)

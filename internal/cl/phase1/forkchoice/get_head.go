@@ -389,7 +389,7 @@ func (f *ForkChoiceStore) isViableLeaf(blockRoot common.Hash, header *cltypes.Be
 	//   || store.finalized_checkpoint.root == get_checkpoint_block(block_root, finalized.epoch)
 	finalizedOk := finalizedCheckpoint.Epoch == genesisEpoch
 	if !finalizedOk {
-		finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
+		finalizedSlot := f.finalizedAncestorSlot(finalizedCheckpoint.Epoch)
 		finalizedOk = finalizedCheckpoint.Root == f.Ancestor(blockRoot, finalizedSlot).Root
 	}
 
