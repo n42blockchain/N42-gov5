@@ -11,9 +11,11 @@ import (
 	"github.com/spf13/afero"
 	"gopkg.in/yaml.v3"
 
+	"github.com/n42blockchain/N42/crypto/kzg"
 	"github.com/n42blockchain/N42/internal/cl/beacon/beacon_router_configuration"
 	"github.com/n42blockchain/N42/internal/cl/beacon/beaconevents"
 	"github.com/n42blockchain/N42/internal/cl/beacon/synced_data"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
@@ -23,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice/fork_graph"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/n42blockchain/N42/internal/cl/pool"
+	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
 )
@@ -30,6 +33,7 @@ import (
 type step struct {
 	Tick               *uint64
 	Block, Attestation string
+	Columns            []string
 	Slashing           string `yaml:"attester_slashing"`
 	Valid              *bool
 	Checks             *struct {
@@ -98,7 +102,15 @@ func (c vector) forkChoice() (string, string) {
 		case x.Block != "":
 			b := cltypes.NewSignedBeaconBlock(c.cfg, c.v)
 			c.decode(b, c.ssz(filepath.Base(x.Block)))
-			err = fc.OnBlock(context.Background(), b, false, true, false)
+			if x.Columns != nil {
+				if c.v != clparams.FuluVersion {
+					return "not-run", "non-Fulu columns"
+				}
+				err = c.checkColumns(b.Block, x.Columns)
+			}
+			if err == nil {
+				err = fc.OnBlock(context.Background(), b, false, true, false)
+			}
 			if err == nil && (x.Valid == nil || *x.Valid) {
 				// A valid block step also delivers its votes and slashings to the store.
 				for j := 0; j < b.Block.Body.Attestations.Len(); j++ {
@@ -128,4 +140,44 @@ func (c vector) forkChoice() (string, string) {
 		}
 	}
 	return "pass", ""
+}
+
+// checkColumns supplies the offline data-availability check for Fulu block steps.
+func (c vector) checkColumns(block *cltypes.BeaconBlock, names []string) error {
+	if len(names) == 0 && block.Body.BlobKzgCommitments.Len() != 0 {
+		return fmt.Errorf("missing columns")
+	}
+	root := must(block.HashSSZ())
+	limit := c.cfg.GetBlobParameters(block.Slot / c.cfg.SlotsPerEpoch).MaxBlobsPerBlock
+	var commitments []kzg.Commitment
+	var indices []uint64
+	var cells []*kzg.Cell
+	var proofs []kzg.Proof
+	for _, name := range names {
+		side := cltypes.NewDataColumnSidecarWithVersion(c.v)
+		c.decode(side, c.ssz(filepath.Base(name)))
+		header := side.SignedBlockHeader.Header
+		n := side.KzgCommitments.Len()
+		if must(header.HashSSZ()) != root || side.Index >= c.cfg.NumberOfColumns || n == 0 || uint64(n) > limit || side.Column.Len() != n || side.KzgProofs.Len() != n {
+			return fmt.Errorf("invalid column %d", side.Index)
+		}
+		branch := make([]common.Hash, cltypes.KzgCommitmentsInclusionProofDepth)
+		for i := range branch {
+			branch[i] = side.KzgCommitmentsInclusionProof.Get(i)
+		}
+		// blob_kzg_commitments is field 11 of Fulu BeaconBlockBody.
+		if !utils.IsValidMerkleBranch(must(side.KzgCommitments.HashSSZ()), branch, uint64(len(branch)), 11, header.BodyRoot) {
+			return fmt.Errorf("invalid column inclusion proof")
+		}
+		for i := 0; i < n; i++ {
+			commitments = append(commitments, kzg.Commitment(*side.KzgCommitments.Get(i)))
+			indices = append(indices, side.Index)
+			cells = append(cells, (*kzg.Cell)(side.Column.Get(i)))
+			proofs = append(proofs, kzg.Proof(*side.KzgProofs.Get(i)))
+		}
+	}
+	if len(cells) == 0 {
+		return nil
+	}
+	return must(kzg.GetPeerDASContext()).VerifyCellKZGProofBatch(commitments, indices, cells, proofs)
 }
