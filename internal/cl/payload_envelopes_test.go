@@ -24,6 +24,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 )
@@ -62,6 +63,12 @@ func (f *fakeImportStore) OnAttestation(*solid.Attestation, bool, bool) error { 
 
 func (f *fakeImportStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool) error { return nil }
 
+func (f *fakeImportStore) GetStateAtBlockRoot(common.Hash, bool) (*state.CachingBeaconState, error) {
+	return nil, nil
+}
+
+func (f *fakeImportStore) DumpBeaconStateOnDisk(*state.CachingBeaconState) error { return nil }
+
 func testGloasBlock(t *testing.T, version clparams.StateVersion, slot uint64, parent common.Hash) (*cltypes.SignedBeaconBlock, common.Hash) {
 	t.Helper()
 	blk := cltypes.NewSignedBeaconBlock(testBeaconConfig(t), version)
@@ -81,7 +88,7 @@ func TestImportBlockTakesPayloadAfterBlock(t *testing.T) {
 	blk, root := testGloasBlock(t, clparams.GloasVersion, 9, common.Hash{1})
 	for _, refuse := range []error{nil, errors.New("invalid")} { // a bad payload does not undo the block
 		store := &fakeImportStore{payloads: map[common.Hash]bool{}, refuse: refuse}
-		if err := (&blockImporter{store: store}).importBlock(context.Background(), blk, envelopeMap{root: envelopeOf(root), {7}: envelopeOf(common.Hash{7})}); err != nil {
+		if err := (&blockImporter{slotsPerEpoch: 32, store: store}).importBlock(context.Background(), blk, envelopeMap{root: envelopeOf(root), {7}: envelopeOf(common.Hash{7})}); err != nil {
 			t.Fatal(err)
 		}
 		if want := []string{"block", "payload"}; !reflect.DeepEqual(store.calls, want) {
@@ -109,7 +116,7 @@ func TestImportBlockFetchesMissingParentPayload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := &fakeImportStore{needs: map[common.Hash]bool{parent: true}, payloads: map[common.Hash]bool{}, refuse: c.refuse}
 			var asked []common.Hash
-			b := &blockImporter{store: store, byRoot: func(_ context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+			b := &blockImporter{slotsPerEpoch: 32, store: store, byRoot: func(_ context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 				asked = append(asked, root)
 				return c.answer, c.err
 			}}
@@ -231,7 +238,7 @@ func TestGossipLoopFollowsTheForkChange(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		(&Service{ctx: ctx}).gossipLoop(follower, envelopes, &blockImporter{store: blocks}, clock, &cfg)
+		(&Service{ctx: ctx}).gossipLoop(follower, envelopes, &blockImporter{slotsPerEpoch: 32, store: blocks}, clock, &cfg)
 	}()
 
 	send := func(version clparams.StateVersion, epoch uint64, name string, data []byte) {

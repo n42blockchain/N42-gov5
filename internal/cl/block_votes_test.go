@@ -71,7 +71,7 @@ func (c vectorCase) block(name string) *cltypes.SignedBeaconBlock {
 }
 
 // openVectorCase returns the case, a fork choice store at its anchor and its steps.
-func openVectorCase(t *testing.T, name string) (vectorCase, *forkchoice.ForkChoiceStore, []vectorStep) {
+func openVectorCase(t *testing.T, name, dir string) (vectorCase, *forkchoice.ForkChoiceStore, []vectorStep) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
@@ -84,7 +84,7 @@ func openVectorCase(t *testing.T, name string) (vectorCase, *forkchoice.ForkChoi
 	anchor := state.New(&cfg)
 	c.ssz("anchor_state", anchor)
 	clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), &cfg)
-	fc, err := newForkChoice(anchor, &cfg, clock, nil, nil)
+	fc, err := newForkChoice(dir, anchor, &cfg, clock, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,15 +95,20 @@ func openVectorCase(t *testing.T, name string) (vectorCase, *forkchoice.ForkChoi
 func TestImportedBlocksMoveTheHead(t *testing.T) {
 	for _, name := range []string{"votes", "slashing"} {
 		t.Run(name, func(t *testing.T) {
-			c, fc, steps := openVectorCase(t, name)
-			importer := &blockImporter{store: fc}
+			dir, epochs := t.TempDir(), map[uint64]bool{0: true}
+			c, fc, steps := openVectorCase(t, name, dir)
+			importer := &blockImporter{store: fc, slotsPerEpoch: c.cfg.SlotsPerEpoch}
 			for i, s := range steps {
 				switch {
 				case s.Tick != nil:
 					fc.OnTick(*s.Tick)
 				case s.Block != "":
-					if err := importer.importBlock(context.Background(), c.block(s.Block), nil); err != nil {
+					blk := c.block(s.Block)
+					if err := importer.importBlock(context.Background(), blk, nil); err != nil {
 						t.Fatalf("step %d: %v", i, err)
+					}
+					if blk.Block.Slot%4 == 0 {
+						epochs[blk.Block.Slot/c.cfg.SlotsPerEpoch] = true
 					}
 				case s.Attestation != "":
 					vote := new(solid.Attestation)
@@ -117,6 +122,9 @@ func TestImportedBlocksMoveTheHead(t *testing.T) {
 						t.Fatalf("step %d: head %v at slot %d, want %s at %d: %v", i, root, slot, want.Root, want.Slot, err)
 					}
 				}
+			}
+			if kept, _ := filepath.Glob(filepath.Join(dir, "*.snappy_ssz")); len(kept) != len(epochs) {
+				t.Fatalf("%d states on disk, want one for each of %d epochs", len(kept), len(epochs))
 			}
 		})
 	}

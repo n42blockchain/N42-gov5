@@ -28,6 +28,8 @@ package cl
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -97,7 +99,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	ethClock := eth_clock.NewEthereumClock(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), beaconCfg)
 
 	// 2. Fork-choice store.
-	fc, err := newForkChoice(anchorState, beaconCfg, ethClock, s.engine, s.db)
+	fc, err := newForkChoice(filepath.Join(s.cfg.DataDir, "forkgraph"), anchorState, beaconCfg, ethClock, s.engine, s.db)
 	if err != nil {
 		log.Error("Caplin independent fork choice: NewForkChoiceStore failed", "err", err)
 		return
@@ -191,7 +193,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc)
-	importer := &blockImporter{store: fc, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
 		return envs, err
 	}}
@@ -202,12 +204,19 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	s.headDriveLoop(fc, beaconCfg) // blocks until ctx done
 }
 
-// newForkChoice opens a fork choice store at the anchor. All it keeps is in
-// memory, or left out for the block-only path.
-func newForkChoice(anchorState *state2.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig, ethClock eth_clock.EthereumClock, engine execution_client.ExecutionEngine, db kv.RwDB) (*forkchoice.ForkChoiceStore, error) {
+// newForkChoice opens a fork choice store at the anchor. States and payload
+// envelopes go to dir, which is cleared first: they belong to this anchor. Blobs
+// and columns are left out for the block-only path.
+func newForkChoice(dir string, anchorState *state2.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig, ethClock eth_clock.EthereumClock, engine execution_client.ExecutionEngine, db kv.RwDB) (*forkchoice.ForkChoiceStore, error) {
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
 	emitters := beaconevents.NewEventEmitter()
 	syncedData := synced_data.NewSyncedDataManager(beaconCfg, true)
-	forkGraph := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, emitters)
+	forkGraph := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewBasePathFs(afero.NewOsFs(), dir), beacon_router_configuration.RouterConfiguration{}, emitters)
 	doLMD := len(anchorState.GetActiveValidatorsIndices(anchorState.Slot()/beaconCfg.SlotsPerEpoch)) >= lmdSamplingThreshold
 	fc, err := forkchoice.NewForkChoiceStore(
 		ethClock, anchorState, engine, pool.NewOperationsPool(beaconCfg), forkGraph, emitters, syncedData,

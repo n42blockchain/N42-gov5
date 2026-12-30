@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -17,6 +18,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -32,28 +34,34 @@ type importStore interface {
 	OnExecutionPayload(ctx context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
 	OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test bool) error
+	GetStateAtBlockRoot(root common.Hash, alwaysCopy bool) (*state.CachingBeaconState, error)
+	DumpBeaconStateOnDisk(state *state.CachingBeaconState) error
 }
 
 // blockImporter feeds blocks and their envelopes into fork choice.
 type blockImporter struct {
 	store  importStore
 	byRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error)
+
+	slotsPerEpoch uint64
+
+	mu        sync.Mutex // one block at a time, as keepState needs the state of the block just taken
+	keptEpoch uint64     // the last epoch with a state on disk
 }
 
 // importBlock takes in blk, its votes and, if envelopes has it, its payload. A block built
 // on a payload that is not here yet waits for that one, asked for by root.
 func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeaconBlock, envelopes envelopeMap) error {
-	err := b.store.OnBlock(ctx, blk, true, true, false)
+	err := b.takeBlock(ctx, blk)
 	if errors.Is(err, forkchoice.ErrParentEnvelopePending) {
 		if perr := b.fetchEnvelope(ctx, blk.Block.ParentRoot); perr != nil {
 			return fmt.Errorf("%w: %w", err, perr)
 		}
-		err = b.store.OnBlock(ctx, blk, true, true, false)
+		err = b.takeBlock(ctx, blk)
 	}
 	if err != nil {
 		return err
 	}
-	b.importVotes(blk)
 	if len(envelopes) == 0 {
 		return nil
 	}
@@ -67,6 +75,44 @@ func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeac
 			log.Debug("Caplin independent fork choice: payload envelope rejected", "slot", blk.Block.Slot, "err", err)
 		}
 	}
+	return nil
+}
+
+// takeBlock hands blk and then its votes to fork choice.
+func (b *blockImporter) takeBlock(ctx context.Context, blk *cltypes.SignedBeaconBlock) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.store.OnBlock(ctx, blk, true, true, false); err != nil {
+		return err
+	}
+	if err := b.keepState(blk); err != nil {
+		log.Warn("Caplin independent fork choice: state not kept", "slot", blk.Block.Slot, "err", err)
+	}
+	b.importVotes(blk)
+	return nil
+}
+
+// keepState writes one state per epoch to disk. The state of any other block,
+// such as the target of a vote, is rebuilt from the nearest one below it, and
+// old blocks can only be dropped below one. Without them all would start at the
+// anchor. The store takes states of every 4th slot only.
+func (b *blockImporter) keepState(blk *cltypes.SignedBeaconBlock) error {
+	epoch := blk.Block.Slot / b.slotsPerEpoch
+	if epoch <= b.keptEpoch || blk.Block.Slot%4 != 0 {
+		return nil
+	}
+	root, err := blk.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
+	st, err := b.store.GetStateAtBlockRoot(root, false)
+	if err != nil || st == nil {
+		return err
+	}
+	if err := b.store.DumpBeaconStateOnDisk(st); err != nil {
+		return err
+	}
+	b.keptEpoch = epoch
 	return nil
 }
 
