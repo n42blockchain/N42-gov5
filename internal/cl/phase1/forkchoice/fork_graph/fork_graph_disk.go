@@ -97,7 +97,6 @@ type forkGraphDisk struct {
 	blocks           sync.Map // set of blocks (block root -> block)
 	headers          sync.Map // set of headers
 	invalidExecution sync.Map
-	badBlocks        sync.Map // blocks that are invalid and that leads to automatic fail of extension.
 
 	// current state data — dual-protected. AddChainSegment is the sole writer
 	// and runs under the outer forkchoice f.mu, so reads taken under f.mu are
@@ -239,7 +238,6 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 	// Blocks below anchors are invalid.
 	if block.Slot <= f.anchorSlot {
 		log.Debug("block below anchor slot", "slot", block.Slot, "hash", common.Hash(blockRoot))
-		f.badBlocks.Store(common.Hash(blockRoot), struct{}{})
 		return nil, BelowAnchor, nil
 	}
 
@@ -319,20 +317,12 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 		}
 	}
 
-	// Store the block early so that blocks_by_root can serve it while the state
-	// transition runs. Without this, peers asking for a block that's mid-processing
-	// get an empty response and penalize us (Lighthouse: -20 per NullBlocksByRoot).
-	f.blocks.Store(common.Hash(blockRoot), signedBlock)
-
 	blockRewardsCollector := &eth2.BlockRewardsCollector{}
 
 	if !isBlockRootTheCurrentState {
 		// Execute the state
 		if invalidBlockErr := transition.TransitionState(newState, signedBlock, blockRewardsCollector, fullValidation); invalidBlockErr != nil {
-			// Add block to list of invalid blocks
 			log.Warn("Invalid beacon block", "slot", block.Slot, "blockRoot", common.Bytes2Hex(blockRoot[:]), "reason", invalidBlockErr)
-			f.blocks.Delete(common.Hash(blockRoot)) // remove early-stored block
-			f.badBlocks.Store(common.Hash(blockRoot), struct{}{})
 			f.currentStateMu.Lock()
 			f.currentState = nil
 			f.currentStateBlockRoot = common.Hash{}
@@ -391,12 +381,13 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 		}
 	}
 
-	// f.blocks.Store already done above (early store for RPC serving)
 	bodyRoot, err := signedBlock.Block.Body.HashSSZ()
 	if err != nil {
 		return nil, LogisticError, err
 	}
 
+	// A block root excludes the signature. Publish only the validated copy.
+	f.blocks.Store(common.Hash(blockRoot), signedBlock)
 	f.headers.Store(common.Hash(blockRoot), &cltypes.BeaconBlockHeader{
 		Slot:          block.Slot,
 		ProposerIndex: block.ProposerIndex,
@@ -644,7 +635,6 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	f.lowestAvailableBlock.Store(pruneSlot + 1)
 	for _, root := range oldRoots {
 		f.invalidExecution.Delete(root)
-		f.badBlocks.Delete(root)
 		f.blocks.Delete(root)
 		f.envelopeSigners.Delete(root)
 		f.lightclientBootstraps.Delete(root)

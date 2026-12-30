@@ -215,3 +215,26 @@ func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
 		})
 	}
 }
+
+func TestBadSignatureDoesNotPoisonBlockRoot(t *testing.T) {
+	c, fc, steps := openVectorCase(t, "votes", t.TempDir())
+	importer := &blockImporter{store: fc, slotsPerEpoch: c.cfg.SlotsPerEpoch}
+	for _, step := range steps {
+		if step.Tick != nil {
+			fc.OnTick(*step.Tick)
+		}
+		if step.Block == "" {
+			continue
+		}
+		bad := c.block(step.Block)
+		bad.Signature[0] ^= 1
+		if err := importer.importBlock(context.Background(), bad, nil); err == nil {
+			t.Fatal("accepted a wrong signature")
+		}
+		if err := importer.importBlock(context.Background(), c.block(step.Block), nil); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Fatal("missing block")
+}
