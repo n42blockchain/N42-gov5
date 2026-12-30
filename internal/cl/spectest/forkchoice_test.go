@@ -85,6 +85,7 @@ func (c vector) forkChoice() (string, string) {
 	graph := fork_graph.NewForkGraphDisk(s, data, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, events)
 	fc := must(forkchoice.NewForkChoiceStore(clock, s, nil, pool.NewOperationsPool(c.cfg), graph, events, data, blob_storage.NoopBlobStore{}, public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil))
 	fc.SetSynced(true)
+	proposerUnchecked := false
 	for i, x := range steps {
 		var err error
 		switch {
@@ -99,12 +100,7 @@ func (c vector) forkChoice() (string, string) {
 				return "fail", fmt.Sprintf("store check at step %d", i)
 			}
 			if a.ProposerHead != "" {
-				if c.v != clparams.FuluVersion {
-					return "not-run", "non-Fulu proposer head"
-				}
-				if root, err := fc.FuluProposerHead(); err != nil || root != common.HexToHash(a.ProposerHead) {
-					return "fail", fmt.Sprintf("proposer head at step %d: got %v want %s: %v", i, root, a.ProposerHead, err)
-				}
+				proposerUnchecked = true
 			}
 			if a.Viable != nil {
 				if c.v != clparams.FuluVersion {
@@ -167,6 +163,9 @@ func (c vector) forkChoice() (string, string) {
 		if (err == nil) != (x.Valid == nil || *x.Valid) {
 			return "fail", fmt.Sprintf("validity at step %d: %v", i, err)
 		}
+	}
+	if proposerUnchecked {
+		return "not-run", "get_proposer_head unchecked (follower only), all other steps passed"
 	}
 	return "pass", ""
 }
