@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
+	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 )
@@ -142,7 +143,17 @@ func (c vector) decodeSSZ(x object, data []byte) error {
 	}); ok {
 		return o.DecodeSSZWithConfig(data, int(c.v), c.cfg)
 	}
-	return x.DecodeSSZ(data, int(c.v))
+	if err := x.DecodeSSZ(data, int(c.v)); err != nil {
+		return err
+	}
+	// Nested attestation decoding infers the vector width but needs the preset for the bitlist limit.
+	switch o := x.(type) {
+	case *cltypes.AggregateAndProof:
+		return o.Aggregate.ValidateForConfig(c.cfg, c.v)
+	case *cltypes.SignedAggregateAndProof:
+		return o.Message.Aggregate.ValidateForConfig(c.cfg, c.v)
+	}
+	return nil
 }
 
 // A panic in a decoder or transition is always a failure, even on a negative vector.

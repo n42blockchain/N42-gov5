@@ -72,7 +72,7 @@ func (c vector) newObject(name string) object {
 	case "ConsolidationRequests":
 		return cltypes.NewExecutionRequestsWithVersion(cfg, v).Consolidations
 	case "ContributionAndProof":
-		return new(cltypes.ContributionAndProof)
+		return &cltypes.ContributionAndProof{Contribution: c.newContribution()}
 	case "DataColumnSidecar":
 		return cltypes.NewDataColumnSidecarWithVersion(v)
 	case "DataColumnsByRootIdentifier":
@@ -152,7 +152,7 @@ func (c vector) newObject(name string) object {
 	case "SignedBeaconBlockHeader":
 		return new(cltypes.SignedBeaconBlockHeader)
 	case "SignedContributionAndProof":
-		return new(cltypes.SignedContributionAndProof)
+		return &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{Contribution: c.newContribution()}}
 	case "SignedExecutionPayloadBid":
 		return new(cltypes.SignedExecutionPayloadBid)
 	case "SignedExecutionPayloadEnvelope":
@@ -170,7 +170,7 @@ func (c vector) newObject(name string) object {
 	case "SyncCommittee":
 		return solid.NewSyncCommitteeWithSize(int(cfg.SyncCommitteeSize))
 	case "SyncCommitteeContribution":
-		return new(cltypes.Contribution)
+		return c.newContribution()
 	case "SyncCommitteeMessage":
 		return new(cltypes.SyncCommitteeMessage)
 	case "Transactions":
@@ -191,4 +191,10 @@ func (c vector) newObject(name string) object {
 		return cltypes.NewExecutionPayloadWithdrawals(v, cfg)
 	}
 	return nil
+}
+
+func (c vector) newContribution() *cltypes.Contribution {
+	contribution := new(cltypes.Contribution)
+	contribution.SetAggregationBitsSize(c.cfg.SyncCommitteeAggregationBitsSize())
+	return contribution
 }
