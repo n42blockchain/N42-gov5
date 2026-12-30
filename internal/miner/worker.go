@@ -765,17 +765,23 @@ func (w *worker) handleSealed(blk block.IBlock) {
 			low.Hash() != blk.Hash() &&
 			bytes.Compare(low.Hash().Bytes(), blk.Hash().Bytes()) < 0 &&
 			!w.reproposalSupersededLog(low, blk, "lowest-hash sibling") {
-			log.Info("miner: converging on lowest-hash sibling; re-proposing it",
-				"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
-				"kept", low.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
-			w.releaseLostFrames(blk, low)
-			if err := w.chain.SealedBlock(low); err != nil {
-				log.Warn("miner: re-push of lowest sibling failed", "err", err)
+			refused, drop := w.keptReproposalRefused(blk, low)
+			if drop {
+				return
 			}
-			if bsn, ok := w.engine.(blockSealNotifier); ok {
-				bsn.NotifyBlockSealed(low.Hash(), low.TxHash())
+			if !refused {
+				log.Info("miner: converging on lowest-hash sibling; re-proposing it",
+					"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
+					"kept", low.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+				w.releaseLostFrames(blk, low)
+				if err := w.chain.SealedBlock(low); err != nil {
+					log.Warn("miner: re-push of lowest sibling failed", "err", err)
+				}
+				if bsn, ok := w.engine.(blockSealNotifier); ok {
+					bsn.NotifyBlockSealed(low.Hash(), low.TxHash())
+				}
+				return
 			}
-			return
 		}
 	}
 
@@ -813,26 +819,23 @@ func (w *worker) handleSealed(blk block.IBlock) {
 			w.releaseLostFrames(blk, kept)
 			return
 		}
-		log.Info("miner: suppressing divergent same-height sibling; re-proposing first sealed block",
-			"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
-			"kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
-		w.releaseLostFrames(blk, kept)
-		// Profile 1: the push gate above reserved this view for blk, which is
-		// dropped here before any write or push; move the reservation to the
-		// kept block, or its proposal in this view is refused at propose
-		// time and the view times out.
-		if g, ok := w.engine.(reproposalPushGate); ok && g.ReproposalPushRefused(blk.Header(), kept.Hash()) {
-			log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it",
-				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+		refused, drop := w.keptReproposalRefused(blk, kept)
+		if drop {
 			return
 		}
-		if err := w.chain.SealedBlock(kept); err != nil {
-			log.Warn("miner: re-push of kept sibling failed", "err", err)
+		if !refused {
+			log.Info("miner: suppressing divergent same-height sibling; re-proposing first sealed block",
+				"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
+				"kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+			w.releaseLostFrames(blk, kept)
+			if err := w.chain.SealedBlock(kept); err != nil {
+				log.Warn("miner: re-push of kept sibling failed", "err", err)
+			}
+			if bsn, ok := w.engine.(blockSealNotifier); ok {
+				bsn.NotifyBlockSealed(kept.Hash(), kept.TxHash())
+			}
+			return
 		}
-		if bsn, ok := w.engine.(blockSealNotifier); ok {
-			bsn.NotifyBlockSealed(kept.Hash(), kept.TxHash())
-		}
-		return
 	}
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
@@ -1396,12 +1399,45 @@ func (w *worker) reproposalSupersededLog(old, fresh block.IBlock, what string) b
 	log.Info("miner: sealed "+what+" superseded by the lock (AM38: header view <= justify view); proposing the fresh block",
 		"number", fresh.Number64().Uint64(), "parent", fresh.ParentHash().Hex()[:12],
 		"superseded", old.Hash().Hex()[:12], "fresh", fresh.Hash().Hex()[:12])
+	w.dropSealedOnParent(fresh.ParentHash(), old)
+	return true
+}
+
+// dropSealedOnParent forgets old as parent's sole candidate, so the fresh
+// block recorded next takes its place.
+func (w *worker) dropSealedOnParent(parent types.Hash, old block.IBlock) {
 	w.mu.Lock()
-	if cur, ok := w.sealedOnParent[fresh.ParentHash()]; ok && cur.Hash() == old.Hash() {
-		delete(w.sealedOnParent, fresh.ParentHash())
+	if cur, ok := w.sealedOnParent[parent]; ok && cur.Hash() == old.Hash() {
+		delete(w.sealedOnParent, parent)
 	}
 	w.mu.Unlock()
-	return true
+}
+
+// keptReproposalRefused asks the engine to move the view reservation the
+// push gate made for the freshly sealed blk to kept, the sibling the leader
+// would re-propose in its place (reproposalPushGate). refused: kept must not
+// be re-proposed in blk's view. blk still holds that reservation (the move
+// never happened), so it replaces kept as its parent's candidate and is
+// proposed through the fresh path, unless the push gate now refuses blk
+// too (drop). Without this the view got no proposal, and the leader's next
+// view failed the same way: the journal never renames a reservation it has
+// written, so the move fails whenever the reservation was journalled
+// (L1a y17, views 1156-1166 of node 0).
+func (w *worker) keptReproposalRefused(blk, kept block.IBlock) (refused, drop bool) {
+	g, ok := w.engine.(reproposalPushGate)
+	if !ok || !g.ReproposalPushRefused(blk.Header(), kept.Hash()) {
+		return false, false
+	}
+	if pg, ok := w.engine.(sealedPushGate); ok && pg.SealedPushRefused(blk.Header()) {
+		log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it",
+			"number", blk.Number64().Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+		w.releaseLostFrames(blk, kept)
+		return true, true
+	}
+	log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it; proposing the fresh block",
+		"number", blk.Number64().Uint64(), "kept", kept.Hash().Hex()[:12], "fresh", blk.Hash().Hex()[:12])
+	w.dropSealedOnParent(blk.ParentHash(), kept)
+	return true, false
 }
 
 func (w *worker) firstSealedOnParent(parent types.Hash) block.IBlock {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
 // The miner's kept-sibling path: the push gate reserved the view for a fresh
@@ -113,5 +114,59 @@ func TestP1KeptSiblingReservationMoveRefused(t *testing.T) {
 	}
 	if productionRefusedCount("sealed_view_reserved", "repropose")-before != 1 {
 		t.Fatal("re-proposal refusal not counted")
+	}
+}
+
+// With a real journal the move is always refused: the push gate journalled
+// (view, F), and the record merge never renames a reservation it holds
+// (conflicting durable seal reservation; L1a y17, node 0, views 1156-1166).
+// F keeps the view, so the miner proposes F instead (worker.go,
+// keptReproposalRefused); K stays refused for the view, so one view never
+// gets two blocks.
+func TestP1KeptSiblingMoveRefusedByJournal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, out := p1LeaderAt(t, setup, view, 1)
+	j := &dbVoteJournal{db: memdb.NewTestDB(t)}
+	e.SetVoteJournal(j)
+	f := newP1Fixture(t)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	parent := f.chainOf(1)[1]
+	p1LockOnParent(t, setup, e, parent.Hash())
+
+	kept, err := sealFor(t, f, f.child(parent, view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrF := f.child(parent, view, nil)
+	hdrF.Time++
+	fresh, err := sealFor(t, f, hdrF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.hs.SealedPushRefused(fresh.Header()) {
+		t.Fatal("push of the fresh block refused")
+	}
+	if !f.hs.ReproposalPushRefused(fresh.Header(), kept.Hash()) {
+		t.Fatal("the journal renamed a reservation it holds")
+	}
+	if st := j.load(t); st.SealReservedView != view || st.SealReservedHash != fresh.Hash() {
+		t.Fatalf("journalled reservation (%d, %x), want (%d, fresh %x)", st.SealReservedView, st.SealReservedHash, view, fresh.Hash())
+	}
+	if r := e.ProductionRefusedForBlock(view, kept.Hash()); r != "sealed_view_reserved" {
+		t.Fatalf("kept block at propose after the refused move: %q, want sealed_view_reserved", r)
+	}
+	// The miner's fallback: F passes the push gate again and is proposed.
+	if f.hs.SealedPushRefused(fresh.Header()) {
+		t.Fatal("the fresh block lost its own reservation")
+	}
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: fresh.Hash()}); err != nil {
+		t.Fatal(err)
+	}
+	if p := am38RecertProposal(drainOutputs(out)); p == nil || p.BlockHash != fresh.Hash() || p.View != view {
+		t.Fatalf("fresh block not proposed: %+v", p)
 	}
 }
