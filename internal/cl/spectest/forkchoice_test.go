@@ -44,7 +44,8 @@ type step struct {
 			Root          string
 			PayloadStatus *cltypes.PayloadStatus `yaml:"payload_status"`
 		}
-		Viable []struct {
+		ProposerHead string `yaml:"get_proposer_head"`
+		Viable       []struct {
 			Root   string
 			Weight uint64
 		} `yaml:"viable_for_head_roots_and_weights"`
@@ -96,6 +97,14 @@ func (c vector) forkChoice() (string, string) {
 			a := x.Checks
 			if a.Time != nil && *a.Time != fc.Time() || a.Genesis != nil && *a.Genesis != s.GenesisTime() || !a.Justified.matches(fc.JustifiedCheckpoint()) || !a.Finalized.matches(fc.FinalizedCheckpoint()) || a.Boost != "" && common.HexToHash(a.Boost) != fc.ProposerBoostRoot() {
 				return "fail", fmt.Sprintf("store check at step %d", i)
+			}
+			if a.ProposerHead != "" {
+				if c.v != clparams.FuluVersion {
+					return "not-run", "non-Fulu proposer head"
+				}
+				if root, err := fc.FuluProposerHead(); err != nil || root != common.HexToHash(a.ProposerHead) {
+					return "fail", fmt.Sprintf("proposer head at step %d: got %v want %s: %v", i, root, a.ProposerHead, err)
+				}
 			}
 			if a.Viable != nil {
 				if c.v != clparams.FuluVersion {

@@ -398,7 +398,10 @@ func (f *ForkChoiceStore) isParentStrong(root common.Hash) bool {
 	}
 
 	// Get parent payload status and construct parent node
-	parentPayloadStatus := f.getParentPayloadStatus(block.Block)
+	parentPayloadStatus := cltypes.PayloadStatusPending
+	if block.Block.Version() >= clparams.GloasVersion {
+		parentPayloadStatus = f.getParentPayloadStatus(block.Block)
+	}
 	parentNode := ForkChoiceNode{
 		Root:          block.Block.ParentRoot,
 		PayloadStatus: parentPayloadStatus,
@@ -419,4 +422,44 @@ func (f *ForkChoiceStore) getBlockTimeliness(root common.Hash) ([clparams.NumBlo
 		return [clparams.NumBlockTimelinessDeadlines]bool{}, false
 	}
 	return raw.([clparams.NumBlockTimelinessDeadlines]bool), true
+}
+
+// FuluProposerHead selects the block to build on for the current slot.
+func (f *ForkChoiceStore) FuluProposerHead() (common.Hash, error) {
+	head, _, err := f.GetHead(nil)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	h, ok := f.forkGraph.GetHeader(head)
+	slot := f.Slot()
+	if !ok || h.Slot+1 != slot || f.ProposerBoostRoot() == head || !f.isHeadWeak(head) {
+		return head, nil
+	}
+	// A conflicting proposal in the previous slot allows an immediate reorg.
+	for root := range f.weights {
+		if root == head {
+			continue
+		}
+		if other, ok := f.forkGraph.GetHeader(root); ok && other.Slot == h.Slot && other.ProposerIndex == h.ProposerIndex {
+			return h.ParentRoot, nil
+		}
+	}
+	parent, ok := f.forkGraph.GetHeader(h.ParentRoot)
+	if !ok || parent.Slot+1 != h.Slot || !f.isHeadLate(head) {
+		return head, nil
+	}
+	headCP, headOK := f.getUnrealizedJustification(head)
+	parentCP, parentOK := f.getUnrealizedJustification(h.ParentRoot)
+	if !headOK || !parentOK || headCP != parentCP {
+		return head, nil
+	}
+	const maxEpochsSinceFinalization, cutoffBPS = 2, 1667
+	elapsed := (f.Time() - f.genesisTime) % f.beaconCfg.SecondsPerSlot
+	if f.computeEpochAtSlot(slot) > f.FinalizedCheckpoint().Epoch+maxEpochsSinceFinalization ||
+		elapsed*clparams.BpsFactor > f.beaconCfg.SecondsPerSlot*cutoffBPS || !f.isParentStrong(head) {
+		return head, nil
+	}
+	return h.ParentRoot, nil
 }
