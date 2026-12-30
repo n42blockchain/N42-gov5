@@ -211,6 +211,9 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 		copy(rdata, rData)
 	}
 
+	if err != nil && err != vm.ErrExecutionReverted {
+		cost = 0
+	}
 	l.logs = append(l.logs, StructLog{
 		Pc:            pc,
 		Op:            op,
@@ -233,8 +236,9 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 func (l *StructLogger) CaptureFault(pc uint64, op vm.OpCode, gas, cost uint64, scope *vm.ScopeContext, depth int, err error) {
 	// A fault follows CaptureState. A completed REVERT isn't an exceptional halt.
 	step := l.lastStep
-	if step != nil && step.Pc == pc && step.Op == op && step.Depth == depth && err != vm.ErrExecutionReverted {
+	if step != nil && step.Pc == pc && step.Op == op && step.Depth == depth && err != nil && err != vm.ErrExecutionReverted {
 		step.Err = err
+		step.GasCost = 0
 	}
 }
 
