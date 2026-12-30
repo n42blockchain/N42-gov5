@@ -37,6 +37,11 @@ func NewSampler(plan ColumnPlan, dir string) (*Sampler, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	// Only at startup, before any writers run, can we safely remove the
+	// numbered temporary files left by an interrupted save.
+	if err := removeColumnFiles(context.Background(), dir, tempColumnName.MatchString); err != nil {
+		return nil, err
+	}
 	missing, err := lru.New[common.Hash, []uint64](256)
 	if err != nil {
 		return nil, err

@@ -14,6 +14,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 )
 
+var tempColumnName = regexp.MustCompile(`^\.column-[0-9]+$`)
 var columnName = regexp.MustCompile(`^[0-9]+-[0-9a-f]{64}-[0-9]+\.ssz$`)
 
 func (s *Sampler) EarliestSlot() uint64 { return s.floor.Load() }
@@ -29,7 +30,15 @@ func (s *Sampler) PruneFinalized(ctx context.Context, finalized uint64, cfg *clp
 		return nil
 	}
 	s.floor.Store(floor)
-	dir, err := os.Open(s.dir)
+	return removeColumnFiles(ctx, s.dir, func(name string) bool {
+		prefix, _, _ := strings.Cut(name, "-")
+		slot, err := strconv.ParseUint(prefix, 10, 64)
+		return err == nil && slot < floor && columnName.MatchString(name)
+	})
+}
+
+func removeColumnFiles(ctx context.Context, path string, match func(string) bool) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -47,13 +56,10 @@ func (s *Sampler) PruneFinalized(ctx context.Context, finalized uint64, cfg *clp
 			return err
 		}
 		for _, entry := range entries {
-			name := entry.Name()
-			prefix, _, _ := strings.Cut(name, "-")
-			slot, err := strconv.ParseUint(prefix, 10, 64)
-			if err != nil || slot >= floor || !entry.Type().IsRegular() || !columnName.MatchString(name) {
+			if !entry.Type().IsRegular() || !match(entry.Name()) {
 				continue
 			}
-			if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(filepath.Join(path, entry.Name())); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 		}

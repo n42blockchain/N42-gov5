@@ -53,3 +53,44 @@ func TestColumnRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSamplerStartupRemovesAbandonedColumn(t *testing.T) {
+	dir := t.TempDir()
+	tmp, err := os.CreateTemp(dir, ".column-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	kept := (&Sampler{dir: dir}).path(9, common.Hash{1}, 3)
+	note := filepath.Join(dir, ".column-notes")
+	subdir := tmp.Name() + "1"
+	link := tmp.Name() + "2"
+	for _, path := range []string{kept, note} {
+		if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kept, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if _, err := NewSampler(ColumnPlan{}, dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(tmp.Name()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("abandoned column not removed: %v", err)
+		}
+		for _, path := range []string{kept, note, subdir, link} {
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
