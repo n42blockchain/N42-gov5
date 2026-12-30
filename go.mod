@@ -94,7 +94,6 @@ require (
 	github.com/tetratelabs/wazero v1.12.0
 	github.com/thomaso-mirodin/intmath v0.0.0-20160323211736-5dc6d854e46e
 	github.com/tidwall/btree v1.8.2
-	github.com/ugorji/go/codec v1.3.2
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
