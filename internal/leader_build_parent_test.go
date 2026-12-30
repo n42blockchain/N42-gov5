@@ -26,7 +26,10 @@ type siblingChain struct {
 	alarmed uint64
 }
 
-func newSiblingChain(t *testing.T) *siblingChain {
+func newSiblingChain(t *testing.T) *siblingChain { return newSiblingChainAt(t, 0, 0) }
+
+// newSiblingChainAt is newSiblingChain with a and c so many views later.
+func newSiblingChainAt(t *testing.T, laterA, laterC uint64) *siblingChain {
 	t.Helper()
 	f, _ := newP1SourceChain(t)
 	s := &siblingChain{t: t, n: f.src}
@@ -36,8 +39,11 @@ func newSiblingChain(t *testing.T) *siblingChain {
 	s.commit(s.b1)
 	s.base = s.n.bc.CommittedBase()
 	h := s.b1.Header().(*block.Header)
+	f.b.skipped = laterA
 	s.a = f.b.child(h, res, nil)
+	f.b.skipped = laterC
 	s.c = f.b.child(h, res, []*transaction.Transaction{f.b.sign(&types.Address{7}, 1, nil)})
+	f.b.skipped = 0
 	s.a3 = f.b.child(s.a.Header().(*block.Header), s.n.insert(t, s.a), nil)
 	s.alarmed = metricForkedFromApplied.Get()
 	return s
@@ -191,4 +197,26 @@ func TestForkFromConsensusGivesTheAlarm(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.alarms(3) // a passive import has no say
+}
+
+// A proposal from a lower view than the committed block at its height is refused
+// without the alarm, also by the switch for a parent without state. One from a
+// higher view gives it.
+func TestLateProposalIsRefusedWithoutTheAlarm(t *testing.T) {
+	s := newSiblingChainAt(t, 0, 1)
+	s.commitC()
+	_, _ = s.n.bc.InsertChainAuthorized([]block.IBlock{s.a})
+	s.alarms(0)
+	if err := s.n.bc.AlignAppliedBranch(2, s.b1.Hash()); !errors.Is(err, consensus.ErrUnknownAncestor) {
+		t.Fatalf("align below the committed head: %v", err)
+	}
+	s.alarms(1) // no import, nothing says how old the branch is
+	s.n.bc.validator = prunedParent{s.n.bc.validator}
+	_, _ = s.n.bc.InsertChainAuthorized([]block.IBlock{s.a})
+	s.alarms(1)
+
+	s = newSiblingChainAt(t, 1, 0)
+	s.commitC()
+	_, _ = s.n.bc.InsertChainAuthorized([]block.IBlock{s.a})
+	s.alarms(1)
 }

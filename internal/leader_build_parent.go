@@ -33,7 +33,8 @@ var ErrBuildPassed = errors.New("the committed chain passed the parent of this b
 //   - a block beside the parent was committed between the leader gate and the
 //     miner's trigger, which each read the committed head;
 //   - a block queued with authority, or fetched for a late proposal, is imported
-//     after its sibling was committed.
+//     after its sibling was committed, and its view isn't below the sibling's or
+//     isn't known (lateProposal).
 //
 // The comparison of committed heads that the line asks for tells these from a fork.
 var metricForkedFromApplied = prometheus.GetOrCreateCounter("chain_forked_from_applied_total", false)
@@ -117,13 +118,37 @@ func (bc *BlockChain) ImportBuildParent(parent block.IBlock, base rawdb.Committe
 	return err
 }
 
+// lateProposal reports whether the block that is imported at height n was proposed
+// in a lower view than the committed block there. n is at or below the committed head.
+func (bc *BlockChain) lateProposal(tx kv.Tx, n uint64) bool {
+	h, ok := bc.importing.(*block.Header)
+	if !ok || h == nil {
+		return false
+	}
+	hash, err := rawdb.ReadCanonicalHash(tx, n)
+	if err != nil {
+		return false
+	}
+	committed := rawdb.ReadHeader(tx, hash, n)
+	if committed == nil {
+		return false
+	}
+	own, ok := deferredHeaderView(h.Extra)
+	view, known := deferredHeaderView(committed.Extra)
+	return ok && known && own < view
+}
+
 // refuseCommittedRevert is the end of a branch switch that would revert a
 // committed block, with the fields of the ERROR line. A leader build that the
-// committed chain passed ends quietly; anything that comes from consensus gives
-// the alarm.
-func (bc *BlockChain) refuseCommittedRevert(tx kv.Tx, refused error, fields ...interface{}) error {
+// committed chain passed ends quietly, and a late proposal gives a warning;
+// anything else that comes from consensus gives the alarm.
+func (bc *BlockChain) refuseCommittedRevert(tx kv.Tx, n uint64, refused error, fields ...interface{}) error {
 	if bc.leaderBuild.passed(tx) {
 		return ErrBuildPassed
+	}
+	if bc.lateProposal(tx, n) {
+		log.Warn("refusing a proposal that is older than the committed block at its height", fields...)
+		return refused
 	}
 	metricForkedFromApplied.Inc()
 	// Loud, not silent. When this fires for a CONSENSUS-authorized switch, the

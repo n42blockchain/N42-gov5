@@ -106,7 +106,8 @@ type p1Builder struct {
 	omitQC map[uint64]bool
 	// older, when set, is the header whose commit QC the next headers carry
 	// instead of their parent's.
-	older *block.Header
+	older   *block.Header
+	skipped uint64 // views without a block before the next child
 }
 
 func (p *p1Builder) commitQC(view uint64, blockHash types.Hash, signers ...int) *hotstuff.QuorumCertificate {
@@ -144,7 +145,7 @@ func (p *p1Builder) child(parent *block.Header, carried rawdb.ExecutedResult, tx
 		}
 		pv = v
 	}
-	view := pv + 1
+	view := pv + 1 + p.skipped
 	n := parent.Number.Uint64() + 1
 	leader := int(view % uint64(len(p.sks)))
 	coinbase := types.HexToAddress(p.cfg.HotStuff.Validators[leader].Address)

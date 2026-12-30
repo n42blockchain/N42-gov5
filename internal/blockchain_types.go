@@ -215,7 +215,10 @@ type BlockChain struct {
 	// leaderBuild is the build that holds lock now, nil for an import
 	// (leader_build_parent.go). Guarded by lock.
 	leaderBuild *leaderBuild
-	lock        sync.Mutex
+	// importing is the header of the block for which insertChain moves the applied
+	// state now, nil outside of it. Guarded by lock.
+	importing block.IHeader
+	lock      sync.Mutex
 
 	peers map[peer.ID]bool
 

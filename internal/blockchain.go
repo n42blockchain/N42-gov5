@@ -2563,7 +2563,10 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 				return it.index, gerr // before anything is reverted for it
 			}
 			if bn, nerr := requireBlockNumber(blk, "block number unavailable"); nerr == nil {
-				if uerr := bc.unwindForReimport(bn.Uint64(), blk.ParentHash(), true); uerr == nil {
+				bc.importing = blk.Header()
+				uerr := bc.unwindForReimport(bn.Uint64(), blk.ParentHash(), true)
+				bc.importing = nil
+				if uerr == nil {
 					log.Info("authorized sibling switch: applied branch unwound for pruned-ancestor import",
 						"number", bn.Uint64(), "hash", blk.Hash().Hex()[:12])
 					err = nil // parent state restored — fall through to normal processing
@@ -2754,7 +2757,10 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		// so the execution's read snapshot sees the reverted state. No-op on the
 		// plain forward path.
 		tAlign := time.Now()
-		if uerr := bc.unwindForReimport(blockNumber.Uint64(), blk.ParentHash(), authorizedSwitch); uerr != nil {
+		bc.importing = blk.Header()
+		uerr := bc.unwindForReimport(blockNumber.Uint64(), blk.ParentHash(), authorizedSwitch)
+		bc.importing = nil
+		if uerr != nil {
 			if errors.Is(uerr, consensus.ErrUnknownAncestor) || errors.Is(uerr, errRevertUnavailable) {
 				// Either the incoming block's parent is a sibling this node never
 				// applied, or the revert hit a recoverable local QMDB condition
@@ -4293,7 +4299,7 @@ func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, autho
 				if !authorizedSwitch {
 					return refused
 				}
-				return bc.refuseCommittedRevert(tx, refused,
+				return bc.refuseCommittedRevert(tx, n, refused,
 					"incoming", n, "incomingParent", fmt.Sprintf("%x", parentHash[:8]),
 					"committedHeight", h, "committedBlock", fmt.Sprintf("%x", lineage[i][:8]),
 					"appliedHead", appliedNum, "committedHead", committedHead)
