@@ -22,10 +22,11 @@ import (
 )
 
 type metadata struct {
-	Blocks    int    `yaml:"blocks_count"`
-	ForkEpoch uint64 `yaml:"fork_epoch"`
-	ForkBlock *int   `yaml:"fork_block"`
-	BLS       int    `yaml:"bls_setting"`
+	ParentSlot uint64 `yaml:"parent_slot"`
+	Blocks     int    `yaml:"blocks_count"`
+	ForkEpoch  uint64 `yaml:"fork_epoch"`
+	ForkBlock  *int   `yaml:"fork_block"`
+	BLS        int    `yaml:"bls_setting"`
 }
 
 func (c vector) has(name string) bool {
@@ -100,7 +101,7 @@ func (c vector) stateCase() (string, string) {
 				return "not-run", "requires EL rejection"
 			}
 		}
-		err = c.operation(s, m)
+		err = c.operation(s, m, meta.ParentSlot)
 	case "fork":
 		if c.v == clparams.FuluVersion {
 			err = s.UpgradeToFulu()
@@ -146,13 +147,13 @@ func (c vector) stateCase() (string, string) {
 	return "pass", ""
 }
 
-func (c vector) operation(s *state.CachingBeaconState, m *eth2.Impl) error {
+func (c vector) operation(s *state.CachingBeaconState, m *eth2.Impl, parentSlot uint64) error {
 	read := func(file, name string) object { x := c.newObject(name); c.decode(x, c.ssz(file)); return x }
 	switch c.handler {
 	case "attestation":
 		a := solid.NewDynamicListSSZ[*solid.Attestation](1)
 		a.Append(read("attestation", "Attestation").(*solid.Attestation))
-		return m.ProcessAttestations(s, a)
+		return m.ProcessAttestations(s, a, parentSlot)
 	case "attester_slashing":
 		return m.ProcessAttesterSlashing(s, read(c.handler, "AttesterSlashing").(*cltypes.AttesterSlashing))
 	case "proposer_slashing", "bls_to_execution_change", "voluntary_exit", "voluntary_exit_churn":
@@ -166,7 +167,7 @@ func (c vector) operation(s *state.CachingBeaconState, m *eth2.Impl) error {
 		default:
 			body.VoluntaryExits.Append(read("voluntary_exit", "SignedVoluntaryExit").(*cltypes.SignedVoluntaryExit))
 		}
-		sigs, msgs, keys, err := machine.ProcessOperations(m, s, body)
+		sigs, msgs, keys, err := machine.ProcessOperations(m, s, body, parentSlot)
 		if err != nil || len(sigs) == 0 {
 			return err
 		}

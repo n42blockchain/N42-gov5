@@ -29,10 +29,10 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/monitor/shuffling_metrics"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/caches"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/shuffling"
-	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/utils"
@@ -224,6 +224,7 @@ func (b *CachingBeaconState) CommitteeCount(epoch uint64) uint64 {
 func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 	data *solid.AttestationData,
 	inclusionDelay uint64,
+	parentSlot uint64,
 	skipAssert bool,
 ) ([]uint8, error) {
 
@@ -263,7 +264,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			}
 			payloadMatch = true
 		} else {
-			slotIndex := data.Slot % b.BeaconConfig().SlotsPerHistoricalRoot
+			slotIndex := parentSlot % b.BeaconConfig().SlotsPerHistoricalRoot
 			aval := b.GetExecutionPayloadAvailability()
 			payloadAvailable := aval.GetBitAt(int(slotIndex))
 			payloadMatch = (data.CommitteeIndex == 1) == payloadAvailable

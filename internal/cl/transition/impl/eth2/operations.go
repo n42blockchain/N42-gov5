@@ -1098,13 +1098,14 @@ func (I *impl) ProcessBlsToExecutionChange(
 func (I *impl) ProcessAttestations(
 	s abstract.BeaconState,
 	attestations *solid.ListSSZ[*solid.Attestation],
+	parentSlot uint64,
 ) error {
 	attestingIndiciesSet := make([][]uint64, attestations.Len())
 	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 
 	var err error
 	if err := solid.RangeErr[*solid.Attestation](attestations, func(i int, a *solid.Attestation, _ int) error {
-		if attestingIndiciesSet[i], err = I.processAttestation(s, a, baseRewardPerIncrement); err != nil {
+		if attestingIndiciesSet[i], err = I.processAttestation(s, a, baseRewardPerIncrement, parentSlot); err != nil {
 			return err
 		}
 		return nil
@@ -1134,6 +1135,7 @@ func (I *impl) processAttestationPostAltair(
 	s abstract.BeaconState,
 	attestation *solid.Attestation,
 	baseRewardPerIncrement uint64,
+	parentSlot uint64,
 ) ([]uint64, error) {
 	data := attestation.Data
 	currentEpoch := state.Epoch(s)
@@ -1185,6 +1187,7 @@ func (I *impl) processAttestationPostAltair(
 	participationFlagsIndicies, err := s.GetAttestationParticipationFlagIndicies(
 		data,
 		stateSlot-data.Slot,
+		parentSlot,
 		false,
 	)
 	if err != nil {
@@ -1434,6 +1437,7 @@ func (I *impl) processAttestation(
 	s abstract.BeaconState,
 	attestation *solid.Attestation,
 	baseRewardPerIncrement uint64,
+	parentSlot uint64,
 ) ([]uint64, error) {
 	// Prelimary checks.
 	if err := IsAttestationApplicable(s, attestation); err != nil {
@@ -1443,7 +1447,7 @@ func (I *impl) processAttestation(
 	if s.Version() == clparams.Phase0Version {
 		return I.processAttestationPhase0(s, attestation)
 	}
-	return I.processAttestationPostAltair(s, attestation, baseRewardPerIncrement)
+	return I.processAttestationPostAltair(s, attestation, baseRewardPerIncrement, parentSlot)
 }
 
 func verifyAttestations(
