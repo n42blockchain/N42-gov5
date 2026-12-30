@@ -6,12 +6,39 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/raw"
+	"github.com/n42blockchain/N42/internal/cl/ssz"
 )
 
 func (c vector) newObject(name string) object {
 	cfg, v := c.cfg, c.v
 	switch name {
+	case "DepositMessage":
+		return &specContainer{fields: []any{make([]byte, 48), make([]byte, 32), new(uint64)}}
+	case "Eth1Block":
+		// Phase 0 validator.md uses this name for the deposit snapshot.
+		return &specContainer{fields: []any{new(uint64), make([]byte, 32), new(uint64)}}
+	case "ForkData":
+		return &specContainer{fields: []any{make([]byte, 4), make([]byte, 32)}}
+	case "SigningData":
+		return &specContainer{fields: []any{make([]byte, 32), make([]byte, 32)}}
+	case "PowBlock":
+		return &specContainer{fields: []any{make([]byte, 32), make([]byte, 32), make([]byte, 32)}}
+	case "PartialDataColumnGroupID":
+		fields := []any{make([]byte, 32)}
+		if v >= clparams.GloasVersion {
+			fields = append(fields, new(uint64))
+		}
+		return &specContainer{fields: fields}
+	case "NewPayloadRequest":
+		return &specContainer{progressive: v >= clparams.GloasVersion, fields: []any{
+			cltypes.NewEth1Block(v, cfg),
+			solid.NewHashList(cltypes.MaxBlobsCommittmentsPerBlock),
+			make([]byte, 32),
+			cltypes.NewExecutionRequestsWithVersion(cfg, v),
+		}}
+
 	case "AggregateAndProof":
 		return new(cltypes.AggregateAndProof)
 	case "AggregationBits":
@@ -197,4 +224,23 @@ func (c vector) newContribution() *cltypes.Contribution {
 	contribution := new(cltypes.Contribution)
 	contribution.SetAggregationBitsSize(c.cfg.SyncCommitteeAggregationBitsSize())
 	return contribution
+}
+
+// specContainer uses the client codec for spec containers without standalone Go types.
+type specContainer struct {
+	fields      []any
+	progressive bool
+}
+
+func (o *specContainer) DecodeSSZ(data []byte, version int) error {
+	return ssz2.UnmarshalSSZStrict(data, version, o.fields...)
+}
+func (o *specContainer) EncodeSSZ(dst []byte) ([]byte, error) {
+	return ssz2.MarshalSSZ(dst, o.fields...)
+}
+func (o *specContainer) HashSSZ() ([32]byte, error) {
+	if o.progressive {
+		return merkle_tree.ProgressiveContainerRootAll(o.fields...)
+	}
+	return merkle_tree.HashTreeRoot(o.fields...)
 }
