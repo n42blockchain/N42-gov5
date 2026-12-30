@@ -28,6 +28,7 @@ package cl
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -204,8 +205,14 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc)
-	go s.blockSyncLoop(fc, beaconRpc, ethClock)
-	go s.gossipBlockLoop(fc, p2pManager, ethClock, beaconCfg)
+	importer := &blockImporter{store: fc, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
+		return envs, err
+	}}
+	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
+	if ps := p2pManager.Pubsub(); ps != nil {
+		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg)
+	}
 	s.headDriveLoop(fc, beaconCfg) // blocks until ctx done
 }
 
@@ -228,7 +235,7 @@ func (s *Service) forkChoiceTickLoop(fc *forkchoice.ForkChoiceStore) {
 // feeds them into fork choice with full validation. It handles both catchup
 // (anchor → tip) and live following (new slots) by always requesting up to the
 // current clock slot. Blocks arrive from many peers, not a single trusted source.
-func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.BeaconRpcP2P, ethClock eth_clock.EthereumClock) {
+func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockImporter, beaconRpc *rpc.BeaconRpcP2P, ethClock eth_clock.EthereumClock) {
 	nextSlot := fc.AnchorSlot() + 1
 	ticker := time.NewTicker(blockSyncInterval)
 	defer ticker.Stop()
@@ -255,8 +262,12 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.B
 				if len(blocks) == 0 {
 					break
 				}
+				envelopes := rangeEnvelopes(blocks, func() ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+					envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRangeReq(s.ctx, nextSlot, count)
+					return envs, err
+				})
 				next := applyBlockRange(nextSlot, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
-					return fc.OnBlock(s.ctx, blk, true, true, false)
+					return importer.importBlock(s.ctx, blk, envelopes)
 				})
 				if next == nextSlot {
 					break // retry the same range next tick
@@ -283,39 +294,67 @@ func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock
 	return next
 }
 
-// gossipBlockLoop subscribes to the beacon_block gossip topic on the libp2p
-// pubsub and feeds received blocks into fork choice with full validation. This
-// gives sub-slot head latency (a freshly proposed block reaches OnBlock within
-// the slot it was gossiped, vs the ~4s req/resp poll). It is a latency
-// optimization layered on top of blockSyncLoop, which remains the reliable
-// backstop (and covers fork-digest transitions, where the gossip topic name
-// changes — this loop subscribes to the current fork digest only).
-func (s *Service) gossipBlockLoop(fc *forkchoice.ForkChoiceStore, p2pManager clp2p.P2PManager, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig) {
-	ps := p2pManager.Pubsub()
-	if ps == nil {
-		return
+// gossipLoop listens to the beacon_block topic and, from Gloas on, to the
+// execution_payload topic. This gives sub-slot head latency (a freshly proposed
+// block reaches OnBlock within the slot it was gossiped, vs the ~4s req/resp
+// poll) on top of blockSyncLoop, which remains the reliable backstop. Topic names
+// carry the fork digest, so a change of it (a fork, a new blob limit) moves the
+// subscriptions.
+func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importer *blockImporter, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig) {
+	for s.ctx.Err() == nil {
+		epoch := ethClock.GetCurrentEpoch()
+		version := beaconCfg.GetCurrentStateVersion(epoch)
+		digest, err := ethClock.ComputeForkDigest(epoch)
+		if err != nil {
+			log.Warn("Caplin independent fork choice: gossip fork digest failed", "err", err)
+			return
+		}
+		ctx, cancel := context.WithCancel(s.ctx)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			s.gossipTopic(ctx, ps, digest, gossip.TopicNameBeaconBlock, blockValidator(ethClock, beaconCfg, version), func(msg *pubsub.Message) {
+				blk, ok := msg.ValidatorData.(*cltypes.SignedBeaconBlock)
+				if !ok {
+					return
+				}
+				if err := importer.importBlock(ctx, blk, nil); err != nil {
+					log.Trace("Caplin independent fork choice: gossip OnBlock rejected", "slot", blk.Block.Slot, "err", err)
+				}
+			})
+		})
+		if version >= clparams.GloasVersion {
+			wg.Go(func() {
+				// Taken in by the validator: only a payload that fork choice took is passed on.
+				s.gossipTopic(ctx, ps, digest, gossip.TopicNameExecutionPayload, envelopeValidator(envelopes, beaconCfg, version), func(*pubsub.Message) {})
+			})
+		}
+		waitForkChange(ctx, ethClock, digest)
+		cancel()
+		wg.Wait()
 	}
-	forkDigest, err := ethClock.CurrentForkDigest()
-	if err != nil {
-		log.Warn("Caplin independent fork choice: gossip CurrentForkDigest failed", "err", err)
-		return
-	}
-	version, err := ethClock.StateVersionByForkDigest(forkDigest)
-	if err != nil {
-		log.Warn("Caplin independent fork choice: gossip StateVersionByForkDigest failed", "err", err)
-		return
-	}
-	// /eth2/[fork_digest]/beacon_block/ssz_snappy
-	topicName := fmt.Sprintf("/eth2/%x/%s/%s", forkDigest, gossip.TopicNameBeaconBlock, gossip.SSZSnappyCodec)
+}
 
-	// Register a topic validator BEFORE subscribing. Without one, libp2p pubsub
-	// relays every received message to mesh peers before our handler runs —
-	// amplifying spam / invalid blocks to the network even though OnBlock would
-	// reject them locally. The validator does cheap gate-keeping (snappy + SSZ
-	// decode, drop far-future slots) and stashes the decoded block in
-	// ValidatorData so the handler need not decode twice. Full state-transition
-	// and signature checks still run in OnBlock.
-	validator := func(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+// waitForkChange returns when the clock's fork digest is no longer digest.
+func waitForkChange(ctx context.Context, ethClock eth_clock.EthereumClock, digest common.Bytes4) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if now, err := ethClock.CurrentForkDigest(); err == nil && now != digest {
+				return
+			}
+		}
+	}
+}
+
+// blockValidator does cheap gate-keeping (snappy + SSZ decode, drop far-future
+// slots) and stashes the decoded block in ValidatorData so the handler need not
+// decode twice. Full state-transition and signature checks still run in OnBlock.
+func blockValidator(ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion) pubsub.ValidatorEx {
+	return func(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 		decoded, err := utils.DecompressSnappy(msg.Data, true)
 		if err != nil {
 			return pubsub.ValidationReject
@@ -333,6 +372,17 @@ func (s *Service) gossipBlockLoop(fc *forkchoice.ForkChoiceStore, p2pManager clp
 		msg.ValidatorData = blk
 		return pubsub.ValidationAccept
 	}
+}
+
+// gossipTopic listens to one topic of the fork digest until ctx ends.
+func (s *Service) gossipTopic(ctx context.Context, ps *pubsub.PubSub, digest common.Bytes4, name string, validator pubsub.ValidatorEx, handle func(*pubsub.Message)) {
+	// /eth2/[fork_digest]/[name]/ssz_snappy
+	topicName := fmt.Sprintf("/eth2/%x/%s/%s", digest, name, gossip.SSZSnappyCodec)
+
+	// Register a topic validator BEFORE subscribing. Without one, libp2p pubsub
+	// relays every received message to mesh peers before our handler runs —
+	// amplifying spam / invalid messages to the network even though fork choice
+	// would reject them locally.
 	if err := ps.RegisterTopicValidator(topicName, validator); err != nil {
 		log.Warn("Caplin independent fork choice: gossip RegisterTopicValidator failed", "topic", topicName, "err", err)
 		return
@@ -344,32 +394,25 @@ func (s *Service) gossipBlockLoop(fc *forkchoice.ForkChoiceStore, p2pManager clp
 		log.Warn("Caplin independent fork choice: gossip Join failed", "topic", topicName, "err", err)
 		return
 	}
+	defer func() { _ = topic.Close() }()
 	sub, err := topic.Subscribe()
 	if err != nil {
 		log.Warn("Caplin independent fork choice: gossip Subscribe failed", "topic", topicName, "err", err)
 		return
 	}
 	defer sub.Cancel()
-	log.Info("Caplin independent fork choice: subscribed to beacon_block gossip", "topic", topicName)
+	log.Info("Caplin independent fork choice: subscribed to gossip", "topic", topicName)
 
 	for {
-		msg, err := sub.Next(s.ctx)
+		msg, err := sub.Next(ctx)
 		if err != nil {
-			if s.ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			log.Trace("Caplin independent fork choice: gossip Next failed", "err", err)
 			continue
 		}
-		// Only Accept-ed messages reach the subscription, with the decoded block
-		// stashed by the validator above.
-		blk, ok := msg.ValidatorData.(*cltypes.SignedBeaconBlock)
-		if !ok {
-			continue
-		}
-		if err := fc.OnBlock(s.ctx, blk, true, true, false); err != nil {
-			log.Trace("Caplin independent fork choice: gossip OnBlock rejected", "slot", blk.Block.Slot, "err", err)
-		}
+		handle(msg) // only Accept-ed messages reach the subscription
 	}
 }
 
