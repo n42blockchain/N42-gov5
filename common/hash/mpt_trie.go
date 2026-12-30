@@ -34,7 +34,8 @@ func DeriveShaETH(list DerivableList) types.Hash {
 		rlp.Encode(&keybuf, uint(i))
 		valbuf.Reset()
 		list.EncodeIndex(i, &valbuf)
-		t.Update(keybuf.Bytes(), valbuf.Bytes())
+		// The trie keeps each value until Hash, while valbuf is reused.
+		t.Update(keybuf.Bytes(), bytes.Clone(valbuf.Bytes()))
 	}
 	return t.Hash()
 }
