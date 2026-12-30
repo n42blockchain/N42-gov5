@@ -266,6 +266,28 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 		f.highestSeen.Store(block.Block.Slot)
 		f.highestSeenRoot.Store(common.Hash(blockRoot))
 	}
+	// A timely Fulu block must share the pre-import head's shuffling dependency.
+	sameShuffling := true
+	if blockVersion == clparams.FuluVersion && blockEpoch > f.beaconCfg.MinSeedLookahead &&
+		block.Block.Slot == f.Slot() && f.shouldApplyProposerBoost() && f.ProposerBoostRoot() == (common.Hash{}) {
+		dependentSlot := f.computeStartSlotAtEpoch(blockEpoch-f.beaconCfg.MinSeedLookahead) - 1
+		if dependentSlot > finalizedSlot {
+			justified := f.JustifiedCheckpoint()
+			head := f.forkGraph.AnchorRoot()
+			if _, ok := f.forkGraph.GetHeader(justified.Root); ok {
+				cs, err := f.getCheckpointState(justified)
+				if err != nil {
+					return err
+				}
+				head, _, err = f.getHeadLocked(justified, cs, nil)
+				f.headHash = common.Hash{}
+				if err != nil {
+					return err
+				}
+			}
+			sameShuffling = f.Ancestor(head, dependentSlot).Root == f.Ancestor(block.Block.ParentRoot, dependentSlot).Root
+		}
+	}
 	startStateProcess := time.Now()
 
 	// [Modified in Gloas:EIP7732 defer-payload] With deferred payload processing,
@@ -319,7 +341,9 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	f.recordBlockTimeliness(block.Block, common.Hash(blockRoot))
 	// update_proposer_boost_root: conditionally set proposer boost root.
 	// Separated from recordBlockTimeliness per spec: checks timeliness + proposer index.
-	f.updateProposerBoostRoot(block.Block, common.Hash(blockRoot))
+	if sameShuffling {
+		f.updateProposerBoostRoot(block.Block, common.Hash(blockRoot))
+	}
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
 	var appliedEnvelope *cltypes.ExecutionPayloadEnvelope

@@ -224,8 +224,10 @@ func (f *ForkChoiceStore) getHead(auxilliaryState *state.CachingBeaconState) (co
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.getHeadLocked(justifiedCheckpoint, justificationState, auxilliaryState)
+}
 
-	// Retrieve att
+func (f *ForkChoiceStore) getHeadLocked(justifiedCheckpoint solid.Checkpoint, justificationState *checkpointState, auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error) {
 	f.headHash = justifiedCheckpoint.Root
 	blocks := f.getFilteredBlockTree(f.headHash)
 	// Do a simple scan to determine the fork votes.
