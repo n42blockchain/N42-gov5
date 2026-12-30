@@ -1649,10 +1649,8 @@ func (I *impl) ProcessSlots(s abstract.BeaconState, slot uint64) error {
 }
 
 func (I *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *solid.DepositRequest) error {
-	// Set deposit request start index on first deposit request.
-	// [Modified in Gloas:EIP7732] This is only done pre-GLOAS; the GLOAS spec
-	// removed this from process_deposit_request (it's set during the fork upgrade).
-	if s.Version() < clparams.GloasVersion {
+	// Only Electra initializes the legacy deposit index on the first request.
+	if s.Version() < clparams.FuluVersion {
 		if s.GetDepositRequestsStartIndex() == s.BeaconConfig().UnsetDepositRequestsStartIndex {
 			s.SetDepositRequestsStartIndex(depositRequest.Index)
 		}
