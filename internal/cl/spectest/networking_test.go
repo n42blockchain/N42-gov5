@@ -23,9 +23,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/holiman/uint256"
-	"github.com/n42blockchain/N42/internal/cl/transition"
 	"slices"
+
+	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
@@ -34,13 +34,14 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/network/subnets"
+	"github.com/n42blockchain/N42/internal/cl/transition"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 )
 
 // gossipMeta represents the meta.yaml structure for gossip networking tests.
 type gossipMeta struct {
-	Blocks   []struct{ Block string }
+	Blocks   []gossipBlock
 	Topic    string          `yaml:"topic"`
 	Messages []gossipMessage `yaml:"messages"`
 }
@@ -556,6 +557,8 @@ func (c vector) custody() (string, string) {
 
 func (c vector) networking() (string, string) {
 	switch c.handler {
+	case "gossip_beacon_attestation", "gossip_beacon_aggregate_and_proof":
+		return c.attestationGossip()
 	case "get_custody_groups", "compute_columns_for_custody_group":
 		return c.custody()
 	case "gossip_voluntary_exit", "gossip_attester_slashing", "gossip_proposer_slashing", "gossip_sync_committee_contribution_and_proof", "gossip_sync_committee_message", "gossip_bls_to_execution_change":
