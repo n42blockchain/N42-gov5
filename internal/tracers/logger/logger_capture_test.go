@@ -23,6 +23,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/hexutil"
 	common "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
@@ -281,5 +282,16 @@ func TestStructLoggerForkOpcodeName(t *testing.T) {
 		if logs[i].Op != want || l.logs[i].OpName() != want {
 			t.Errorf("step %d RPC %q, JSON %q, want %q", i, logs[i].Op, l.logs[i].OpName(), want)
 		}
+	}
+}
+
+func TestStructLoggerMemoryWords(t *testing.T) {
+	l := NewStructLogger(nil)
+	mem := make([]byte, 64)
+	mem[31], mem[32] = 1, 0xab
+	l.logs = []StructLog{{Memory: mem}}
+	words := *l.formatLogs()[0].Memory
+	if len(words) != 2 || words[0] != hexutil.Encode(mem[:32]) || words[1] != hexutil.Encode(mem[32:]) {
+		t.Fatalf("unexpected memory words: %v", words)
 	}
 }

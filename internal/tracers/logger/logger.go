@@ -488,7 +488,7 @@ func (l *StructLogger) formatLogs() []StructLogRes {
 		if trace.Memory != nil {
 			memory := make([]string, 0, (len(trace.Memory)+31)/32)
 			for i := 0; i+32 <= len(trace.Memory); i += 32 {
-				memory = append(memory, fmt.Sprintf("%x", trace.Memory[i:i+32]))
+				memory = append(memory, hexutil.Encode(trace.Memory[i:i+32]))
 			}
 			formatted[index].Memory = &memory
 		}
