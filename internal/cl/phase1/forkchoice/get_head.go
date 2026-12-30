@@ -303,19 +303,22 @@ func (f *ForkChoiceStore) getFilterBlockTree(blockRoot common.Hash, blocks map[c
 	if !has {
 		return false
 	}
-	children := f.children(blockRoot)
-	// If there are children iterate down recursively and see which branches are viable.
-	if len(children) > 0 {
-		isAnyViable := false
-		for _, child := range children {
-			if f.getFilterBlockTree(child, blocks, currentEpoch) {
-				isAnyViable = true
-			}
+	// Invalid execution branches are absent, not non-viable children of a valid leaf.
+	hasChild, viable := false, false
+	for _, child := range f.children(blockRoot) {
+		if f.forkGraph.IsInvalidExecution(child) {
+			continue
 		}
-		if isAnyViable {
+		hasChild = true
+		if f.getFilterBlockTree(child, blocks, currentEpoch) {
+			viable = true
+		}
+	}
+	if hasChild {
+		if viable {
 			blocks[blockRoot] = header
 		}
-		return isAnyViable
+		return viable
 	}
 	if !f.isViableLeaf(blockRoot, header, currentEpoch) {
 		return false

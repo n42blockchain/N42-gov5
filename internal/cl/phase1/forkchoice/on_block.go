@@ -138,6 +138,9 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	if err != nil {
 		return err
 	}
+	if blockVersion < clparams.GloasVersion && (f.forkGraph.IsInvalidExecution(blockRoot) || f.forkGraph.IsInvalidExecution(block.Block.ParentRoot)) {
+		return errors.New("invalid execution branch")
+	}
 	// Check that block is later than the finalized epoch slot (optimization to reduce calls to get_ancestor)
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
@@ -265,6 +268,12 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusInvalidated:
 				log.Warn("OnBlock: block is invalid", "block", common.Hash(blockRoot), "err", err)
 				f.forkGraph.MarkHeaderAsInvalid(blockRoot)
+				var invalid *execution_client.InvalidPayload
+				if errors.As(err, &invalid) {
+					if err := f.invalidateOptimisticBranch(block.Block, invalid.LatestValidHash); err != nil {
+						return err
+					}
+				}
 				// remove from optimistic candidate
 				if err := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); err != nil {
 					return fmt.Errorf("failed to remove block from optimistic store: %v", err)
@@ -556,6 +565,46 @@ func (f *ForkChoiceStore) isDataAvailable(ctx context.Context, slot uint64, bloc
 		if err := f.blobStorage.WriteBlobSidecars(ctx, blockRoot, sidecars); err != nil {
 			return fmt.Errorf("failed to write blob sidecars: %v", err)
 		}
+	}
+	return nil
+}
+
+// invalidateOptimisticBranch only cuts an optimistic chain if it connects to
+// the engine's latest valid execution hash. The caller holds f.mu.
+func (f *ForkChoiceStore) invalidateOptimisticBranch(block *cltypes.BeaconBlock, latest common.Hash) error {
+	if latest == (common.Hash{}) {
+		return nil
+	}
+	root := block.ParentRoot
+	parentHash := block.Body.ExecutionPayload.ParentHash
+	var first common.Hash
+	var firstBlock *cltypes.BeaconBlock
+	finalizedSlot := f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch)
+	justified := f.JustifiedCheckpoint().Root
+	for parentHash != latest {
+		if root == justified || !f.optimisticStore.IsOptimistic(root) || f.verifiedExecutionPayload.Contains(root) {
+			return nil
+		}
+		parent, ok := f.forkGraph.GetBlock(root)
+		if !ok || parent.Block.Slot <= finalizedSlot || parent.Block.Body.ExecutionPayload == nil || parent.Block.Body.ExecutionPayload.BlockHash != parentHash {
+			return nil
+		}
+		first, firstBlock = root, parent.Block
+		parentHash = firstBlock.Body.ExecutionPayload.ParentHash
+		root = firstBlock.ParentRoot
+	}
+	if firstBlock == nil {
+		return nil
+	}
+	if err := f.optimisticStore.InvalidateBlock(first, firstBlock); err != nil {
+		return err
+	}
+	pending := []common.Hash{first}
+	for len(pending) > 0 {
+		root := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		pending = append(pending, f.children(root)...)
+		f.forkGraph.MarkHeaderAsInvalid(root)
 	}
 	return nil
 }

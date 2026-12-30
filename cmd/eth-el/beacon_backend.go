@@ -283,7 +283,11 @@ func (b *ethELBackend) ExecutePayload(
 	if err != nil {
 		return execution_client.PayloadStatusNotValidated, err
 	}
-	return mapPayloadStatus(status), nil
+	verdict := mapPayloadStatus(status)
+	if verdict == execution_client.PayloadStatusInvalidated && status.LatestValidHash != nil {
+		return verdict, &execution_client.InvalidPayload{LatestValidHash: depcommon.Hash(*status.LatestValidHash)}
+	}
+	return verdict, nil
 }
 
 // UpdateForkchoice — Phase 7.1.1.b head update + Phase 7.4 producer

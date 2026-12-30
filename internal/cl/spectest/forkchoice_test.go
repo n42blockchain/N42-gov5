@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
+	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"path/filepath"
 
 	"github.com/spf13/afero"
@@ -61,7 +63,36 @@ func (v *ptcVotes) matches(fc *forkchoice.ForkChoiceStore, cfg *clparams.BeaconC
 	return true
 }
 
+type fixtureEngine struct {
+	execution_client.ExecutionEngine
+	pending *step
+}
+
+func (e *fixtureEngine) NewPayload(_ context.Context, payload *cltypes.Eth1Block, _ *common.Hash, _ []common.Hash, _ []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+	x := e.pending
+	if x == nil || common.HexToHash(x.BlockHash) != payload.BlockHash {
+		panic("unexpected payload hash")
+	}
+	e.pending = nil
+	switch x.PayloadStatus.Status {
+	case "VALID":
+		return execution_client.PayloadStatusValidated, nil
+	case "SYNCING":
+		return execution_client.PayloadStatusNotValidated, nil
+	case "INVALID":
+		return execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayload{LatestValidHash: common.HexToHash(x.PayloadStatus.LatestValidHash)}
+	default:
+		panic("unknown payload status")
+	}
+}
+
 type step struct {
+	BlockHash     string `yaml:"block_hash"`
+	PayloadStatus *struct {
+		Status          string
+		LatestValidHash string `yaml:"latest_valid_hash"`
+		ValidationError string `yaml:"validation_error"`
+	} `yaml:"payload_status"`
 	Envelope           string `yaml:"execution_payload"`
 	Message            string `yaml:"payload_attestation_message"`
 	Tick               *uint64
@@ -119,12 +150,22 @@ func (c vector) forkChoice() (string, string) {
 	events := beaconevents.NewEventEmitter()
 	data := synced_data.NewSyncedDataManager(c.cfg, true)
 	graph := fork_graph.NewForkGraphDisk(s, data, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, events)
-	fc := must(forkchoice.NewForkChoiceStore(clock, s, nil, pool.NewOperationsPool(c.cfg), graph, events, data, blob_storage.NoopBlobStore{}, public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil))
+	var engine execution_client.ExecutionEngine
+	var fixture fixtureEngine
+	if c.runner == "sync" {
+		engine = &fixture
+	}
+	fc := must(forkchoice.NewForkChoiceStore(clock, s, engine, pool.NewOperationsPool(c.cfg), graph, events, data, blob_storage.NoopBlobStore{}, public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil))
 	fc.SetSynced(true)
 	proposerUnchecked := false
 	for i, x := range steps {
 		var err error
 		switch {
+		case x.PayloadStatus != nil:
+			if engine == nil || fixture.pending != nil || x.BlockHash == "" {
+				return "fail", "unpaired engine response"
+			}
+			fixture.pending = &x
 		case x.Tick != nil:
 			if *x.Tick < s.GenesisTime() {
 				return "fail", "tick before genesis"
@@ -180,7 +221,10 @@ func (c vector) forkChoice() (string, string) {
 				err = c.checkColumns(b.Block, x.Columns)
 			}
 			if err == nil {
-				err = fc.OnBlock(context.Background(), b, c.v >= clparams.GloasVersion, true, false)
+				err = fc.OnBlock(context.Background(), b, engine != nil || c.v >= clparams.GloasVersion, true, false)
+				if fixture.pending != nil {
+					return "fail", fmt.Sprintf("engine not called at step %d: %v", i, err)
+				}
 			}
 			if err == nil && (x.Valid == nil || *x.Valid) {
 				// A valid block step also delivers its votes and slashings to the store.
@@ -217,6 +261,9 @@ func (c vector) forkChoice() (string, string) {
 		if (err == nil) != (x.Valid == nil || *x.Valid) {
 			return "fail", fmt.Sprintf("validity at step %d: %v", i, err)
 		}
+	}
+	if fixture.pending != nil {
+		return "fail", "unused engine response"
 	}
 	if proposerUnchecked {
 		return "not-run", "get_proposer_head unchecked (follower only), all other steps passed"

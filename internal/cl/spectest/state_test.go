@@ -78,7 +78,7 @@ func (c vector) stateCase() (string, string) {
 		}
 	}
 	cfg.InitializeForkSchedule()
-	if c.runner == "fork_choice" {
+	if c.runner == "fork_choice" || c.runner == "sync" {
 		return c.forkChoice()
 	}
 	s := state.New(cfg)

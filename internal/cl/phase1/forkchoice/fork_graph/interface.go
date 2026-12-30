@@ -21,9 +21,9 @@ package fork_graph
 import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 )
 
 /*
@@ -46,6 +46,7 @@ type ForkGraph interface {
 	GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Checkpoint, bool)
 	GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
+	IsInvalidExecution(blockRoot common.Hash) bool
 	AnchorSlot() uint64
 	AnchorRoot() common.Hash
 	Prune(uint64) error

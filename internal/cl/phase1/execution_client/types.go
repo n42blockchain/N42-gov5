@@ -18,7 +18,15 @@
 
 package execution_client
 
-import "github.com/n42blockchain/N42/internal/cl/depshim/engineapi/engine_types"
+import (
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/engineapi/engine_types"
+)
+
+// InvalidPayload carries the execution engine's last valid ancestor on INVALID.
+type InvalidPayload struct{ LatestValidHash common.Hash }
+
+func (e *InvalidPayload) Error() string { return "invalid execution payload" }
 
 type PayloadStatus int
 

@@ -34,10 +34,10 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/lightclient_utils"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/transition"
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -92,10 +92,11 @@ func convertHashSliceToHashList(in [][32]byte) solid.HashVectorSSZ {
 // each edge is the path described as (prevBlockRoot, currBlockRoot). if we want to go forward we use blocks.
 type forkGraphDisk struct {
 	// Alternate beacon states
-	fs        afero.Fs
-	blocks    sync.Map // set of blocks (block root -> block)
-	headers   sync.Map // set of headers
-	badBlocks sync.Map // blocks that are invalid and that leads to automatic fail of extension.
+	fs               afero.Fs
+	blocks           sync.Map // set of blocks (block root -> block)
+	headers          sync.Map // set of headers
+	invalidExecution sync.Map
+	badBlocks        sync.Map // blocks that are invalid and that leads to automatic fail of extension.
 
 	// current state data — dual-protected. AddChainSegment is the sole writer
 	// and runs under the outer forkchoice f.mu, so reads taken under f.mu are
@@ -581,7 +582,12 @@ func (f *forkGraphDisk) GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Che
 }
 
 func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
-	f.badBlocks.Store(blockRoot, struct{}{})
+	f.invalidExecution.Store(blockRoot, struct{}{})
+}
+
+func (f *forkGraphDisk) IsInvalidExecution(root common.Hash) bool {
+	_, bad := f.invalidExecution.Load(root)
+	return bad
 }
 
 func (f *forkGraphDisk) hasBeaconState(blockRoot common.Hash) bool {
@@ -615,6 +621,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 
 	f.lowestAvailableBlock.Store(pruneSlot + 1)
 	for _, root := range oldRoots {
+		f.invalidExecution.Delete(root)
 		f.badBlocks.Delete(root)
 		f.blocks.Delete(root)
 		f.lightclientBootstraps.Delete(root)
