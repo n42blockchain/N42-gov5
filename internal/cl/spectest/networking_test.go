@@ -255,8 +255,8 @@ func validateGossipSyncContribution(
 }
 
 func gossipSlotIsCurrent(beaconState *state.CachingBeaconState, slot uint64, currentTimeMS uint64) bool {
-	currentSlot, ok := gossipCurrentSlot(beaconState, currentTimeMS)
-	return ok && slot == currentSlot
+	latest, ok := gossipCurrentSlot(beaconState, currentTimeMS+500)
+	return ok && slot <= latest && currentTimeMS <= (beaconState.GenesisTime()+(slot+1)*beaconState.BeaconConfig().SecondsPerSlot)*1000+500
 }
 
 func gossipCurrentSlot(beaconState *state.CachingBeaconState, currentTimeMS uint64) (uint64, bool) {
@@ -557,6 +557,8 @@ func (c vector) custody() (string, string) {
 
 func (c vector) networking() (string, string) {
 	switch c.handler {
+	case "gossip_execution_payload_bid", "gossip_execution_payload_envelope", "gossip_proposer_preferences", "gossip_payload_attestation_message":
+		return c.payloadGossip()
 	case "gossip_beacon_attestation", "gossip_beacon_aggregate_and_proof":
 		return c.attestationGossip()
 	case "get_custody_groups", "compute_columns_for_custody_group":

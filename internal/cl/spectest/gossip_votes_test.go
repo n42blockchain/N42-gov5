@@ -32,17 +32,26 @@ type gossipNode struct {
 	post  *state.CachingBeaconState
 }
 type gossipChain struct {
-	nodes     map[common.Hash]gossipNode
-	finalized solid.Checkpoint
-	head      *state.CachingBeaconState
+	gloasEpoch uint64
+	payloads   map[common.Hash]*cltypes.ExecutionPayloadEnvelope
+	nodes      map[common.Hash]gossipNode
+	finalized  solid.Checkpoint
+	head       *state.CachingBeaconState
 }
 
 func (c vector) gossipChain(meta gossipMeta) *gossipChain {
-	cfg := c.configure()
+	base := *c.configure()
+	// The anchor already uses the suite fork. Config overrides apply to gossip
+	// eligibility, not a second state upgrade while importing fixture blocks.
+	gloas := base.GloasForkEpoch
+	if c.v == clparams.GloasVersion {
+		base.GloasForkEpoch = 0
+	}
+	cfg := &base
 	cfg.InitializeForkSchedule()
 	s := state.New(cfg)
 	c.decode(s, c.ssz("state"))
-	g := &gossipChain{nodes: make(map[common.Hash]gossipNode), head: s}
+	g := &gossipChain{gloasEpoch: gloas, payloads: make(map[common.Hash]*cltypes.ExecutionPayloadEnvelope), nodes: make(map[common.Hash]gossipNode), head: s}
 	for i, entry := range meta.Blocks {
 		signed := cltypes.NewSignedBeaconBlock(cfg, c.v)
 		c.decode(signed, c.ssz(entry.Block))
@@ -63,6 +72,11 @@ func (c vector) gossipChain(meta gossipMeta) *gossipChain {
 			if n.post.Slot() > g.head.Slot() {
 				g.head = n.post
 			}
+		}
+		if entry.Payload != "" {
+			env := c.newObject("SignedExecutionPayloadEnvelope").(*cltypes.SignedExecutionPayloadEnvelope)
+			c.decode(env, c.ssz(entry.Payload))
+			g.payloads[root] = env.Message
 		}
 		g.nodes[root] = n
 	}
