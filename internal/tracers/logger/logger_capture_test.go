@@ -250,3 +250,19 @@ func TestStructLoggerFaultStep(t *testing.T) {
 		t.Fatalf("unexpected fault entries: %+v", logs)
 	}
 }
+
+func TestStructLoggerExceptionalCost(t *testing.T) {
+	l := NewStructLogger(nil)
+	l.env = newLoggerEVM(t)
+	scope := newLoggerScope(t, common.Address{}, nil, nil)
+	l.CaptureState(0, vm.ADD, 1, 3, scope, nil, 1, vm.ErrOutOfGas)
+	l.CaptureState(1, vm.JUMP, 100, 8, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.JUMP, 100, 8, scope, 1, vm.ErrInvalidJump)
+	l.CaptureState(2, vm.REVERT, 100, 6, scope, nil, 1, nil)
+	l.CaptureFault(2, vm.REVERT, 100, 6, scope, 1, vm.ErrExecutionReverted)
+	for i, want := range []uint64{0, 0, 6} {
+		if got := l.StructLogs()[i].GasCost; got != want {
+			t.Errorf("step %d cost %d, want %d", i, got, want)
+		}
+	}
+}
