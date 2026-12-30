@@ -94,6 +94,10 @@ type structLogMarshaling struct {
 
 // OpName formats the operand name in a human-readable format.
 func (s *StructLog) OpName() string {
+	// An opcode known to a later fork can still be undefined at this block.
+	if _, invalid := s.Err.(*vm.ErrInvalidOpCode); invalid && s.Op != vm.INVALID {
+		return fmt.Sprintf("opcode 0x%x not defined", byte(s.Op))
+	}
 	return s.Op.String()
 }
 
@@ -463,7 +467,7 @@ func (l *StructLogger) formatLogs() []StructLogRes {
 	for index, trace := range logs {
 		formatted[index] = StructLogRes{
 			Pc:            trace.Pc,
-			Op:            trace.Op.String(),
+			Op:            trace.OpName(),
 			Gas:           trace.Gas,
 			GasCost:       trace.GasCost,
 			Depth:         trace.Depth,
