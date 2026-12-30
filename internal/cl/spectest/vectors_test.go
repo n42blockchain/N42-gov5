@@ -181,7 +181,12 @@ func (c vector) run() (status, reason string) {
 		if !bytes.Equal(data, must(x.EncodeSSZ(nil))) {
 			return "fail", "SSZ round trip"
 		}
-		root := must(x.HashSSZ())
+		var root [32]byte
+		if progressive, ok := x.(interface{ HashSSZProgressive() ([32]byte, error) }); ok && c.v >= clparams.GloasVersion {
+			root = must(progressive.HashSSZProgressive())
+		} else {
+			root = must(x.HashSSZ())
+		}
 		if c.runner == "ssz_static" {
 			var want struct{ Root string }
 			c.yaml("roots", &want)

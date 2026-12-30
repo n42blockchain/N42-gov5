@@ -47,7 +47,7 @@ func TestParticipationBitListCopyTo(t *testing.T) {
 	require := require.New(t)
 
 	source := solid.NewParticipationBitList(5, 10)
-	target := solid.NewParticipationBitList(0, 0)
+	target := solid.NewParticipationBitList(0, 10)
 
 	source.CopyTo(target)
 

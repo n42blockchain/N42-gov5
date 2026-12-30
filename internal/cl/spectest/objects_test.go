@@ -3,6 +3,7 @@
 package spectest
 
 import (
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/raw"
@@ -40,7 +41,18 @@ func (c vector) newObject(name string) object {
 	case "BeaconState":
 		return raw.New(cfg)
 	case "BlobKZGCommitments":
+		if v >= clparams.GloasVersion {
+			return solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+		}
 		return solid.NewStaticListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+	case "BuilderDepositRequest":
+		return new(solid.BuilderDepositRequest)
+	case "BuilderDepositRequests":
+		return cltypes.NewExecutionRequestsWithVersion(cfg, v).BuilderDeposits
+	case "BuilderExitRequest":
+		return new(solid.BuilderExitRequest)
+	case "BuilderExitRequests":
+		return cltypes.NewExecutionRequestsWithVersion(cfg, v).BuilderExits
 	case "Builder":
 		return new(cltypes.Builder)
 	case "BuilderPendingPayment":
@@ -58,7 +70,7 @@ func (c vector) newObject(name string) object {
 	case "ConsolidationRequest":
 		return new(solid.ConsolidationRequest)
 	case "ConsolidationRequests":
-		return cltypes.NewExecutionRequests(cfg).Consolidations
+		return cltypes.NewExecutionRequestsWithVersion(cfg, v).Consolidations
 	case "ContributionAndProof":
 		return new(cltypes.ContributionAndProof)
 	case "DataColumnSidecar":
@@ -84,7 +96,7 @@ func (c vector) newObject(name string) object {
 	case "ExecutionPayloadHeader":
 		return cltypes.NewEth1Header(v)
 	case "ExecutionRequests":
-		return cltypes.NewExecutionRequests(cfg)
+		return cltypes.NewExecutionRequestsWithVersion(cfg, v)
 	case "Fork":
 		return new(cltypes.Fork)
 	case "HistoricalSummary":
@@ -92,7 +104,7 @@ func (c vector) newObject(name string) object {
 	case "IndexedAttestation":
 		return cltypes.NewIndexedAttestationWithConfig(v, cfg)
 	case "IndexedPayloadAttestation":
-		return cltypes.NewIndexedPayloadAttestation()
+		return cltypes.NewIndexedPayloadAttestation(cfg)
 	case "LightClientBootstrap":
 		return cltypes.NewLightClientBootstrap(v, cfg)
 	case "LightClientFinalityUpdate":
@@ -108,7 +120,7 @@ func (c vector) newObject(name string) object {
 	case "PartialDataColumnHeader":
 		return new(cltypes.PartialDataColumnHeader)
 	case "PartialDataColumnPartsMetadata":
-		return new(cltypes.PartialDataColumnPartsMetadata)
+		return cltypes.NewPartialDataColumnPartsMetadata(v)
 	case "PartialDataColumnSidecar":
 		return new(cltypes.PartialDataColumnSidecar)
 	case "PayloadAttestation":
@@ -174,9 +186,9 @@ func (c vector) newObject(name string) object {
 	case "WithdrawalRequest":
 		return new(solid.WithdrawalRequest)
 	case "WithdrawalRequests":
-		return cltypes.NewExecutionRequests(cfg).Withdrawals
+		return cltypes.NewExecutionRequestsWithVersion(cfg, v).Withdrawals
 	case "Withdrawals":
-		return solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+		return cltypes.NewExecutionPayloadWithdrawals(v, cfg)
 	}
 	return nil
 }

@@ -63,6 +63,20 @@ type Eth1Block struct {
 	beaconCfg *clparams.BeaconChainConfig
 }
 
+func NewExecutionPayloadTransactions(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.TransactionsSSZ {
+	if version >= clparams.GloasVersion {
+		return solid.NewProgressiveTransactionsSSZWithLimit(cfg.MaxTransactionsPerPayload)
+	}
+	return solid.NewTransactionsSSZWithLimits(cfg.MaxTransactionsPerPayload, cfg.MaxBytesPerTransaction)
+}
+
+func NewExecutionPayloadWithdrawals(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*Withdrawal] {
+	if version >= clparams.GloasVersion {
+		return solid.NewStaticProgressiveListSSZ[*Withdrawal](limitToInt(cfg.MaxWithdrawalsPerPayload), 44)
+	}
+	return solid.NewStaticListSSZ[*Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+}
+
 // NewEth1Block creates a new Eth1Block.
 func NewEth1Block(version clparams.StateVersion, beaconCfg *clparams.BeaconChainConfig) *Eth1Block {
 	b := &Eth1Block{
@@ -116,12 +130,8 @@ func NewEth1BlockFromExecutionHeader(header *Eth1Header, version clparams.StateV
 
 // NewEth1BlockFromHeaderAndBody with given header/body.
 func NewEth1BlockFromHeaderAndBody(header *types.Header, body *types.RawBody, beaconCfg *clparams.BeaconChainConfig) *Eth1Block {
-	baseFeeBytes := header.BaseFee.Bytes()
-	for i, j := 0, len(baseFeeBytes)-1; i < j; i, j = i+1, j-1 {
-		baseFeeBytes[i], baseFeeBytes[j] = baseFeeBytes[j], baseFeeBytes[i]
-	}
 	var baseFee32 [32]byte
-	copy(baseFee32[:], baseFeeBytes)
+	_, _ = header.BaseFee.MarshalSSZAppend(baseFee32[:0])
 
 	extra := solid.NewExtraData()
 	extra.SetBytes(header.Extra)
@@ -144,22 +154,18 @@ func NewEth1BlockFromHeaderAndBody(header *types.Header, body *types.RawBody, be
 		beaconCfg:     beaconCfg,
 	}
 
-	if header.BlobGasUsed != nil && header.ExcessBlobGas != nil {
+	switch {
+	case header.BlobGasUsed != nil && header.ExcessBlobGas != nil:
 		block.BlobGasUsed = *header.BlobGasUsed
 		block.ExcessBlobGas = *header.ExcessBlobGas
 		block.version = clparams.DenebVersion
-	} else if header.WithdrawalsHash != nil {
+	case header.WithdrawalsHash != nil:
 		block.version = clparams.CapellaVersion
-	} else {
+	default:
 		block.version = clparams.BellatrixVersion
 	}
 
 	if header.SlotNumber != nil {
-		// BlockAccessList is initialized empty here because types.RawBody does not
-		// carry the block access list bytes (only types.RawBlock does). In production,
-		// GLOAS execution payloads arrive via the Engine API and are populated through
-		// SSZ decoding, not this constructor. This function is currently only called
-		// from test code.
 		block.BlockAccessList = solid.NewByteListSSZ(beaconCfg.MaxBytesPerTransaction)
 		block.SlotNumber = *header.SlotNumber
 		block.version = clparams.GloasVersion
@@ -278,7 +284,8 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 		BlockAccessList *solid.ByteListSSZ          `json:"block_access_list"`
 		SlotNumber      uint64                      `json:"slot_number,string"`
 	}
-	aux.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](int(b.beaconCfg.MaxWithdrawalsPerPayload), 44)
+	aux.Transactions = NewExecutionPayloadTransactions(b.version, b.beaconCfg)
+	aux.Withdrawals = NewExecutionPayloadWithdrawals(b.version, b.beaconCfg)
 	if b.version >= clparams.GloasVersion {
 		aux.BlockAccessList = solid.NewByteListSSZ(b.beaconCfg.MaxBytesPerTransaction)
 	}
@@ -408,12 +415,33 @@ func (b *Eth1Block) EncodingSizeSSZ() (size int) {
 
 // DecodeSSZ decodes the block in SSZ format.
 func (b *Eth1Block) DecodeSSZ(buf []byte, version int) error {
+	return b.decodeSSZ(buf, version, NewExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), false)
+}
+
+func (b *Eth1Block) DecodeSSZStrict(buf []byte, version int) error {
+	return b.decodeSSZ(buf, version, NewExecutionPayloadTransactions(clparams.StateVersion(version), b.beaconCfg), true)
+}
+
+// DecodeSSZWithTransactionLimits uses the given count and per-transaction byte
+// limits without the consensus transport limit on the total transaction list size.
+func (b *Eth1Block) DecodeSSZWithTransactionLimits(buf []byte, version int, maxTransactionsPerPayload, maxBytesPerTransaction uint64) error {
+	return b.decodeSSZ(buf, version, solid.NewTransactionsSSZWithLimits(maxTransactionsPerPayload, maxBytesPerTransaction), false)
+}
+
+func (b *Eth1Block) DecodeSSZStrictWithTransactionLimits(buf []byte, version int, maxTransactionsPerPayload, maxBytesPerTransaction uint64) error {
+	return b.decodeSSZ(buf, version, solid.NewTransactionsSSZWithLimits(maxTransactionsPerPayload, maxBytesPerTransaction), true)
+}
+
+func (b *Eth1Block) decodeSSZ(buf []byte, version int, transactions *solid.TransactionsSSZ, strict bool) error {
 	b.Extra = solid.NewExtraData()
-	b.Transactions = &solid.TransactionsSSZ{}
-	b.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](int(b.beaconCfg.MaxWithdrawalsPerPayload), 44)
+	b.Transactions = transactions
+	b.Withdrawals = NewExecutionPayloadWithdrawals(clparams.StateVersion(version), b.beaconCfg)
 	b.version = clparams.StateVersion(version)
 	if b.version >= clparams.GloasVersion {
 		b.BlockAccessList = solid.NewByteListSSZ(b.beaconCfg.MaxBytesPerTransaction)
+	}
+	if strict {
+		return ssz2.UnmarshalSSZStrict(buf, version, b.getSchema()...)
 	}
 	return ssz2.UnmarshalSSZ(buf, version, b.getSchema()...)
 }
@@ -427,7 +455,46 @@ func (b *Eth1Block) EncodeSSZ(dst []byte) ([]byte, error) {
 // HashSSZ calculates the SSZ hash of the Eth1Block's payload header.
 func (b *Eth1Block) HashSSZ() ([32]byte, error) {
 	b.ensureSSZFields()
+	if b.version >= clparams.GloasVersion {
+		return b.hashSSZGloas()
+	}
 	return merkle_tree.HashTreeRoot(b.getSchema()...)
+}
+
+func (b *Eth1Block) hashSSZGloas() ([32]byte, error) {
+	transactionsRoot, err := b.Transactions.HashSSZProgressive()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	withdrawalsRoot, err := b.Withdrawals.HashSSZProgressive(nil)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	blockAccessListRoot, err := b.BlockAccessList.HashSSZProgressive()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.ProgressiveContainerRootAll(
+		b.ParentHash[:],
+		b.FeeRecipient[:],
+		b.StateRoot[:],
+		b.ReceiptsRoot[:],
+		b.LogsBloom[:],
+		b.PrevRandao[:],
+		b.BlockNumber,
+		b.GasLimit,
+		b.GasUsed,
+		b.Time,
+		b.Extra,
+		b.BaseFeePerGas[:],
+		b.BlockHash[:],
+		transactionsRoot[:],
+		withdrawalsRoot[:],
+		b.BlobGasUsed,
+		b.ExcessBlobGas,
+		blockAccessListRoot[:],
+		b.SlotNumber,
+	)
 }
 
 // ensureSSZFields lazily initializes nil slice/list fields that getSchema()
@@ -445,8 +512,10 @@ func (b *Eth1Block) ensureSSZFields() {
 }
 
 func (b *Eth1Block) getSchema() []any {
-	s := []any{b.ParentHash[:], b.FeeRecipient[:], b.StateRoot[:], b.ReceiptsRoot[:], b.LogsBloom[:],
-		b.PrevRandao[:], &b.BlockNumber, &b.GasLimit, &b.GasUsed, &b.Time, b.Extra, b.BaseFeePerGas[:], b.BlockHash[:], b.Transactions}
+	s := []any{
+		b.ParentHash[:], b.FeeRecipient[:], b.StateRoot[:], b.ReceiptsRoot[:], b.LogsBloom[:],
+		b.PrevRandao[:], &b.BlockNumber, &b.GasLimit, &b.GasUsed, &b.Time, b.Extra, b.BaseFeePerGas[:], b.BlockHash[:], b.Transactions,
+	}
 	if b.version >= clparams.CapellaVersion {
 		s = append(s, b.Withdrawals)
 	}

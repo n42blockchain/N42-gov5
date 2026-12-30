@@ -19,9 +19,13 @@
 package cltypes
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
 	ssz2 "github.com/n42blockchain/N42/internal/cl/ssz"
@@ -37,6 +41,47 @@ type AggregateAndProof struct {
 	AggregatorIndex uint64             `json:"aggregator_index,string"`
 	Aggregate       *solid.Attestation `json:"aggregate"`
 	SelectionProof  common.Bytes96     `json:"selection_proof"`
+	version         clparams.StateVersion
+}
+
+func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
+	a.version = version
+	if a.Aggregate != nil {
+		a.Aggregate.SetVersion(version)
+	}
+}
+
+func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
+	decoded := struct {
+		AggregatorIndex uint64         `json:"aggregator_index,string"`
+		SelectionProof  common.Bytes96 `json:"selection_proof"`
+	}{AggregatorIndex: a.AggregatorIndex, SelectionProof: a.SelectionProof}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	fields := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	aggregate := a.Aggregate
+	if raw, ok := fields["aggregate"]; ok {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			aggregate = nil
+		} else {
+			aggregate = &solid.Attestation{}
+			aggregate.SetVersion(a.version)
+			if err := json.Unmarshal(raw, aggregate); err != nil {
+				return err
+			}
+		}
+	}
+	a.AggregatorIndex = decoded.AggregatorIndex
+	a.Aggregate = aggregate
+	a.SelectionProof = decoded.SelectionProof
+	if a.Aggregate != nil {
+		a.Aggregate.SetVersion(a.version)
+	}
+	return nil
 }
 
 func (a *AggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
@@ -48,6 +93,7 @@ func (a *AggregateAndProof) Static() bool {
 }
 
 func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
+	a.version = clparams.StateVersion(version)
 	a.Aggregate = new(solid.Attestation)
 	return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
@@ -63,6 +109,45 @@ func (a *AggregateAndProof) HashSSZ() ([32]byte, error) {
 type SignedAggregateAndProof struct {
 	Message   *AggregateAndProof `json:"message"`
 	Signature common.Bytes96     `json:"signature"`
+	version   clparams.StateVersion
+}
+
+func (a *SignedAggregateAndProof) SetVersion(version clparams.StateVersion) {
+	a.version = version
+	if a.Message != nil {
+		a.Message.SetVersion(version)
+	}
+}
+
+func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
+	decoded := struct {
+		Signature common.Bytes96 `json:"signature"`
+	}{Signature: a.Signature}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	fields := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	message := a.Message
+	if raw, ok := fields["message"]; ok {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			message = nil
+		} else {
+			message = &AggregateAndProof{}
+			message.SetVersion(a.version)
+			if err := json.Unmarshal(raw, message); err != nil {
+				return err
+			}
+		}
+	}
+	a.Message = message
+	a.Signature = decoded.Signature
+	if a.Message != nil {
+		a.Message.SetVersion(a.version)
+	}
+	return nil
 }
 
 func (a *SignedAggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
@@ -70,12 +155,13 @@ func (a *SignedAggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (a *SignedAggregateAndProof) DecodeSSZ(buf []byte, version int) error {
+	a.version = clparams.StateVersion(version)
 	a.Message = new(AggregateAndProof)
 	return ssz2.UnmarshalSSZ(buf, version, a.Message, a.Signature[:])
 }
 
 func (a *SignedAggregateAndProof) EncodingSizeSSZ() int {
-	return 100 + a.Message.EncodingSizeSSZ()
+	return signedDynamicSize(a.Message.EncodingSizeSSZ())
 }
 
 func (a *SignedAggregateAndProof) HashSSZ() ([32]byte, error) {
@@ -107,6 +193,13 @@ func NewSyncAggregateWithSize(bitsSize int) *SyncAggregate {
 	return &SyncAggregate{
 		SyncCommiteeBits: make([]byte, bitsSize),
 	}
+}
+
+func newSyncAggregateForConfig(beaconCfg *clparams.BeaconChainConfig) *SyncAggregate {
+	if beaconCfg == nil {
+		return NewSyncAggregate()
+	}
+	return NewSyncAggregateWithSize(int(beaconCfg.SyncCommitteeSize) / 8)
 }
 
 // assertBitsInitialized panics if SyncCommiteeBits has not been initialized.
@@ -195,6 +288,12 @@ func (agg *SyncAggregate) UnmarshalJSON(input []byte) error {
 	bits, err := hex.DecodeString(s)
 	if err != nil {
 		return err
+	}
+	if len(bits) == 0 {
+		return errors.New("sync aggregate is missing sync committee bits")
+	}
+	if want := len(agg.SyncCommiteeBits); want > 0 && len(bits) != want {
+		return fmt.Errorf("sync committee bits are %d bytes, expected %d", len(bits), want)
 	}
 	agg.SyncCommiteeBits = bits
 	agg.SyncCommiteeSignature = tmp.SyncCommiteeSignature

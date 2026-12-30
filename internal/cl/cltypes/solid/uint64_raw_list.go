@@ -21,12 +21,13 @@ package solid
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
-	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/depshim/clonable"
+	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/depshim/length"
 )
 
@@ -46,6 +47,9 @@ func NewRawUint64List(limit int, u []uint64) *RawUint64List {
 }
 
 func (arr *RawUint64List) SetCap(c int) {
+	if arr.c != c {
+		arr.cachedHash = common.Hash{}
+	}
 	arr.c = c
 }
 
@@ -71,7 +75,10 @@ func (arr *RawUint64List) Set(index int, v uint64) {
 func (arr *RawUint64List) CopyTo(target IterableSSZ[uint64]) {
 	if c, ok := target.(*RawUint64List); ok {
 		c.u = append(c.u[:0], arr.u...)
-		c.cachedHash = arr.cachedHash
+		c.cachedHash = common.Hash{}
+		if c.c == arr.c {
+			c.cachedHash = arr.cachedHash
+		}
 		return
 	}
 	panic("incompatible type")
@@ -91,19 +98,30 @@ func (arr *RawUint64List) Static() bool {
 }
 
 func (arr *RawUint64List) Bytes() []byte {
-	out, _ := arr.EncodeSSZ(nil)
-	return out
+	return arr.appendBytes(nil)
 }
 
-func (arr *RawUint64List) EncodeSSZ(buf []byte) (dst []byte, err error) {
-	dst = buf
+func (arr *RawUint64List) appendBytes(dst []byte) []byte {
 	for _, v := range arr.u {
 		dst = binary.LittleEndian.AppendUint64(dst, v)
 	}
-	return dst, nil
+	return dst
+}
+
+func (arr *RawUint64List) EncodeSSZ(buf []byte) (dst []byte, err error) {
+	if len(arr.u) > arr.c {
+		return nil, fmt.Errorf("uint64 list length exceeds limit: %d > %d", len(arr.u), arr.c)
+	}
+	return arr.appendBytes(buf), nil
 }
 
 func (arr *RawUint64List) DecodeSSZ(buf []byte, _ int) error {
+	if len(buf)%8 != 0 {
+		return fmt.Errorf("invalid uint64 list byte length: %d", len(buf))
+	}
+	if len(buf)/8 > arr.c {
+		return fmt.Errorf("uint64 list length exceeds limit: %d > %d", len(buf)/8, arr.c)
+	}
 	arr.cachedHash = common.Hash{}
 	arr.u = make([]uint64, len(buf)/8)
 	for i := range arr.u {
@@ -137,6 +155,9 @@ func (arr *RawUint64List) hashBufLength() int {
 }
 
 func (arr *RawUint64List) HashSSZ() ([32]byte, error) {
+	if len(arr.u) > arr.c {
+		return [32]byte{}, fmt.Errorf("uint64 list length exceeds limit: %d > %d", len(arr.u), arr.c)
+	}
 	if arr.cachedHash != (common.Hash{}) {
 		return arr.cachedHash, nil
 	}
@@ -152,6 +173,7 @@ func (arr *RawUint64List) HashSSZ() ([32]byte, error) {
 	}
 
 	arr.hahsBuffer = arr.hahsBuffer[:arr.hashBufLength()]
+	clear(arr.hahsBuffer)
 	for i, v := range arr.u {
 		binary.LittleEndian.PutUint64(arr.hahsBuffer[i*8:], v)
 	}
@@ -173,6 +195,10 @@ func (arr *RawUint64List) HashSSZ() ([32]byte, error) {
 	return arr.cachedHash, nil
 }
 
+func (arr *RawUint64List) HashSSZProgressive() ([32]byte, error) {
+	return merkle_tree.ProgressiveBasicListRoot(arr.Bytes(), uint64(len(arr.u)))
+}
+
 func (arr *RawUint64List) Pop() uint64 {
 	panic("k")
 }
@@ -187,17 +213,14 @@ func (arr *RawUint64List) MarshalJSON() ([]byte, error) {
 }
 
 func (arr *RawUint64List) UnmarshalJSON(data []byte) error {
-	var strs []string
-	if err := json.Unmarshal(data, &strs); err != nil {
+	values, err := unmarshalUint64StringsJSON(data)
+	if err != nil {
 		return err
 	}
-	arr.u = make([]uint64, len(strs))
-	for i, s := range strs {
-		v, err := strconv.ParseUint(s, 10, 64)
-		if err != nil {
-			return err
-		}
-		arr.u[i] = v
+	if len(values) > arr.c {
+		return fmt.Errorf("uint64 list length exceeds limit: %d > %d", len(values), arr.c)
 	}
+	arr.u = values
+	arr.cachedHash = common.Hash{}
 	return nil
 }

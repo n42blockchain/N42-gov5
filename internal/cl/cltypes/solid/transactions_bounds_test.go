@@ -49,9 +49,9 @@ func TestTransactionsSSZ_DecodeSSZ_BoundsCheck(t *testing.T) {
 			wantErr: ssz.ErrLowBufferSize,
 		},
 		{
-			name:    "zero transactions",
+			name:    "non-canonical zero-transactions payload",
 			buf:     []byte{0x00, 0x00, 0x00, 0x00},
-			wantErr: nil,
+			wantErr: ssz.ErrBadOffset,
 		},
 		{
 			name:    "valid single tx",

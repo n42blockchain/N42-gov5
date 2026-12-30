@@ -33,10 +33,10 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/n42blockchain/N42/internal/cl/beacon/beacon_router_configuration"
-	"github.com/n42blockchain/N42/internal/cl/utils"
+	chainspec "github.com/n42blockchain/N42/internal/cl/depshim/chainspec"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/depshim/networkname"
-	chainspec "github.com/n42blockchain/N42/internal/cl/depshim/chainspec"
+	"github.com/n42blockchain/N42/internal/cl/utils"
 )
 
 var LatestStateFileName = "latest.ssz_snappy"
@@ -115,11 +115,15 @@ type NetworkType int
 const CustomNetwork NetworkType = -1
 
 const (
-	MaxDialTimeout               = 15 * time.Second
-	VersionLength  int           = 4
-	MaxChunkSize   uint64        = 15 * 1024 * 1024
-	ReqTimeout     time.Duration = 5 * time.Second
-	RespTimeout    time.Duration = 10 * time.Second
+	MaxDialTimeout                          = 15 * time.Second
+	VersionLength                    int    = 4
+	MaxSupportedCommitteesPerSlot           = 64
+	MaxBytesPerTransactionDefault    uint64 = 1 << 30
+	MaxTransactionsPerPayloadDefault uint64 = 1 << 20
+
+	MaxChunkSize uint64        = 15 * 1024 * 1024
+	ReqTimeout   time.Duration = 5 * time.Second
+	RespTimeout  time.Duration = 10 * time.Second
 )
 
 const (
@@ -696,15 +700,19 @@ type BeaconChainConfig struct {
 	BalancePerAdditionalCustodyGroup uint64 `yaml:"BALANCE_PER_ADDITIONAL_CUSTODY_GROUP" spec:"true" json:"BALANCE_PER_ADDITIONAL_CUSTODY_GROUP,string"` // BalancePerAdditionalCustodyGroup defines the balance required per additional custody group.
 
 	// Gloas
-	ChurnLimitQuotientGloas         uint64     `yaml:"CHURN_LIMIT_QUOTIENT_GLOAS" spec:"true" json:"CHURN_LIMIT_QUOTIENT_GLOAS,string"`                 // ChurnLimitQuotientGloas replaces ChurnLimitQuotient for balance churn calculation in GLOAS+.
-	ConsolidationChurnLimitQuotient uint64     `yaml:"CONSOLIDATION_CHURN_LIMIT_QUOTIENT" spec:"true" json:"CONSOLIDATION_CHURN_LIMIT_QUOTIENT,string"` // ConsolidationChurnLimitQuotient is the independent quotient for consolidation churn in GLOAS+.
-	BuilderWithdrawalPrefix         ConfigByte `yaml:"-" json:"-"`
-	PtcSize                         uint64     `yaml:"PTC_SIZE" spec:"true" json:"PTC_SIZE,string"`                                                     // PtcSize is the number of validators in the Payload Timeliness Committee (preset: 512 mainnet, 16 minimal).
-	MaxPayloadAttestations          uint64     `yaml:"MAX_PAYLOAD_ATTESTATIONS" spec:"true" json:"MAX_PAYLOAD_ATTESTATIONS,string"`                     // MaxPayloadAttestations defines the maximum number of payload attestations in a block.
-	BuilderRegistryLimit            uint64     `yaml:"BUILDER_REGISTRY_LIMIT" spec:"true" json:"BUILDER_REGISTRY_LIMIT,string"`                         // BuilderRegistryLimit defines the upper bound of builders can participate in eth2.
-	BuilderPendingWithdrawalsLimit  uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`   // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
-	MaxBuildersPerWithdrawalsSweep  uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"` // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
-	MinBuilderWithdrawabilityDelay  uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
+	ChurnLimitQuotientGloas             uint64     `yaml:"CHURN_LIMIT_QUOTIENT_GLOAS" spec:"true" json:"CHURN_LIMIT_QUOTIENT_GLOAS,string"`                 // ChurnLimitQuotientGloas replaces ChurnLimitQuotient for balance churn calculation in GLOAS+.
+	ConsolidationChurnLimitQuotient     uint64     `yaml:"CONSOLIDATION_CHURN_LIMIT_QUOTIENT" spec:"true" json:"CONSOLIDATION_CHURN_LIMIT_QUOTIENT,string"` // ConsolidationChurnLimitQuotient is the independent quotient for consolidation churn in GLOAS+.
+	BuilderWithdrawalPrefix             ConfigByte `yaml:"-" json:"-"`
+	PtcSize                             uint64     `yaml:"PTC_SIZE" spec:"true" json:"PTC_SIZE,string"`                                                                 // PtcSize is the number of validators in the Payload Timeliness Committee (preset: 512 mainnet, 16 minimal).
+	MaxPayloadAttestations              uint64     `yaml:"MAX_PAYLOAD_ATTESTATIONS" spec:"true" json:"MAX_PAYLOAD_ATTESTATIONS,string"`                                 // MaxPayloadAttestations defines the maximum number of payload attestations in a block.
+	BuilderRegistryLimit                uint64     `yaml:"BUILDER_REGISTRY_LIMIT" spec:"true" json:"BUILDER_REGISTRY_LIMIT,string"`                                     // BuilderRegistryLimit defines the upper bound of builders can participate in eth2.
+	BuilderPendingWithdrawalsLimit      uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`               // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
+	BuilderDepositRequestType           ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                                // BuilderDepositRequestType is the type for builder deposit requests.
+	BuilderExitRequestType              ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                                      // BuilderExitRequestType is the type for builder exit requests.
+	MaxBuilderDepositRequestsPerPayload uint64     `yaml:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,string"` // MaxBuilderDepositRequestsPerPayload defines the maximum number of builder deposit requests in a block.
+	MaxBuilderExitRequestsPerPayload    uint64     `yaml:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,string"`       // MaxBuilderExitRequestsPerPayload defines the maximum number of builder exit requests in a block.
+	MaxBuildersPerWithdrawalsSweep      uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"`             // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
+	MinBuilderWithdrawabilityDelay      uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`               // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1047,15 +1055,19 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	},
 
 	// Gloas
-	ChurnLimitQuotientGloas:         1 << 15,
-	ConsolidationChurnLimitQuotient: 1 << 16,
-	BuilderWithdrawalPrefix:         0x03,
-	PtcSize:                         512,
-	MaxPayloadAttestations:          4,
-	BuilderRegistryLimit:            1 << 40,
-	BuilderPendingWithdrawalsLimit:  1 << 20,
-	MaxBuildersPerWithdrawalsSweep:  1 << 14,
-	MinBuilderWithdrawabilityDelay:  64,
+	ChurnLimitQuotientGloas:             1 << 15,
+	ConsolidationChurnLimitQuotient:     1 << 16,
+	BuilderWithdrawalPrefix:             0x03,
+	PtcSize:                             512,
+	MaxPayloadAttestations:              4,
+	BuilderRegistryLimit:                1 << 40,
+	BuilderPendingWithdrawalsLimit:      1 << 20,
+	BuilderDepositRequestType:           0x03,
+	BuilderExitRequestType:              0x04,
+	MaxBuilderDepositRequestsPerPayload: 64,
+	MaxBuilderExitRequestsPerPayload:    16,
+	MaxBuildersPerWithdrawalsSweep:      1 << 14,
+	MinBuilderWithdrawabilityDelay:      64,
 }
 
 func mainnetConfig() BeaconChainConfig {
