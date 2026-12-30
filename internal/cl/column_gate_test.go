@@ -21,7 +21,7 @@ type columnTestStore struct {
 }
 
 func (f columnTestStore) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
-	return f.block, true
+	return f.block, f.block != nil
 }
 func (f columnTestStore) HasEnvelope(root common.Hash) bool { return f.payloads[root] }
 
@@ -67,5 +67,14 @@ func TestColumnGate(t *testing.T) {
 		if err := take(); err != nil || len(f.calls) != 1 {
 			t.Fatalf("retry: %v %v", err, f.calls)
 		}
+	}
+}
+
+func TestColumnGateUnknownBlock(t *testing.T) {
+	f := columnTestStore{fakeImportStore: &fakeImportStore{payloads: map[common.Hash]bool{}}}
+	g := &columnGate{columnStore: f}
+	err := g.OnExecutionPayload(t.Context(), envelopeOf(common.Hash{42}), false, true)
+	if !errors.Is(err, forkchoice.ErrIgnore) || len(f.calls) != 0 {
+		t.Fatalf("forwarded unchecked payload: %v %v", err, f.calls)
 	}
 }

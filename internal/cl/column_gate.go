@@ -45,11 +45,19 @@ func (g *columnGate) OnBlock(ctx context.Context, b *cltypes.SignedBeaconBlock, 
 func (g *columnGate) OnExecutionPayload(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, checkDA, validate bool) error {
 	if env != nil && env.Message != nil {
 		root := env.Message.BeaconBlockRoot
-		if b, ok := g.GetBlock(root); ok && b.Version() >= clparams.GloasVersion && !g.HasEnvelope(root) {
-			if err := g.check(ctx, b, root); err != nil {
-				g.late.Add(root, true)
-				return fmt.Errorf("%w: %w", forkchoice.ErrEIP7594ColumnDataNotAvailable, err)
-			}
+		b, ok := g.GetBlock(root)
+		// Do not delegate an unchecked envelope if its block arrives between
+		// this lookup and the store acquiring its lock.
+		if !ok || b == nil || b.Version() < clparams.GloasVersion {
+			return forkchoice.ErrIgnore
+		}
+		if g.HasEnvelope(root) {
+			return nil
+		}
+
+		if err := g.check(ctx, b, root); err != nil {
+			g.late.Add(root, true)
+			return fmt.Errorf("%w: %w", forkchoice.ErrEIP7594ColumnDataNotAvailable, err)
 		}
 	}
 	return g.columnStore.OnExecutionPayload(ctx, env, checkDA, validate)
