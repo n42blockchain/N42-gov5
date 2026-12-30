@@ -24,10 +24,10 @@ import (
 	"fmt"
 	"runtime"
 
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/shuffling"
-	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	log "github.com/n42blockchain/N42/internal/cl/depshim/log/v3"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/shuffling"
+	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 
 	"github.com/n42blockchain/N42/internal/cl/abstract"
 	"github.com/n42blockchain/N42/internal/cl/clparams"
@@ -459,6 +459,21 @@ func GetBuilderWithdrawals(b abstract.BeaconState, withdrawalIndex uint64, prior
 	return withdrawals, withdrawalIndex, processedCount
 }
 
+func getBuilderBalanceAfterWithdrawals(balance uint64, builderIndex uint64, withdrawalSets ...[]*cltypes.Withdrawal) uint64 {
+	validatorIndex := ConvertBuilderIndexToValidatorIndex(builderIndex)
+	for _, set := range withdrawalSets {
+		for _, withdrawal := range set {
+			if withdrawal.Validator == validatorIndex {
+				if withdrawal.Amount >= balance {
+					return 0
+				}
+				balance -= withdrawal.Amount
+			}
+		}
+	}
+	return balance
+}
+
 // GetBuildersSweepWithdrawals sweeps through builders starting from next_withdrawal_builder_index,
 // collecting withdrawals for builders whose withdrawable_epoch has passed and have a positive balance.
 // Returns the new withdrawals, updated withdrawal index, and the number of processed builders.
@@ -496,14 +511,17 @@ func GetBuildersSweepWithdrawals(b abstract.BeaconState, withdrawalIndex uint64,
 		}
 
 		builder := builders.Get(int(builderIndex))
-		if builder != nil && builder.WithdrawableEpoch <= epoch && builder.Balance > 0 {
-			withdrawals = append(withdrawals, &cltypes.Withdrawal{
-				Index:     withdrawalIndex,
-				Validator: ConvertBuilderIndexToValidatorIndex(builderIndex),
-				Address:   builder.ExecutionAddress,
-				Amount:    builder.Balance,
-			})
-			withdrawalIndex++
+		if builder != nil {
+			balance := getBuilderBalanceAfterWithdrawals(builder.Balance, builderIndex, priorWithdrawals, withdrawals)
+			if builder.WithdrawableEpoch <= epoch && balance > 0 {
+				withdrawals = append(withdrawals, &cltypes.Withdrawal{
+					Index:     withdrawalIndex,
+					Validator: ConvertBuilderIndexToValidatorIndex(builderIndex),
+					Address:   builder.ExecutionAddress,
+					Amount:    balance,
+				})
+				withdrawalIndex++
+			}
 		}
 
 		builderIndex = (builderIndex + 1) % uint64(buildersLen)

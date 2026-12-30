@@ -83,31 +83,6 @@ func (I *impl) ProcessProposerSlashing(
 		return fmt.Errorf("proposer is not slashable: %v", proposer)
 	}
 
-	// [New in Gloas:EIP7732] Remove the BuilderPendingPayment corresponding to
-	// this proposal if it is still in the 2-epoch window.
-	if s.Version() >= clparams.GloasVersion {
-		slot := h1.Slot
-		beaconConfig := s.BeaconConfig()
-		proposalEpoch := state.GetEpochAtSlot(beaconConfig, slot)
-		currentEpoch := state.Epoch(s)
-		var paymentIndex int
-		clear := false
-		if proposalEpoch == currentEpoch {
-			paymentIndex = int(beaconConfig.SlotsPerEpoch + slot%beaconConfig.SlotsPerEpoch)
-			clear = true
-		} else if proposalEpoch == state.PreviousEpoch(s) {
-			paymentIndex = int(slot % beaconConfig.SlotsPerEpoch)
-			clear = true
-		}
-		if clear {
-			payments := s.GetBuilderPendingPayments()
-			payments.Set(paymentIndex, &cltypes.BuilderPendingPayment{
-				Withdrawal: &cltypes.BuilderPendingWithdrawal{},
-			})
-			s.SetBuilderPendingPayments(payments)
-		}
-	}
-
 	// Set whistleblower index to 0 so current proposer gets reward.
 	pr, err := s.SlashValidator(h1.ProposerIndex, nil)
 	if I.BlockRewardsCollector != nil {
@@ -252,20 +227,6 @@ func IsVoluntaryExitApplicable(s abstract.BeaconState, voluntaryExit *cltypes.Vo
 		return errors.New("ProcessVoluntaryExit: exit is happening in the future")
 	}
 
-	// [New in Gloas:EIP7732] Builder exit path
-	if s.Version() >= clparams.GloasVersion && state.IsBuilderIndex(voluntaryExit.ValidatorIndex) {
-		builderIndex := state.ConvertValidatorIndexToBuilderIndex(voluntaryExit.ValidatorIndex)
-		// Verify the builder is active
-		if !state.IsActiveBuilder(s, builderIndex) {
-			return errors.New("ProcessVoluntaryExit: builder is not active")
-		}
-		// Only exit builder if it has no pending withdrawals in the queue
-		if state.GetPendingBalanceToWithdrawForBuilder(s, builderIndex) != 0 {
-			return errors.New("ProcessVoluntaryExit: builder has pending balance to withdraw")
-		}
-		return nil
-	}
-
 	// Validator exit path
 	validator, err := s.ValidatorForValidatorIndex(int(voluntaryExit.ValidatorIndex))
 	if err != nil {
@@ -304,13 +265,6 @@ func (I *impl) ProcessVoluntaryExit(
 	err := IsVoluntaryExitApplicable(s, voluntaryExit)
 	if err != nil {
 		return err
-	}
-
-	// [New in Gloas:EIP7732] Builder exit
-	if s.Version() >= clparams.GloasVersion && state.IsBuilderIndex(voluntaryExit.ValidatorIndex) {
-		builderIndex := state.ConvertValidatorIndexToBuilderIndex(voluntaryExit.ValidatorIndex)
-		s.InitiateBuilderExit(builderIndex)
-		return nil
 	}
 
 	// Do the exit (same process in slashing).
@@ -535,6 +489,9 @@ func (I *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.
 		if !state.IsActiveBuilder(s, builderIndex) {
 			return errors.New("processExecutionPayloadBid: builder is not active")
 		}
+		if s.GetBuilders().Get(int(builderIndex)).Version != s.BeaconConfig().PayloadBuilderVersion {
+			return errors.New("processExecutionPayloadBid: builder is not a payload builder")
+		}
 		// Verify that the builder has funds to cover the bid
 		if !state.CanBuilderCoverBid(s, builderIndex, amount) {
 			return errors.New("processExecutionPayloadBid: builder cannot cover bid")
@@ -566,6 +523,9 @@ func (I *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.
 	if bid.ParentBlockHash != s.GetLatestBlockHash() {
 		return errors.New("processExecutionPayloadBid: parent block hash mismatch")
 	}
+	if bid.BlockHash == bid.ParentBlockHash {
+		return errors.New("processExecutionPayloadBid: block hash equals parent block hash")
+	}
 	if bid.ParentBlockRoot != block.GetParentRoot() {
 		return errors.New("processExecutionPayloadBid: parent block root mismatch")
 	}
@@ -575,6 +535,10 @@ func (I *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.
 
 	// Record the pending payment if there is some payment
 	if amount > 0 {
+		proposerIndex, err := s.GetBeaconProposerIndex()
+		if err != nil {
+			return fmt.Errorf("processExecutionPayloadBid: failed to get beacon proposer index: %w", err)
+		}
 		pendingPayment := &cltypes.BuilderPendingPayment{
 			Weight: 0,
 			Withdrawal: &cltypes.BuilderPendingWithdrawal{
@@ -582,6 +546,7 @@ func (I *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.
 				Amount:       amount,
 				BuilderIndex: builderIndex,
 			},
+			ProposerIndex: proposerIndex,
 		}
 		slotsPerEpoch := s.BeaconConfig().SlotsPerEpoch
 		index := int(slotsPerEpoch + bid.Slot%slotsPerEpoch)
@@ -1723,13 +1688,9 @@ func (I *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Withd
 	if uint64(s.GetPendingPartialWithdrawals().Len()) >= s.BeaconConfig().PendingPartialWithdrawalsLimit && !isFullExitRequest {
 		return nil
 	}
-	// Verify pubkey exists (check validators first, then builders)
+	// Verify pubkey exists
 	vindex, exist := s.ValidatorIndexByPubkey(reqPubkey)
 	if !exist {
-		// [New in Gloas:EIP7732] Check if the pubkey belongs to a builder
-		if s.Version() >= clparams.GloasVersion {
-			return I.processBuilderWithdrawalRequest(s, req)
-		}
 		return nil
 	}
 	validator, err := s.ValidatorForValidatorIndex(int(vindex))
@@ -1784,55 +1745,6 @@ func (I *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Withd
 			WithdrawableEpoch: withdrawableEpoch,
 		})
 	}
-	return nil
-}
-
-// processBuilderWithdrawalRequest handles EL-triggered withdrawal requests for builders.
-// [New in Gloas:EIP7732]
-// For full exit requests (amount == 0): initiates builder exit if active and no pending withdrawals.
-// For partial withdrawal requests (amount > 0): no-op for builders.
-func (I *impl) processBuilderWithdrawalRequest(s abstract.BeaconState, req *solid.WithdrawalRequest) error {
-	builders := s.GetBuilders()
-	if builders == nil {
-		return nil
-	}
-
-	// Find builder by pubkey
-	builderIndex := -1
-	for i := 0; i < builders.Len(); i++ {
-		if builders.Get(i).Pubkey == req.ValidatorPubKey {
-			builderIndex = i
-			break
-		}
-	}
-	if builderIndex < 0 {
-		return nil
-	}
-
-	builder := builders.Get(builderIndex)
-
-	// Verify source address matches builder's execution address
-	if req.SourceAddress != builder.ExecutionAddress {
-		return nil
-	}
-
-	// Check builder is active
-	if !state.IsActiveBuilder(s, uint64(builderIndex)) {
-		return nil
-	}
-
-	// Only full exit requests (amount == 0) are supported for builders
-	if req.Amount != FullExitRequestAmount {
-		return nil
-	}
-
-	// Only exit builder if it has no pending withdrawals in the queue
-	pendingBalance := state.GetPendingBalanceToWithdrawForBuilder(s, uint64(builderIndex))
-	if pendingBalance > 0 {
-		return nil
-	}
-
-	s.InitiateBuilderExit(uint64(builderIndex))
 	return nil
 }
 
