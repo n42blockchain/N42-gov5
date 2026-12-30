@@ -19,12 +19,13 @@
 package cltypes
 
 import (
-	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
-	ssz2 "github.com/n42blockchain/N42/internal/cl/ssz"
-	"github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/depshim/clonable"
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
 	"github.com/n42blockchain/N42/internal/cl/depshim/length"
+	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
+	ssz2 "github.com/n42blockchain/N42/internal/cl/ssz"
 )
 
 var _ ssz2.SizedObjectSSZ = (*ContributionAndProof)(nil)
@@ -46,6 +47,12 @@ func (a *ContributionAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
 
 func (a *ContributionAndProof) Static() bool {
 	return true
+}
+
+func (a *ContributionAndProof) DecodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig) error {
+	a.Contribution = new(Contribution)
+	a.Contribution.SetAggregationBitsSize(cfg.SyncCommitteeAggregationBitsSize())
+	return a.DecodeSSZ(buf, version)
 }
 
 func (a *ContributionAndProof) DecodeSSZ(buf []byte, version int) error {
@@ -70,6 +77,12 @@ type SignedContributionAndProof struct {
 
 func (a *SignedContributionAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, a.Message, a.Signature[:])
+}
+
+func (a *SignedContributionAndProof) DecodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig) error {
+	a.Message = &ContributionAndProof{Contribution: new(Contribution)}
+	a.Message.Contribution.SetAggregationBitsSize(cfg.SyncCommitteeAggregationBitsSize())
+	return a.DecodeSSZ(buf, version)
 }
 
 func (a *SignedContributionAndProof) DecodeSSZ(buf []byte, version int) error {
@@ -137,6 +150,11 @@ func (a *Contribution) Copy() *Contribution {
 	ret := *a
 	ret.AggregationBits = append([]byte{}, a.AggregationBits...)
 	return &ret
+}
+
+func (a *Contribution) DecodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig) error {
+	a.SetAggregationBitsSize(cfg.SyncCommitteeAggregationBitsSize())
+	return a.DecodeSSZ(buf, version)
 }
 
 func (a *Contribution) DecodeSSZ(buf []byte, version int) error {

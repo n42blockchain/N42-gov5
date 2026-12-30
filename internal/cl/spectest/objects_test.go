@@ -94,7 +94,7 @@ func (c vector) newObject(name string) object {
 	case "ConsolidationRequests":
 		return cltypes.NewExecutionRequestsWithVersion(cfg, v).Consolidations
 	case "ContributionAndProof":
-		return &cltypes.ContributionAndProof{Contribution: c.newContribution()}
+		return new(cltypes.ContributionAndProof)
 	case "DataColumnSidecar":
 		return cltypes.NewDataColumnSidecarWithVersion(v)
 	case "DataColumnsByRootIdentifier":
@@ -174,7 +174,7 @@ func (c vector) newObject(name string) object {
 	case "SignedBeaconBlockHeader":
 		return new(cltypes.SignedBeaconBlockHeader)
 	case "SignedContributionAndProof":
-		return &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{Contribution: c.newContribution()}}
+		return new(cltypes.SignedContributionAndProof)
 	case "SignedExecutionPayloadBid":
 		return new(cltypes.SignedExecutionPayloadBid)
 	case "SignedExecutionPayloadEnvelope":
@@ -192,7 +192,7 @@ func (c vector) newObject(name string) object {
 	case "SyncCommittee":
 		return solid.NewSyncCommitteeWithSize(int(cfg.SyncCommitteeSize))
 	case "SyncCommitteeContribution":
-		return c.newContribution()
+		return new(cltypes.Contribution)
 	case "SyncCommitteeMessage":
 		return new(cltypes.SyncCommitteeMessage)
 	case "Transactions":
@@ -213,12 +213,6 @@ func (c vector) newObject(name string) object {
 		return cltypes.NewExecutionPayloadWithdrawals(v, cfg)
 	}
 	return nil
-}
-
-func (c vector) newContribution() *cltypes.Contribution {
-	contribution := new(cltypes.Contribution)
-	contribution.SetAggregationBitsSize(c.cfg.SyncCommitteeAggregationBitsSize())
-	return contribution
 }
 
 // specContainer uses the client codec for spec containers without standalone Go types.

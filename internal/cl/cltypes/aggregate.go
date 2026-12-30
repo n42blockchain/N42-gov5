@@ -27,10 +27,10 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
-	ssz2 "github.com/n42blockchain/N42/internal/cl/ssz"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/depshim/ssz"
+	"github.com/n42blockchain/N42/internal/cl/merkle_tree"
+	ssz2 "github.com/n42blockchain/N42/internal/cl/ssz"
 )
 
 /*
@@ -90,6 +90,13 @@ func (a *AggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
 
 func (a *AggregateAndProof) Static() bool {
 	return false
+}
+
+func (a *AggregateAndProof) DecodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig) error {
+	if err := a.DecodeSSZ(buf, version); err != nil {
+		return err
+	}
+	return a.Aggregate.ValidateForConfig(cfg, clparams.StateVersion(version))
 }
 
 func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
@@ -152,6 +159,13 @@ func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
 
 func (a *SignedAggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(dst, a.Message, a.Signature[:])
+}
+
+func (a *SignedAggregateAndProof) DecodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig) error {
+	if err := a.DecodeSSZ(buf, version); err != nil {
+		return err
+	}
+	return a.Message.Aggregate.ValidateForConfig(cfg, clparams.StateVersion(version))
 }
 
 func (a *SignedAggregateAndProof) DecodeSSZ(buf []byte, version int) error {
