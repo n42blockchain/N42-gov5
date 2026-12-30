@@ -238,6 +238,10 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.B
 			return
 		case <-ticker.C:
 			curSlot := ethClock.GetCurrentSlot()
+			// Gossip may have advanced finality while range sync was waiting.
+			if finalized, ok := fc.GetHeader(fc.FinalizedCheckpoint().Root); ok {
+				nextSlot = max(nextSlot, finalized.Slot+1)
+			}
 			for nextSlot <= curSlot {
 				count := uint64(blockSyncChunk)
 				if remaining := curSlot - nextSlot + 1; remaining < count {
@@ -251,36 +255,32 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, beaconRpc *rpc.B
 				if len(blocks) == 0 {
 					break
 				}
-				applied := false
-				var highest uint64
-				for _, blk := range blocks {
-					if blk == nil {
-						continue
-					}
-					if err := fc.OnBlock(s.ctx, blk, true, true, false); err != nil {
-						log.Trace("Caplin independent fork choice: OnBlock rejected", "slot", blk.Block.Slot, "err", err)
-						continue
-					}
-					if !applied || blk.Block.Slot > highest {
-						highest = blk.Block.Slot
-						applied = true
-					}
+				next := applyBlockRange(nextSlot, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
+					return fc.OnBlock(s.ctx, blk, true, true, false)
+				})
+				if next == nextSlot {
+					break // retry the same range next tick
 				}
-				if applied {
-					// Re-request from the slot after the highest block we actually
-					// applied. Unlike a blind nextSlot += count, this never
-					// permanently skips a tip slot whose block peers hadn't served
-					// yet; genuine empty slots below `highest` are naturally passed.
-					nextSlot = highest + 1
-				} else {
-					// Peers returned blocks but none applied (e.g. missing parent /
-					// all in the future). Advance past the chunk to avoid stalling;
-					// the gossip loop backstops live blocks.
-					nextSlot += count
-				}
+				nextSlot = next
 			}
 		}
 	}
+}
+
+// Advance only through a block actually accepted from the requested range.
+func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock, apply func(*cltypes.SignedBeaconBlock) error) uint64 {
+	next := nextSlot
+	for _, blk := range blocks {
+		if blk == nil || blk.Block.Slot < nextSlot || blk.Block.Slot-nextSlot >= count {
+			continue
+		}
+		if err := apply(blk); err != nil {
+			log.Trace("Caplin independent fork choice: OnBlock rejected", "slot", blk.Block.Slot, "err", err)
+			continue
+		}
+		next = max(next, blk.Block.Slot+1)
+	}
+	return next
 }
 
 // gossipBlockLoop subscribes to the beacon_block gossip topic on the libp2p
