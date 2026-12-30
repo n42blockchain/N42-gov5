@@ -55,7 +55,8 @@ type p1Node struct {
 
 func openP1DB(t *testing.T, dir string) kv.RwDB {
 	t.Helper()
-	db, err := mdbx.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).
+	// The default 2 TiB mapping can collide with the race detector on darwin/arm64.
+	db, err := mdbx.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).MapSize(4 << 30).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return modules.N42TableCfg }).Open(context.Background())
 	if err != nil {
 		t.Fatal(err)
