@@ -76,11 +76,6 @@ func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, che
 			}
 			votes[message.Root] += v.EffectiveBalance()
 		}
-		boostRoot := f.proposerBoostRoot.Load().(common.Hash)
-		if boostRoot != (common.Hash{}) {
-			boost := auxilliaryState.GetTotalActiveBalance() / auxilliaryState.BeaconConfig().SlotsPerEpoch
-			votes[boostRoot] += (boost * auxilliaryState.BeaconConfig().ProposerScoreBoost) / 100
-		}
 	} else {
 		for validatorIndex := 0; validatorIndex < f.latestMessages.latestMessagesCount(); validatorIndex++ {
 			message, _ := f.latestMessages.get(validatorIndex)
@@ -98,11 +93,11 @@ func (f *ForkChoiceStore) computeVotes(justifiedCheckpoint solid.Checkpoint, che
 			}
 			votes[message.Root] += checkpointState.balances[validatorIndex]
 		}
-		boostRoot := f.proposerBoostRoot.Load().(common.Hash)
-		if boostRoot != (common.Hash{}) {
-			boost := checkpointState.activeBalance / checkpointState.beaconConfig.SlotsPerEpoch
-			votes[boostRoot] += (boost * checkpointState.beaconConfig.ProposerScoreBoost) / 100
-		}
+	}
+	// Proposer score uses the justified checkpoint even when votes are sampled.
+	if boostRoot := f.ProposerBoostRoot(); boostRoot != (common.Hash{}) {
+		boost := checkpointState.activeBalance / checkpointState.beaconConfig.SlotsPerEpoch
+		votes[boostRoot] += (boost * checkpointState.beaconConfig.ProposerScoreBoost) / 100
 	}
 
 	return votes
@@ -219,16 +214,13 @@ func (f *ForkChoiceStore) getHeadGloas() (common.Hash, uint64, error) {
 // getHead returns the head using pre-GLOAS fork choice rules.
 func (f *ForkChoiceStore) getHead(auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error) {
 	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-	var justificationState *checkpointState
-	var err error
-	if auxilliaryState == nil {
-		// Compute checkpoint state BEFORE acquiring f.mu: this operation
-		// can read a large state from disk, which would block the OnTick
-		// goroutine if done under the lock.
-		justificationState, err = f.getCheckpointState(justifiedCheckpoint)
-		if err != nil {
-			return common.Hash{}, 0, err
-		}
+
+	// Compute checkpoint state BEFORE acquiring f.mu: this operation
+	// can read a large state from disk, which would block the OnTick
+	// goroutine if done under the lock.
+	justificationState, err := f.getCheckpointState(justifiedCheckpoint)
+	if err != nil {
+		return common.Hash{}, 0, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
