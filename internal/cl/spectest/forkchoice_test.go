@@ -44,6 +44,10 @@ type step struct {
 			Root          string
 			PayloadStatus *cltypes.PayloadStatus `yaml:"payload_status"`
 		}
+		Viable []struct {
+			Root   string
+			Weight uint64
+		} `yaml:"viable_for_head_roots_and_weights"`
 		Justified *checkpoint `yaml:"justified_checkpoint"`
 		Finalized *checkpoint `yaml:"finalized_checkpoint"`
 		Boost     string      `yaml:"proposer_boost_root"`
@@ -92,6 +96,22 @@ func (c vector) forkChoice() (string, string) {
 			a := x.Checks
 			if a.Time != nil && *a.Time != fc.Time() || a.Genesis != nil && *a.Genesis != s.GenesisTime() || !a.Justified.matches(fc.JustifiedCheckpoint()) || !a.Finalized.matches(fc.FinalizedCheckpoint()) || a.Boost != "" && common.HexToHash(a.Boost) != fc.ProposerBoostRoot() {
 				return "fail", fmt.Sprintf("store check at step %d", i)
+			}
+			if a.Viable != nil {
+				if c.v != clparams.FuluVersion {
+					return "not-run", "non-Fulu leaf weights"
+				}
+				tips := fc.ViableLeafWeights()
+				for _, want := range a.Viable {
+					root := common.HexToHash(want.Root)
+					if got, ok := tips[root]; !ok || got != want.Weight {
+						return "fail", fmt.Sprintf("leaf %s at step %d: present=%t weight=%d want=%d", want.Root, i, ok, got, want.Weight)
+					}
+					delete(tips, root)
+				}
+				if len(tips) != 0 {
+					return "fail", fmt.Sprintf("unexpected viable leaves at step %d", i)
+				}
 			}
 			if a.Head != nil {
 				root, slot, e := fc.GetHead(nil)

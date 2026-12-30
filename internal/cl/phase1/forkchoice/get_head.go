@@ -358,3 +358,29 @@ func (f *ForkChoiceStore) getFilterBlockTree(blockRoot common.Hash, blocks map[c
 	}
 	return false
 }
+
+// ViableLeafWeights returns the pre-Gloas filtered tips and their fork choice weights.
+func (f *ForkChoiceStore) ViableLeafWeights() map[common.Hash]uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	root := f.JustifiedCheckpoint().Root
+	blocks := f.getFilteredBlockTree(root)
+	leaves := make(map[common.Hash]uint64)
+	ws := NewWeightStore(f)
+	for hash := range blocks {
+		leaf := true
+		for _, child := range f.children(hash) {
+			if blocks[child] != nil {
+				leaf = false
+				break
+			}
+		}
+		if leaf {
+			leaves[hash] = ws.GetWeight(ForkChoiceNode{Root: hash, PayloadStatus: cltypes.PayloadStatusPending})
+		}
+	}
+	if len(leaves) == 0 {
+		leaves[root] = ws.GetWeight(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
+	}
+	return leaves
+}
