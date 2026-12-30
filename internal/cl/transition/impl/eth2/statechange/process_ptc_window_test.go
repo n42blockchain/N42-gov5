@@ -5,19 +5,14 @@ package statechange_test
 import (
 	"testing"
 
-	"go.uber.org/mock/gomock"
-
-	"github.com/n42blockchain/N42/internal/cl/abstract/mock_services"
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2/statechange"
 	"github.com/stretchr/testify/require"
 )
 
 func TestProcessPtcWindow(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
 	cfg := &clparams.MainnetBeaconConfig
 	slotsPerEpoch := cfg.SlotsPerEpoch                                // 32
 	totalSlots := int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch) // (2+1)*32 = 96
@@ -43,31 +38,19 @@ func TestProcessPtcWindow(t *testing.T) {
 	nextEpoch := currentEpoch + cfg.MinSeedLookahead + 1 // epoch 7
 	nextEpochStartSlot := nextEpoch * slotsPerEpoch      // slot 224
 
-	mockState := mock_services.NewMockBeaconState(ctrl)
-	mockState.EXPECT().BeaconConfig().Return(cfg).AnyTimes()
-	mockState.EXPECT().Slot().Return(slot).AnyTimes()
-	mockState.EXPECT().GetPtcWindow().Return(initial)
-
-	// Mock ComputePTC: for each slot in next epoch, return predictable values.
-	for i := uint64(0); i < slotsPerEpoch; i++ {
-		s := nextEpochStartSlot + i
-		ptc := make([]uint64, ptcSize)
-		for j := 0; j < ptcSize; j++ {
-			ptc[j] = s*1000 + uint64(j) // unique per slot
-		}
-		mockState.EXPECT().ComputePTC(s).Return(ptc, nil)
+	s := state.New(cfg)
+	s.SetVersion(clparams.GloasVersion)
+	s.SetSlot(slot)
+	s.SetPtcWindow(initial)
+	for i := 0; i < 2*int(slotsPerEpoch); i++ {
+		v := solid.NewValidator()
+		v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		s.AddValidator(v, cfg.MaxEffectiveBalance)
 	}
 
-	// Capture the new window passed to SetPtcWindow.
-	var captured *solid.VectorSSZ[solid.Uint64VectorSSZ]
-	mockState.EXPECT().SetPtcWindow(gomock.Any()).Do(func(w *solid.VectorSSZ[solid.Uint64VectorSSZ]) {
-		captured = w
-	})
-
-	// Execute
-	err := statechange.ProcessPtcWindow(mockState)
-	require.NoError(t, err)
-	require.NotNil(t, captured)
+	require.NoError(t, statechange.ProcessPtcWindow(s))
+	captured := s.GetPtcWindow()
 	require.Equal(t, totalSlots, captured.Length())
 
 	// Verify shift: positions [0, lastEpochStart) should equal old positions
@@ -83,14 +66,17 @@ func TestProcessPtcWindow(t *testing.T) {
 			"shifted slot %d last element should match old slot %d", i, oldIdx)
 	}
 
-	// Verify fill: positions [lastEpochStart, totalSlots) should be from ComputePTC.
+	// Verify fill: positions [lastEpochStart, totalSlots) hold the PTC of each slot of the next epoch.
+	differ := false
 	for i := 0; i < int(slotsPerEpoch); i++ {
-		idx := lastEpochStart + i
-		s := nextEpochStartSlot + uint64(i)
-		got := captured.Get(idx)
-		require.Equal(t, s*1000+0, got.Get(0),
-			"new epoch slot %d first element mismatch", s)
-		require.Equal(t, s*1000+uint64(ptcSize-1), got.Get(ptcSize-1),
-			"new epoch slot %d last element mismatch", s)
+		want, err := s.ComputePTC(nextEpochStartSlot + uint64(i))
+		require.NoError(t, err)
+		require.Len(t, want, ptcSize)
+		got := captured.Get(lastEpochStart + i)
+		for j, v := range want {
+			require.Equal(t, v, got.Get(j), "new epoch slot %d member %d", i, j)
+		}
+		differ = differ || got.Get(0) != captured.Get(lastEpochStart).Get(0)
 	}
+	require.True(t, differ, "every slot has the same PTC")
 }

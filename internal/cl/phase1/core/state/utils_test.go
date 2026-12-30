@@ -22,12 +22,10 @@ import (
 	"math"
 	"testing"
 
-	"github.com/n42blockchain/N42/internal/cl/abstract/mock_services"
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 )
 
 func TestValidatorSlashing(t *testing.T) {
@@ -44,14 +42,11 @@ func TestValidatorSlashing(t *testing.T) {
 }
 
 func TestValidatorFromDeposit(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	mockBeaconState := mock_services.NewMockBeaconState(ctrl)
-	mockBeaconState.EXPECT().BeaconConfig().Return(&clparams.MainnetBeaconConfig).AnyTimes()
-	mockBeaconState.EXPECT().Version().Return(clparams.DenebVersion).Times(1)
+	state := New(&clparams.MainnetBeaconConfig)
+	state.SetVersion(clparams.DenebVersion)
 
-	validator := GetValidatorFromDeposit(mockBeaconState, [48]byte{69}, common.Hash{}, uint64(99999))
+	validator := GetValidatorFromDeposit(state, [48]byte{69}, common.Hash{}, uint64(99999))
 	require.Equal(t, [48]byte{69}, validator.PublicKey())
-	ctrl.Finish()
 }
 
 func TestSyncReward(t *testing.T) {

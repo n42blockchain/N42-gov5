@@ -26,7 +26,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 )
 
-//go:generate mockgen -typed=true -destination=./mock_services/beacon_state_mock.go -package=mock_services . BeaconState
 type BeaconState interface {
 	BeaconStateBasic
 	BeaconStateExtension
@@ -107,7 +106,6 @@ type BeaconStateSSZ interface {
 	PrintLeaves()
 }
 
-//go:generate mockgen -typed=true -destination=./mock_services/beacon_state_mutator_mock.go -package=mock_services . BeaconStateMutator
 type BeaconStateMutator interface {
 	SetVersion(version clparams.StateVersion)
 	SetSlot(slot uint64)
@@ -261,7 +259,6 @@ type BeaconStateMinimal interface {
 
 // BeaconStateReader is an interface for reading the beacon state.
 //
-//go:generate mockgen -typed=true -destination=./mock_services/beacon_state_reader_mock.go -package=mock_services . BeaconStateReader
 type BeaconStateReader interface {
 	ValidatorPublicKey(index int) (common.Bytes48, error)
 	GetDomain(domainType [4]byte, epoch uint64) ([]byte, error)
