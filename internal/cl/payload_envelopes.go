@@ -84,7 +84,7 @@ type envelopeStore interface {
 }
 
 // envelopeValidator takes an envelope into fork choice and lets it be passed on
-// only if that took it. One whose block is not here yet waits in fork choice.
+// only if that took it. Unknown blocks are ignored.
 func envelopeValidator(store envelopeStore, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) pubsub.ValidatorEx {
 	return func(ctx context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 		decoded, err := utils.DecompressSnappy(msg.Data, true)

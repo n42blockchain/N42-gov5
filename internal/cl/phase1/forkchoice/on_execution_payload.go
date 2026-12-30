@@ -28,6 +28,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	"github.com/n42blockchain/N42/internal/cl/monitor"
 	"github.com/n42blockchain/N42/internal/cl/persistence/beacon_indicies"
@@ -36,10 +38,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/transition"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/bls"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
-	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
-	"github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/log/v3"
 )
 
 // errELBehind is returned by validatePayloadWithEL when the EL cannot process
@@ -355,6 +355,11 @@ func (f *ForkChoiceStore) applyEnvelopeLocked(ctx context.Context, signedEnvelop
 		return false, nil
 	}
 
+	// Ignore gossip for unknown blocks before attempting state reconstruction.
+	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)
+	if !ok || block == nil {
+		return false, fmt.Errorf("%w: block not found for %v", ErrIgnore, beaconBlockRoot)
+	}
 	// Get block state for verification.
 	// ProcessExecutionPayloadEnvelope backfills the header root as part of verification,
 	// but we don't want that to affect the canonical block state.
@@ -363,20 +368,7 @@ func (f *ForkChoiceStore) applyEnvelopeLocked(ctx context.Context, signedEnvelop
 		return false, fmt.Errorf("OnExecutionPayload: failed to get block state: %w", err)
 	}
 	if blockState == nil {
-		// Block hasn't arrived yet, queue envelope for later processing.
-		// Per spec: assert envelope.beacon_block_root in store.block_states
-		// Return an error so callers can distinguish "queued" from "applied".
-		f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
-		log.Trace("OnExecutionPayload: block not found, queuing envelope for later", "beaconBlockRoot", common.Hash(beaconBlockRoot))
-		return false, fmt.Errorf("%w: block state not found for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
-	}
-
-	// Get the block to verify it exists
-	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)
-	if !ok || block == nil {
-		f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
-		log.Trace("OnExecutionPayload: block not found in fork graph, queuing envelope", "beaconBlockRoot", common.Hash(beaconBlockRoot))
-		return false, fmt.Errorf("%w: block not found in fork graph for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
+		return false, fmt.Errorf("%w: block state not found for %v", ErrIgnore, beaconBlockRoot)
 	}
 
 	// Validate envelope against block (bid matching + signature verification)
@@ -483,8 +475,7 @@ func (f *ForkChoiceStore) StoreAnchorEnvelope(blockRoot common.Hash, signedEnvel
 
 // OnExecutionPayload processes an incoming execution payload envelope.
 // Run upon receiving a new execution payload from the builder.
-// If the corresponding block hasn't arrived yet, the envelope is queued and processed
-// when the block is received via OnBlock.
+// Unknown blocks are ignored. Sync fetches missing envelopes by root.
 //
 // Parameters:
 //   - checkBlobData: if true, verify blob data availability via PeerDAS before processing
