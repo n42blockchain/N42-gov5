@@ -207,70 +207,49 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(block *cltypes.BeaconBlock, bl
 //
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) shouldApplyProposerBoostGloas(proposerBoostRoot common.Hash) bool {
-	// Get the boosted block
-	boostBlock, ok := f.forkGraph.GetBlock(proposerBoostRoot)
-	if !ok || boostBlock == nil {
+	boostBlock, ok := f.forkGraph.GetHeader(proposerBoostRoot)
+	if !ok {
 		return false
 	}
 
-	parentRoot := boostBlock.Block.ParentRoot
-	slot := boostBlock.Block.Slot
+	parentRoot := boostBlock.ParentRoot
+	slot := boostBlock.Slot
 
-	// Get the parent block
-	parentBlock, ok := f.forkGraph.GetBlock(parentRoot)
-	if !ok || parentBlock == nil {
+	parentBlock, ok := f.forkGraph.GetHeader(parentRoot)
+	if !ok {
 		return false
 	}
 
-	// Apply boost if parent not from previous slot
-	if parentBlock.Block.Slot+1 < slot {
+	if parentBlock.Slot+1 < slot {
 		return true
 	}
 
-	// Apply boost if parent not weak
 	if !f.isHeadWeak(parentRoot) {
 		return true
 	}
 
-	// Parent is weak and from previous slot.
-	// Apply boost only if there are no equivocating blocks:
-	// blocks by the same proposer at the same slot that are PTC-timely.
-	parentProposerIndex := parentBlock.Block.ProposerIndex
+	parentProposerIndex := parentBlock.ProposerIndex
 	hasEquivocation := false
-
-	// Iterate over all known head blocks to find equivocations.
-	// We check the headSet and also walk the fork graph's children to cover
-	// all blocks at relevant slots.
 	f.blockTimeliness.Range(func(key, value any) bool {
 		root := key.(common.Hash)
 		timeliness := value.([clparams.NumBlockTimelinessDeadlines]bool)
 
-		// Skip the parent root itself
 		if root == parentRoot {
 			return true
 		}
-
-		// Check PTC timeliness (block arrived before PTC deadline)
 		if !timeliness[clparams.PtcTimelinessIndex] {
 			return true
 		}
-
-		// Get the block to check proposer and slot
-		blk, blkOk := f.forkGraph.GetBlock(root)
-		if !blkOk || blk == nil {
+		blk, blkOk := f.forkGraph.GetHeader(root)
+		if !blkOk {
 			return true
 		}
-
-		// Check same proposer, adjacent slot, and not the parent
-		if blk.Block.ProposerIndex == parentProposerIndex &&
-			blk.Block.Slot+1 == slot {
+		if blk.ProposerIndex == parentProposerIndex && blk.Slot+1 == slot {
 			hasEquivocation = true
-			return false // stop iteration
+			return false
 		}
-
 		return true
 	})
-
 	return !hasEquivocation
 }
 
