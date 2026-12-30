@@ -43,8 +43,11 @@ type importStore interface {
 }
 
 const (
-	// maxWalkBack bounds the blocks held while walking back to a known parent.
-	maxWalkBack = 256
+	// maxWalkBack and maxWalkBackBytes bound the blocks held while walking back to
+	// a known parent: no signature has been checked yet. A branch that is longer,
+	// which takes a long time without finality, is not reached.
+	maxWalkBack      = 256
+	maxWalkBackBytes = 256 << 20
 	// walkBackTries is how often one block is asked for, each time from any peer.
 	walkBackTries = 3
 	// walkBackPause is the time between a walk that failed and the next one.
@@ -60,6 +63,7 @@ type blockImporter struct {
 	blocksByRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error)
 
 	slotsPerEpoch uint64
+	maxBytes      int // of the blocks held in a walk back
 
 	mu        sync.Mutex // one block at a time, as keepState needs the state of the block just taken
 	keptEpoch uint64     // the last epoch with a state on disk
@@ -107,6 +111,7 @@ func (b *blockImporter) missingParents(ctx context.Context, blk *cltypes.SignedB
 			b.nextWalk = time.Now().Add(walkBackPause)
 		}
 	}()
+	size := 0
 	final := b.store.FinalizedCheckpoint().Epoch * b.slotsPerEpoch
 	for child := blk; !known(child.Block.ParentRoot); {
 		if len(missing) == maxWalkBack {
@@ -118,6 +123,9 @@ func (b *blockImporter) missingParents(ctx context.Context, blk *cltypes.SignedB
 		}
 		if parent.Block.Slot >= child.Block.Slot || parent.Block.Slot <= final {
 			return nil, fmt.Errorf("walk back: slot %d below slot %d, final %d", parent.Block.Slot, child.Block.Slot, final)
+		}
+		if size += parent.EncodingSizeSSZ(); size > b.maxBytes {
+			return nil, errors.New("walk back: too many bytes")
 		}
 		missing = append(missing, parent)
 		child = parent

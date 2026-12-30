@@ -139,6 +139,13 @@ type lowFinal struct {
 
 func (l lowFinal) FinalizedCheckpoint() solid.Checkpoint { return solid.Checkpoint{Epoch: l.epoch} }
 
+func sizes(blocks []*cltypes.SignedBeaconBlock) (n int) {
+	for _, blk := range blocks {
+		n += blk.EncodingSizeSSZ()
+	}
+	return n
+}
+
 // A block whose parents were never seen is taken once they are fetched by root.
 func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
 	c, _, steps := openVectorCase(t, "votes", t.TempDir())
@@ -158,6 +165,7 @@ func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
 	for name, tc := range map[string]struct {
 		give   int // index of the block given
 		epoch  uint64
+		bytes  int
 		answer func(i int) []*cltypes.SignedBeaconBlock
 		asked  int
 		ok     bool
@@ -166,6 +174,8 @@ func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
 		"parent known":    {give: 12, ok: true},
 		"far above":       {give: 21},
 		"below the final": {give: 19, epoch: 3, asked: 4},
+		"too many bytes":  {give: 19, bytes: sizes(blocks[17:19]), asked: 3},
+		"just in size":    {give: 19, bytes: sizes(blocks[12:19]), asked: 7, ok: true},
 		"wrong block":     {give: 19, answer: func(int) []*cltypes.SignedBeaconBlock { return []*cltypes.SignedBeaconBlock{nil, blocks[0]} }, asked: 3},
 		"no answer":       {give: 19, answer: func(int) []*cltypes.SignedBeaconBlock { return nil }, asked: 3},
 	} {
@@ -173,7 +183,10 @@ func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
 			_, fc, _ := openVectorCase(t, "votes", t.TempDir())
 			fc.OnTick(blocks[len(blocks)-1].Block.Slot * c.cfg.SecondsPerSlot)
 			asked := 0
-			b := &blockImporter{slotsPerEpoch: c.cfg.SlotsPerEpoch, store: lowFinal{fc, tc.epoch}, blocksByRoot: func(_ context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
+			if tc.bytes == 0 {
+				tc.bytes = maxWalkBackBytes
+			}
+			b := &blockImporter{maxBytes: tc.bytes, slotsPerEpoch: c.cfg.SlotsPerEpoch, store: lowFinal{fc, tc.epoch}, blocksByRoot: func(_ context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
 				asked++
 				i := slices.Index(roots, root)
 				if tc.answer != nil {

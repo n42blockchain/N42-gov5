@@ -193,7 +193,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc)
-	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, maxBytes: maxWalkBackBytes, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
 		return envs, err
 	}, blocksByRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
