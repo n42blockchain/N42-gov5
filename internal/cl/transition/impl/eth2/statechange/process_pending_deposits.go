@@ -4,6 +4,7 @@ package statechange
 
 import (
 	"github.com/n42blockchain/N42/internal/cl/abstract"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/monitor"
@@ -22,6 +23,9 @@ func ProcessPendingDeposits(s abstract.BeaconState) {
 		isChurnLimitReached    = false
 		finalizedSlot          = s.FinalizedCheckpoint().Epoch * s.BeaconConfig().SlotsPerEpoch
 	)
+	if s.Version() >= clparams.GloasVersion {
+		availableForProcessing = s.GetDepositBalanceToConsume() + state.GetActivationChurnLimit(s)
+	}
 	s.GetPendingDeposits().Range(func(i int, d *solid.PendingDeposit, length int) bool {
 		// Do not process deposit requests if Eth1 bridge deposits are not yet applied.
 		if d.Slot > s.BeaconConfig().GenesisSlot && s.Eth1DepositIndex() < s.GetDepositRequestsStartIndex() {

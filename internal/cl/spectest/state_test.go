@@ -56,6 +56,9 @@ func (c vector) stateCase() (string, string) {
 		cfg.ChurnLimitQuotient = 32
 		cfg.MinPerEpochChurnLimitElectra = 64_000_000_000
 		cfg.MaxPerEpochActivationExitChurnLimit = 128_000_000_000
+		cfg.ChurnLimitQuotientGloas = 16
+		cfg.ConsolidationChurnLimitQuotient = 32
+		cfg.MaxPerEpochActivationChurnLimitGloas = 128_000_000_000
 		cfg.GenesisForkVersion = 1
 		cfg.AltairForkVersion, cfg.BellatrixForkVersion, cfg.CapellaForkVersion = 0x01000001, 0x02000001, 0x03000001
 		cfg.DenebForkVersion, cfg.ElectraForkVersion, cfg.FuluForkVersion, cfg.GloasForkVersion = 0x04000001, 0x05000001, 0x06000001, 0x07000001
