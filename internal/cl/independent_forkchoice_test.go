@@ -18,6 +18,7 @@ package cl
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
@@ -149,5 +150,38 @@ func TestResolveHeadExec_PropagatesGetHeadError(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("expected ok=false on GetHead error")
+	}
+}
+
+// Peers have to hear of our head and finality when one of them moves, and again
+// if telling them failed.
+func TestStatusIsToldWhenHeadOrFinalityMoves(t *testing.T) {
+	r := &fakeHeadResolver{headRoot: common.Hash{1}, headSlot: 5, finalizedRoot: common.Hash{9}}
+	var told []common.Hash
+	var refuse error
+	s := &statusTeller{set: func(finalized common.Hash, _ uint64, head common.Hash, slot uint64) error {
+		if slot != r.headSlot {
+			t.Fatalf("slot %d, want %d", slot, r.headSlot)
+		}
+		told = append(told, finalized, head)
+		return refuse
+	}}
+	for i, step := range []struct {
+		change func()
+		ok     bool
+		want   []common.Hash
+	}{
+		{func() {}, true, []common.Hash{{9}, {1}}},
+		{func() {}, true, nil},
+		{func() { r.headRoot, r.headSlot = common.Hash{2}, 6 }, true, []common.Hash{{9}, {2}}},
+		{func() { r.finalizedRoot, refuse = common.Hash{8}, errors.New("offline") }, false, []common.Hash{{8}, {2}}},
+		{func() { refuse = nil }, true, []common.Hash{{8}, {2}}},
+		{func() { r.headErr = errors.New("no head") }, false, nil},
+	} {
+		told = nil
+		step.change()
+		if err := s.tell(r); (err == nil) != step.ok || !slices.Equal(told, step.want) {
+			t.Fatalf("step %d: told %v, want %v: %v", i, told, step.want, err)
+		}
 	}
 }
