@@ -295,3 +295,25 @@ func TestStructLoggerMemoryWords(t *testing.T) {
 		t.Fatalf("unexpected memory words: %v", words)
 	}
 }
+
+func TestStructLoggerFailedStorage(t *testing.T) {
+	l := NewStructLogger(nil)
+	l.env = newLoggerEVM(t)
+	scope := func(key, value uint64) *vm.ScopeContext {
+		return newLoggerScope(t, common.Address{}, []uint256.Int{*uint256.NewInt(value), *uint256.NewInt(key)}, nil)
+	}
+	l.CaptureState(0, vm.SSTORE, 50000, 20000, scope(1, 7), nil, 1, nil)
+	l.CaptureState(1, vm.SSTORE, 10, 0, scope(2, 8), nil, 1, vm.ErrOutOfGas)
+	failed := scope(1, 9)
+	l.CaptureState(2, vm.SSTORE, 30000, 5000, failed, nil, 1, nil)
+	l.CaptureFault(2, vm.SSTORE, 30000, 5000, failed, 1, vm.ErrWriteProtection)
+	l.CaptureState(3, vm.SSTORE, 30000, 20000, scope(3, 10), nil, 1, nil)
+	logs := l.StructLogs()
+	if logs[1].Storage != nil || logs[2].Storage != nil {
+		t.Error("failed writes emitted storage")
+	}
+	key := uint256.NewInt(1).Bytes32()
+	if len(logs[0].Storage) != 1 || len(logs[3].Storage) != 2 || logs[3].Storage[key] != uint256.NewInt(7).Bytes32() {
+		t.Error("failed writes changed the snapshot")
+	}
+}
