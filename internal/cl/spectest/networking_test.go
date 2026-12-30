@@ -41,12 +41,18 @@ import (
 
 // gossipMeta represents the meta.yaml structure for gossip networking tests.
 type gossipMeta struct {
+	Headers []struct {
+		Root   string `yaml:"block_root"`
+		Header string
+	} `yaml:"seen_partial_data_column_headers"`
 	Blocks   []gossipBlock
 	Topic    string          `yaml:"topic"`
 	Messages []gossipMessage `yaml:"messages"`
 }
 
 type gossipMessage struct {
+	Group         string `yaml:"group_id"`
+	Column        uint64 `yaml:"column_index"`
 	CurrentTimeMS uint64 `yaml:"current_time_ms"`
 	SubnetID      uint64 `yaml:"subnet_id"`
 	Message       string `yaml:"message"`
@@ -557,6 +563,8 @@ func (c vector) custody() (string, string) {
 
 func (c vector) networking() (string, string) {
 	switch c.handler {
+	case "gossip_data_column_sidecar", "gossip_partial_data_column_sidecar":
+		return c.columnGossip()
 	case "gossip_beacon_block":
 		return c.blockGossip()
 	case "gossip_execution_payload_bid", "gossip_execution_payload_envelope", "gossip_proposer_preferences", "gossip_payload_attestation_message":
