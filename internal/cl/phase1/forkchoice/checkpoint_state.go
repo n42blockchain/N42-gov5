@@ -122,40 +122,39 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 }
 
 // getAttestingIndicies retrieves the beacon committee.
-func (c *checkpointState) getAttestingIndicies(attestation *solid.Attestation, aggregationBits []byte) ([]uint64, error) {
+func (c *checkpointState) getAttestingIndicies(attestation *solid.Attestation) ([]uint64, error) {
 	// First get beacon committee
 	slot := attestation.Data.Slot
 	epoch := c.epochAtSlot(slot)
-	cIndex := attestation.Data.CommitteeIndex
-	clversion := c.beaconConfig.GetCurrentStateVersion(epoch)
-	if clversion.AfterOrEqual(clparams.ElectraVersion) {
-		index, err := attestation.GetCommitteeIndexFromBits()
-		if err != nil {
-			return nil, err
+	committees := []int{int(attestation.Data.CommitteeIndex)}
+	if c.beaconConfig.GetCurrentStateVersion(epoch).AfterOrEqual(clparams.ElectraVersion) {
+		committees = attestation.CommitteeBits.GetOnIndices()
+		if len(committees) == 0 {
+			return nil, errors.New("no committee bits set in electra attestation")
 		}
-		cIndex = index
 	}
 
-	// Compute shuffled indicies
-	lenIndicies := uint64(len(c.shuffledSet))
-	committeesPerSlot := c.committeeCount(epoch, lenIndicies)
-	count := committeesPerSlot * c.beaconConfig.SlotsPerEpoch
-	index := (slot%c.beaconConfig.SlotsPerEpoch)*committeesPerSlot + cIndex
-	start := (lenIndicies * index) / count
-	end := (lenIndicies * (index + 1)) / count
-	committee := c.shuffledSet[start:end]
-
-	attestingIndices := []uint64{}
-	for i, member := range committee {
-		bitIndex := i % 8
-		sliceIndex := i / 8
-		if sliceIndex >= len(aggregationBits) {
-			return nil, fmt.Errorf("getAttestingIndicies: committee is too big, committeeOffset: %d, aggrBitsLen: %d, committeeSize: %d",
-				sliceIndex, len(aggregationBits), len(committee))
+	size := uint64(len(c.shuffledSet))
+	perSlot := c.committeeCount(epoch, size)
+	count := perSlot * c.beaconConfig.SlotsPerEpoch
+	bits := attestation.AggregationBits
+	offset := 0
+	var attestingIndices []uint64
+	for _, committee := range committees {
+		if uint64(committee) >= perSlot {
+			return nil, errors.New("committee index out of range")
 		}
-		if (aggregationBits[sliceIndex] & (1 << bitIndex)) > 0 {
-			attestingIndices = append(attestingIndices, member)
+		index := (slot%c.beaconConfig.SlotsPerEpoch)*perSlot + uint64(committee)
+		members := c.shuffledSet[size*index/count : size*(index+1)/count]
+		if offset+len(members) > bits.Bits() {
+			return nil, errors.New("aggregation bits shorter than selected committees")
 		}
+		for i, member := range members {
+			if bits.GetBitAt(offset + i) {
+				attestingIndices = append(attestingIndices, member)
+			}
+		}
+		offset += len(members)
 	}
 	return attestingIndices, nil
 }

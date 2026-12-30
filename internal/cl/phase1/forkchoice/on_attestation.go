@@ -111,10 +111,7 @@ func (f *ForkChoiceStore) verifyAttestationWithCheckpointState(
 		return nil, errors.New("target state does not exist")
 	}
 	// Now we need to find the attesting indicies.
-	attestationIndicies, err = targetState.getAttestingIndicies(
-		attestation,
-		attestation.AggregationBits.Bytes(),
-	)
+	attestationIndicies, err = targetState.getAttestingIndicies(attestation)
 	if err != nil {
 		return nil, err
 	}
