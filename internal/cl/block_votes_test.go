@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -237,4 +239,20 @@ func TestBadSignatureDoesNotPoisonBlockRoot(t *testing.T) {
 		return
 	}
 	t.Fatal("missing block")
+}
+
+func TestForkChoiceTickAtSecondBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		time.Sleep(750 * time.Millisecond)
+		var last uint64
+		go (&Service{ctx: ctx}).forkChoiceTickLoop(func(now uint64) { last = now })
+		synctest.Wait()
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if last != uint64(time.Now().Unix()) {
+			t.Fatal("fork choice still on the previous second")
+		}
+	})
 }

@@ -192,7 +192,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	log.Info("Caplin independent fork choice: sentinel started — running attestation-weighted head selection")
 
 	// 4. Drive loops.
-	go s.forkChoiceTickLoop(fc)
+	go s.forkChoiceTickLoop(fc.OnTick)
 	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, maxBytes: maxWalkBackBytes, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
 		return envs, err
@@ -238,15 +238,18 @@ func newForkChoice(dir string, anchorState *state2.CachingBeaconState, beaconCfg
 
 // forkChoiceTickLoop advances the fork-choice clock (slot boundaries, proposer
 // boost reset, etc.).
-func (s *Service) forkChoiceTickLoop(fc *forkchoice.ForkChoiceStore) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+func (s *Service) forkChoiceTickLoop(tick func(uint64)) {
+	// Slots start at whole Unix seconds, independent of process start time.
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
-			fc.OnTick(uint64(time.Now().Unix()))
+		case <-timer.C:
+			now := time.Now()
+			tick(uint64(now.Unix()))
+			timer.Reset(time.Until(now.Truncate(time.Second).Add(time.Second)))
 		}
 	}
 }
