@@ -24,13 +24,24 @@ import (
 	"fmt"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/raw"
 	log "github.com/n42blockchain/N42/internal/cl/depshim/log/v3"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/raw"
 
 	"github.com/n42blockchain/N42/internal/cl/utils"
 )
 
 func ComputeProposerIndex(b *raw.BeaconState, indices []uint64, seed [32]byte) (uint64, error) {
+	if b.Version() >= clparams.GloasVersion {
+		filtered, err := filterSlashedValidators(b, indices)
+		if err != nil {
+			return 0, err
+		}
+		selected, err := ComputeBalanceWeightedSelection(b, filtered, seed, 1, true)
+		if err != nil {
+			return 0, err
+		}
+		return selected[0], nil
+	}
 	if len(indices) == 0 {
 		return 0, nil
 	}
@@ -117,6 +128,16 @@ func ComputeProposerIndices(b *raw.BeaconState, epoch uint64, seed [32]byte, ind
 	proposerIndices := make([]uint64, b.BeaconConfig().SlotsPerEpoch)
 
 	clVersion := b.Version()
+	if clVersion >= clparams.GloasVersion {
+		var err error
+		indices, err = filterSlashedValidators(b, indices)
+		if err != nil {
+			return nil, err
+		}
+		if len(indices) == 0 {
+			return nil, errors.New("ComputeProposerIndices: no unslashed validators")
+		}
+	}
 	// Generate seed for each slot
 	input := make([]byte, 40)
 	copy(input, seed[:])
@@ -236,4 +257,18 @@ func ComputeBalanceWeightedAcceptance(s *raw.BeaconState, index uint64, seed [32
 	effectiveBalance := validator.EffectiveBalance()
 
 	return effectiveBalance*maxRandomValue >= s.BeaconConfig().MaxEffectiveBalanceElectra*randomValue
+}
+
+func filterSlashedValidators(s *raw.BeaconState, indices []uint64) ([]uint64, error) {
+	filtered := make([]uint64, 0, len(indices))
+	for _, index := range indices {
+		validator, err := s.ValidatorForValidatorIndex(int(index))
+		if err != nil {
+			return nil, fmt.Errorf("filterSlashedValidators: unable to get validator %d: %w", index, err)
+		}
+		if !validator.Slashed() {
+			filtered = append(filtered, index)
+		}
+	}
+	return filtered, nil
 }
