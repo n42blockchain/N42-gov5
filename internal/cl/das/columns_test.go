@@ -28,3 +28,21 @@ func TestColumnPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestCustodyStatus(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	plan, err := NewColumnPlan([32]byte{}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	low := uint64(0)
+	s := CustodyStatus{Plan: plan, Count: cfg.CustodyRequirement, Anchor: 9, Lowest: func() uint64 { return low }}
+	held, err := s.GetMyCustodyColumns()
+	if err != nil || len(held) != 4 || s.GetRealCgc() != 4 || s.GetAdvertisedCgc() != 4 || s.IsSupernode() || s.GetEarliestAvailableSlot() != 10 {
+		t.Fatalf("wrong custody status: %v %v", held, err)
+	}
+	low = 18
+	if s.GetEarliestAvailableSlot() != 18 {
+		t.Fatal("advertised pruned history")
+	}
+}

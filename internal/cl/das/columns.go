@@ -76,3 +76,23 @@ func NewColumnPlan(id [32]byte, cfg *clparams.BeaconChainConfig) (ColumnPlan, er
 	}
 	return ColumnPlan{Custody: custody, Samples: samples}, nil
 }
+
+// CustodyStatus describes the non-validator follower. The checkpoint is a
+// state only, and the graph can discard older blocks after finalization.
+type CustodyStatus struct {
+	Plan          ColumnPlan
+	Count, Anchor uint64
+	Lowest        func() uint64
+}
+
+func (s CustodyStatus) GetEarliestAvailableSlot() uint64 { return max(s.Anchor+1, s.Lowest()) }
+func (s CustodyStatus) GetRealCgc() uint64               { return s.Count }
+func (s CustodyStatus) GetAdvertisedCgc() uint64         { return s.Count }
+func (s CustodyStatus) IsSupernode() bool                { return len(s.Plan.Custody) == 128 }
+func (s CustodyStatus) GetMyCustodyColumns() (map[uint64]bool, error) {
+	held := make(map[uint64]bool, len(s.Plan.Custody))
+	for _, i := range s.Plan.Custody {
+		held[i] = true
+	}
+	return held, nil
+}

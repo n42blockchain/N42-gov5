@@ -65,6 +65,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
+	"github.com/n42blockchain/N42/internal/p2p/enr"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
@@ -180,6 +181,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		log.Error("Caplin column storage failed", "err", err)
 		return
 	}
+	custody := das.CustodyStatus{Plan: plan, Count: beaconCfg.CustodyRequirement, Anchor: anchorState.Slot(), Lowest: fc.LowestAvailableSlot}
 	sentinelClient, _, err := sentinelservice.StartSentinelService(
 		s.ctx,
 		&clsentinel.SentinelConfig{
@@ -193,7 +195,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		ethClock,
 		fc,
 		sampler,
-		peerdasstate.NoopPeerDasState{},
+		custody,
 		p2pManager,
 		logger,
 	)
@@ -202,6 +204,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		return
 	}
 
+	p2pManager.LocalNode().Set(enr.WithEntry(networkConfig.CgcKey, custody.GetAdvertisedCgc()))
 	beaconRpc := rpc.NewBeaconRpcP2P(s.ctx, sentinelClient, beaconCfg, ethClock, anchorState)
 	if err := beaconRpc.SetStatus(anchorRoot, fc.FinalizedCheckpoint().Epoch, anchorRoot, anchorState.Slot()); err != nil {
 		log.Warn("Caplin independent fork choice: SetStatus failed", "err", err)

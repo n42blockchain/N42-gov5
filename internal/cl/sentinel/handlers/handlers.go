@@ -1,14 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Ported from erigon cl/sentinel/handlers (import paths rewritten). For the B+
-// block-gossip-first transport (#34) the handler registration is trimmed to
-// the block + heartbeat req/resp protocols: blocks-by-range/root/head, ping,
-// goodbye, status(V1/V2), metadata(V1/V2/V3). The light-client, blob,
-// data-column and execution-payload-envelope handlers are intentionally not
-// ported (their req/resp protocols are not exercised by block-only fork
-// choice). The NewConsensusHandlers signature is kept identical so the sentinel
-// wiring is unchanged when those handlers are added later.
+// Ported from erigon cl/sentinel/handlers (import paths rewritten).
 
 //go:build n42el
 
@@ -26,6 +19,7 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	peerdasstate "github.com/n42blockchain/N42/internal/cl/das/state"
+	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 	"github.com/n42blockchain/N42/internal/cl/persistence/blob_storage"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/communication"
@@ -33,7 +27,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/sentinel/handshake"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/peers"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -117,6 +110,10 @@ func NewConsensusHandlers(
 	if c.enableBlocks {
 		hm[communication.BeaconBlocksByRangeProtocolV2] = c.beaconBlocksByRangeHandler
 		hm[communication.BeaconBlocksByRootProtocolV2] = c.beaconBlocksByRootHandler
+		if c.dataColumnStorage != nil && c.forkChoiceReader != nil && c.peerdasStateReader != nil && c.peerdasStateReader.GetRealCgc() > 0 {
+			hm[communication.DataColumnSidecarsByRangeProtocolV1] = c.columnsByRange
+			hm[communication.DataColumnSidecarsByRootProtocolV1] = c.columnsByRoot
+		}
 		// NB: blocks-by-head (consensus-specs PR #5181, Fulu) is intentionally
 		// not wired — N42's cltypes/communication predate it, and blocks-by-
 		// range/root already cover the B+ block-only sync path.
