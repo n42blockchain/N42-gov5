@@ -595,6 +595,8 @@ type BeaconChainConfig struct {
 	GloasForkVersion     ConfigForkVersion `yaml:"GLOAS_FORK_VERSION" spec:"true" json:"GLOAS_FORK_VERSION"`            // GloasForkVersion is used to represent the fork version for Gloas (Glamsterdam).
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 
+	AttesterSlashingsDisabledEpoch uint64 `yaml:"ATTESTER_SLASHINGS_DISABLED_EPOCH" spec:"true" json:"ATTESTER_SLASHINGS_DISABLED_EPOCH,string"`
+
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
 	// New values introduced in Altair hard fork 1.
@@ -922,6 +924,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	DomainPtcAttester:                 utils.Uint32ToBytes4(0x0C000000),
 	DomainProposerPreferences:         utils.Uint32ToBytes4(0x0D000000),
 
+	AttesterSlashingsDisabledEpoch: 501248,
+
 	// Prysm constants.
 	ConfigName: "mainnet",
 	PresetBase: "mainnet",
@@ -1075,6 +1079,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if err := yaml.Unmarshal(b, &presetProbe); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
+	beaconCfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	if presetProbe.PresetBase == "minimal" {
 		ApplyMinimalPreset(beaconCfg)
 	}
@@ -1098,6 +1103,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 // https://github.com/ethereum/consensus-specs/tree/dev/presets/minimal
 func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	cfg.PresetBase = "minimal"
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 
 	// Phase0 preset differences
 	cfg.SecondsPerSlot = 6
@@ -1143,6 +1149,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 func sepoliaConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.MinGenesisTime = 1655647200
 	cfg.GenesisDelay = 86400
 	cfg.MinGenesisActiveValidatorCount = 1300
@@ -1178,6 +1185,7 @@ func sepoliaConfig() BeaconChainConfig {
 
 func hoodiConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.ConfigName = "hoodi"
 	cfg.MinGenesisActiveValidatorCount = 16384
 	cfg.MinGenesisTime = 1742212800
@@ -1230,6 +1238,7 @@ func hoodiConfig() BeaconChainConfig {
 
 func bloatnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.ConfigName = "testnet"
 	cfg.MinGenesisActiveValidatorCount = 500
 	cfg.MinGenesisTime = 1771423200 // 2026-Feb-19 02:00:00 AM UTC
@@ -1287,6 +1296,7 @@ func bloatnetConfig() BeaconChainConfig {
 
 func gnosisConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.PresetBase = "gnosis"
 	cfg.MinGenesisTime = 1638968400
 	cfg.MinGenesisActiveValidatorCount = 4096
@@ -1335,6 +1345,7 @@ func gnosisConfig() BeaconChainConfig {
 
 func chiadoConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = math.MaxUint64
 	cfg.PresetBase = "gnosis"
 	cfg.MinGenesisTime = 1665396000
 	cfg.MinGenesisActiveValidatorCount = 6000

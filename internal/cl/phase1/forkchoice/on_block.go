@@ -133,6 +133,9 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	// Validate parent payload status path early (before expensive operations)
 	blockEpoch := f.computeEpochAtSlot(block.Block.Slot)
 	blockVersion := f.beaconCfg.GetCurrentStateVersion(blockEpoch)
+	if blockVersion >= clparams.FuluVersion && blockEpoch >= f.beaconCfg.AttesterSlashingsDisabledEpoch && block.Block.Body.AttesterSlashings.Len() != 0 {
+		return errors.New("attester slashings disabled at block epoch")
+	}
 	isGloas := blockVersion >= clparams.GloasVersion
 	if isGloas {
 		if err := f.validateParentPayloadPath(block.Block); err != nil {
