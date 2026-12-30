@@ -99,6 +99,19 @@ func (c vector) forkChoice() (string, string) {
 			b := cltypes.NewSignedBeaconBlock(c.cfg, c.v)
 			c.decode(b, c.ssz(filepath.Base(x.Block)))
 			err = fc.OnBlock(context.Background(), b, false, true, false)
+			if err == nil && (x.Valid == nil || *x.Valid) {
+				// A valid block step also delivers its votes and slashings to the store.
+				for j := 0; j < b.Block.Body.Attestations.Len(); j++ {
+					if err = fc.OnAttestation(b.Block.Body.Attestations.Get(j), true, true); err != nil {
+						return "fail", fmt.Sprintf("block attestation at step %d: %v", i, err)
+					}
+				}
+				for j := 0; j < b.Block.Body.AttesterSlashings.Len(); j++ {
+					if err = fc.OnAttesterSlashing(b.Block.Body.AttesterSlashings.Get(j), false); err != nil {
+						return "fail", fmt.Sprintf("block slashing at step %d: %v", i, err)
+					}
+				}
+			}
 		case x.Attestation != "":
 			a := new(solid.Attestation)
 			c.decode(a, c.ssz(filepath.Base(x.Attestation)))
