@@ -40,10 +40,6 @@ func (c vector) has(name string) bool {
 }
 
 func (c vector) stateCase() (string, string) {
-
-	if c.handler == "builder_deposit_request" || c.handler == "builder_exit_request" {
-		return "not-run", "no builder request processor"
-	}
 	var meta metadata
 	if c.has("meta.yaml") {
 		c.yaml("meta", &meta)
@@ -176,6 +172,10 @@ func (c vector) operation(s *state.CachingBeaconState, m *eth2.Impl) error {
 			return fmt.Errorf("invalid operation signature")
 		}
 		return err
+	case "builder_deposit_request":
+		return m.ProcessBuilderDepositRequest(s, read(c.handler, "BuilderDepositRequest").(*solid.BuilderDepositRequest))
+	case "builder_exit_request":
+		return m.ProcessBuilderExitRequest(s, read(c.handler, "BuilderExitRequest").(*solid.BuilderExitRequest))
 	case "deposit_request":
 		return m.ProcessDepositRequest(s, read(c.handler, "DepositRequest").(*solid.DepositRequest))
 	case "withdrawal_request":

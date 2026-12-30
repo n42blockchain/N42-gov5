@@ -8,33 +8,33 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	state2 "github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/bls"
-	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/stretchr/testify/require"
 )
 
-// TestIsBuilderWithdrawalCredential_0x03 verifies that withdrawal credentials
-// with the 0x03 prefix are recognised as builder credentials.
-func TestIsBuilderWithdrawalCredential_0x03(t *testing.T) {
+// TestIsBuilderWithdrawalCredential_0xB0 verifies that withdrawal credentials
+// with the 0xB0 prefix are recognised as builder credentials.
+func TestIsBuilderWithdrawalCredential_0xB0(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 
 	var creds common.Hash
-	creds[0] = 0x03
+	creds[0] = 0xB0
 	copy(creds[12:], common.HexToAddress("0xdeadbeef").Bytes())
 
 	require.True(t, state2.IsBuilderWithdrawalCredential(creds, &cfg),
-		"0x03 prefix must be recognised as builder withdrawal credential")
+		"0xB0 prefix must be recognised as builder withdrawal credential")
 }
 
-// TestIsBuilderWithdrawalCredential_NotBuilder tests that non-0x03 prefixes
+// TestIsBuilderWithdrawalCredential_NotBuilder tests that non-0xB0 prefixes
 // are not classified as builder credentials.
 func TestIsBuilderWithdrawalCredential_NotBuilder(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 
-	for _, prefix := range []byte{0x00, 0x01, 0x02, 0x04, 0xFF} {
+	for _, prefix := range []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0xFF} {
 		var creds common.Hash
 		creds[0] = prefix
 		require.False(t, state2.IsBuilderWithdrawalCredential(creds, &cfg),
@@ -43,10 +43,10 @@ func TestIsBuilderWithdrawalCredential_NotBuilder(t *testing.T) {
 }
 
 // TestApplyDepositForBuilder_NewBuilder_WithValidSignature verifies that a
-// new builder deposit with 0x03 credentials and a valid signature creates
+// new builder deposit with 0xB0 credentials and a valid signature creates
 // a builder entry in the state registry.
 //
-// This covers the routing path: deposit with 0x03 prefix → ApplyDepositForBuilder
+// This covers the routing path: deposit with 0xB0 prefix → ApplyDepositForBuilder
 // → IsValidDepositSignature → AddBuilderToRegistry.
 func TestApplyDepositForBuilder_NewBuilder_WithValidSignature(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
@@ -58,7 +58,7 @@ func TestApplyDepositForBuilder_NewBuilder_WithValidSignature(t *testing.T) {
 	pubkey, creds, amount, sig := makeValidBuilderDeposit(t, &cfg)
 
 	// Pre-conditions.
-	require.Equal(t, byte(0x03), creds[0])
+	require.Equal(t, byte(0xB0), creds[0])
 	require.True(t, state2.IsBuilderWithdrawalCredential(creds, &cfg))
 
 	slot := uint64(100)
@@ -70,7 +70,7 @@ func TestApplyDepositForBuilder_NewBuilder_WithValidSignature(t *testing.T) {
 
 	b := newBuilders.Get(0)
 	require.Equal(t, pubkey, b.Pubkey)
-	require.Equal(t, byte(0x03), b.Version, "builder Version must match creds[0]")
+	require.Equal(t, cfg.PayloadBuilderVersion, b.Version)
 	require.Equal(t, common.BytesToAddress(creds[12:]), b.ExecutionAddress)
 	require.Equal(t, amount, b.Balance)
 }
@@ -119,7 +119,7 @@ func TestApplyDepositForBuilder_InvalidSignature_Ignored(t *testing.T) {
 		creds  common.Hash
 	)
 	pubkey[0] = 0xAA
-	creds[0] = 0x03
+	creds[0] = 0xB0
 
 	state2.ApplyDepositForBuilder(s, pubkey, creds, 1e9, common.Bytes96{}, 0)
 
@@ -147,7 +147,7 @@ func makeValidBuilderDeposit(t *testing.T, cfg *clparams.BeaconChainConfig) (
 
 	feeRecipient := common.HexToAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
-	// Build withdrawal credentials: 0x03 + 11 zero bytes + 20-byte address.
+	// Build withdrawal credentials: 0xB0 + 11 zero bytes + 20-byte address.
 	withdrawalCredentials[0] = byte(cfg.BuilderWithdrawalPrefix)
 	copy(withdrawalCredentials[12:], feeRecipient.Bytes())
 

@@ -31,8 +31,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2/statechange"
 
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 
 	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 
@@ -597,12 +597,87 @@ func (I *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.
 }
 
 // ApplyParentExecutionPayload applies the effects of a full parent execution payload to state.
-// It processes execution requests (deposits, withdrawals, consolidations), queues the builder
-// payment, and updates latest_block_hash. This is the spec's apply_parent_execution_payload.
+// It settles the builder payment before processing execution requests, then updates
+// latest_block_hash. This is the spec's apply_parent_execution_payload.
 // [New in Gloas:EIP7732]
 func (I *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *cltypes.ExecutionRequests) error {
+	if requests == nil {
+		return errors.New("ApplyParentExecutionPayload: nil execution requests")
+	}
+	cfg := s.BeaconConfig()
+	withdrawalCount, consolidationCount, builderDepositCount, builderExitCount := 0, 0, 0, 0
+	if requests.Withdrawals != nil {
+		withdrawalCount = requests.Withdrawals.Len()
+	}
+	if requests.Consolidations != nil {
+		consolidationCount = requests.Consolidations.Len()
+	}
+	if requests.BuilderDeposits != nil {
+		builderDepositCount = requests.BuilderDeposits.Len()
+	}
+	if requests.BuilderExits != nil {
+		builderExitCount = requests.BuilderExits.Len()
+	}
+	requestCounts := []struct {
+		name  string
+		count int
+		limit uint64
+	}{
+		{"withdrawal", withdrawalCount, cfg.MaxWithdrawalRequestsPerPayload},
+		{"consolidation", consolidationCount, cfg.MaxConsolidationRequestsPerPayload},
+		{"builder deposit", builderDepositCount, cfg.MaxBuilderDepositRequestsPerPayload},
+		{"builder exit", builderExitCount, cfg.MaxBuilderExitRequestsPerPayload},
+	}
+	for _, requestCount := range requestCounts {
+		if uint64(requestCount.count) > requestCount.limit {
+			return fmt.Errorf("ApplyParentExecutionPayload: too many %s requests: %d > %d", requestCount.name, requestCount.count, requestCount.limit)
+		}
+	}
 	parentBid := s.GetLatestExecutionPayloadBid()
-	// Process execution requests (deposits, withdrawals, consolidations)
+	// Settle the builder payment using parent_slot.
+	beaconConfig := s.BeaconConfig()
+	parentSlot := s.LatestBlockHeader().Slot
+	slotsPerEpoch := beaconConfig.SlotsPerEpoch
+	parentEpoch := parentSlot / slotsPerEpoch
+	currentEpoch := state.Epoch(s)
+
+	var paymentIndex int
+	switch {
+	case parentEpoch == currentEpoch:
+		paymentIndex = int(slotsPerEpoch + parentSlot%slotsPerEpoch)
+	case parentEpoch+1 == currentEpoch:
+		// previous epoch
+		paymentIndex = int(parentSlot % slotsPerEpoch)
+	case parentBid.Value > 0:
+		// Parent is older than the previous epoch, its payment entry has been
+		// evicted from builder_pending_payments. Append the withdrawal directly.
+		withdrawals := s.GetBuilderPendingWithdrawals()
+		withdrawals.Append(&cltypes.BuilderPendingWithdrawal{
+			FeeRecipient: parentBid.FeeRecipient,
+			Amount:       parentBid.Value,
+			BuilderIndex: parentBid.BuilderIndex,
+		})
+		s.SetBuilderPendingWithdrawals(withdrawals)
+		paymentIndex = -1
+	default:
+		paymentIndex = -1
+	}
+
+	if paymentIndex >= 0 {
+		// settle_builder_payment: move payment to withdrawals and clear the entry
+		payments := s.GetBuilderPendingPayments()
+		payment := payments.Get(paymentIndex)
+		if payment != nil && payment.Withdrawal != nil && payment.Withdrawal.Amount > 0 {
+			withdrawals := s.GetBuilderPendingWithdrawals()
+			withdrawals.Append(payment.Withdrawal)
+			s.SetBuilderPendingWithdrawals(withdrawals)
+		}
+		payments.Set(paymentIndex, &cltypes.BuilderPendingPayment{
+			Withdrawal: &cltypes.BuilderPendingWithdrawal{},
+		})
+		s.SetBuilderPendingPayments(payments)
+	}
+
 	if requests.Deposits != nil {
 		if err := solid.RangeErr[*solid.DepositRequest](requests.Deposits, func(_ int, req *solid.DepositRequest, _ int) error {
 			return I.ProcessDepositRequest(s, req)
@@ -624,48 +699,19 @@ func (I *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *clt
 			return fmt.Errorf("ApplyParentExecutionPayload: ProcessConsolidationRequest: %w", err)
 		}
 	}
-
-	// Queue the builder payment using parent_slot (epoch-aware indexing per spec)
-	beaconConfig := s.BeaconConfig()
-	parentSlot := parentBid.Slot // spec: parent_bid.slot
-	slotsPerEpoch := beaconConfig.SlotsPerEpoch
-	parentEpoch := parentSlot / slotsPerEpoch
-	currentEpoch := state.Epoch(s)
-
-	var paymentIndex int
-	if parentEpoch == currentEpoch {
-		paymentIndex = int(slotsPerEpoch + parentSlot%slotsPerEpoch)
-	} else if parentEpoch+1 == currentEpoch {
-		// previous epoch
-		paymentIndex = int(parentSlot % slotsPerEpoch)
-	} else if parentBid.Value > 0 {
-		// Parent is older than the previous epoch, its payment entry has been
-		// evicted from builder_pending_payments. Append the withdrawal directly.
-		withdrawals := s.GetBuilderPendingWithdrawals()
-		withdrawals.Append(&cltypes.BuilderPendingWithdrawal{
-			FeeRecipient: parentBid.FeeRecipient,
-			Amount:       parentBid.Value,
-			BuilderIndex: parentBid.BuilderIndex,
-		})
-		s.SetBuilderPendingWithdrawals(withdrawals)
-		paymentIndex = -1
-	} else {
-		paymentIndex = -1
-	}
-
-	if paymentIndex >= 0 {
-		// settle_builder_payment: move payment to withdrawals and clear the entry
-		payments := s.GetBuilderPendingPayments()
-		payment := payments.Get(paymentIndex)
-		if payment != nil && payment.Withdrawal != nil && payment.Withdrawal.Amount > 0 {
-			withdrawals := s.GetBuilderPendingWithdrawals()
-			withdrawals.Append(payment.Withdrawal)
-			s.SetBuilderPendingWithdrawals(withdrawals)
+	if requests.BuilderDeposits != nil {
+		if err := solid.RangeErr[*solid.BuilderDepositRequest](requests.BuilderDeposits, func(_ int, req *solid.BuilderDepositRequest, _ int) error {
+			return I.ProcessBuilderDepositRequest(s, req)
+		}); err != nil {
+			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderDepositRequest: %w", err)
 		}
-		payments.Set(paymentIndex, &cltypes.BuilderPendingPayment{
-			Withdrawal: &cltypes.BuilderPendingWithdrawal{},
-		})
-		s.SetBuilderPendingPayments(payments)
+	}
+	if requests.BuilderExits != nil {
+		if err := solid.RangeErr[*solid.BuilderExitRequest](requests.BuilderExits, func(_ int, req *solid.BuilderExitRequest, _ int) error {
+			return I.ProcessBuilderExitRequest(s, req)
+		}); err != nil {
+			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderExitRequest: %w", err)
+		}
 	}
 
 	// Update state
@@ -1656,22 +1702,6 @@ func (I *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *sol
 		}
 	}
 
-	// [New in Gloas:EIP7732] Route builder deposits immediately
-	if s.Version() >= clparams.GloasVersion {
-		isBuilder := state.IsBuilderPubkey(s, depositRequest.PubKey)
-		_, isExistingValidator := s.ValidatorIndexByPubkey(depositRequest.PubKey)
-		hasBuilderPrefix := state.IsBuilderWithdrawalCredential(depositRequest.WithdrawalCredentials, s.BeaconConfig())
-		// Check if there's a pending deposit with valid signature for this pubkey
-		isPendingValidator := state.IsPendingValidator(s, depositRequest.PubKey)
-		// isValidator includes both existing validators and pending validators with valid signatures
-		isValidator := isExistingValidator || isPendingValidator
-
-		if isBuilder || (hasBuilderPrefix && !isValidator) {
-			state.ApplyDepositForBuilder(s, depositRequest.PubKey, depositRequest.WithdrawalCredentials, depositRequest.Amount, depositRequest.Signature, s.Slot())
-			return nil
-		}
-	}
-
 	// Add validator deposits to the queue
 	s.AppendPendingDeposit(&solid.PendingDeposit{
 		PubKey:                depositRequest.PubKey,
@@ -1797,6 +1827,54 @@ func (I *impl) processBuilderWithdrawalRequest(s abstract.BeaconState, req *soli
 	}
 
 	// Only exit builder if it has no pending withdrawals in the queue
+	pendingBalance := state.GetPendingBalanceToWithdrawForBuilder(s, uint64(builderIndex))
+	if pendingBalance > 0 {
+		return nil
+	}
+
+	s.InitiateBuilderExit(uint64(builderIndex))
+	return nil
+}
+
+func (I *impl) ProcessBuilderDepositRequest(s abstract.BeaconState, req *solid.BuilderDepositRequest) error {
+	if req == nil {
+		return errors.New("ProcessBuilderDepositRequest: nil request")
+	}
+	return state.ApplyBuilderDepositRequest(s, req)
+}
+
+func (I *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.BuilderExitRequest) error {
+	if req == nil {
+		return errors.New("ProcessBuilderExitRequest: nil request")
+	}
+	builders := s.GetBuilders()
+	if builders == nil {
+		return nil
+	}
+
+	// Find builder by pubkey
+	builderIndex := -1
+	for i := 0; i < builders.Len(); i++ {
+		builder := builders.Get(i)
+		if builder != nil && builder.Pubkey == req.PubKey {
+			builderIndex = i
+			break
+		}
+	}
+	if builderIndex < 0 {
+		return nil
+	}
+
+	builder := builders.Get(builderIndex)
+
+	if req.SourceAddress != builder.ExecutionAddress {
+		return nil
+	}
+
+	if !state.IsActiveBuilder(s, uint64(builderIndex)) {
+		return nil
+	}
+
 	pendingBalance := state.GetPendingBalanceToWithdrawForBuilder(s, uint64(builderIndex))
 	if pendingBalance > 0 {
 		return nil

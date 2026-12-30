@@ -25,10 +25,10 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/utils"
-	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	log "github.com/n42blockchain/N42/internal/cl/depshim/log/v3"
+	"github.com/n42blockchain/N42/internal/cl/utils"
+	"github.com/n42blockchain/N42/internal/cl/utils/bls"
 )
 
 func (b *CachingBeaconState) UpgradeToAltair() error {
@@ -404,7 +404,9 @@ func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 
 		if isExistingBuilder || hasBuilderCredentials {
 			// Apply deposit for builder
-			ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot)
+			if err := ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot); err != nil {
+				return err
+			}
 			continue
 		}
 

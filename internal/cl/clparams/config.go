@@ -573,6 +573,7 @@ type BeaconChainConfig struct {
 	DomainBLSToExecutionChange        common.Bytes4 `json:"-"`                                                                                              // DomainBLSToExecutionChange defines the BLS signature domain to change withdrawal addresses to ETH1 prefix
 	DomainBlobSideCar                 common.Bytes4 `yaml:"DOMAIN_BLOB_SIDECAR" spec:"true" json:"DOMAIN_BLOB_SIDECAR"`                                     // DomainBlobSideCar defines the BLS signature domain for blob sidecar verification
 	DomainBeaconBuilder               common.Bytes4 `json:"-"`                                                                                              // DomainBeaconBuilder defines the BLS signature domain for beacon builder.
+	DomainBuilderDeposit              common.Bytes4 `json:"DOMAIN_BUILDER_DEPOSIT"`                                                                         // DomainBuilderDeposit defines the BLS signature domain for builder deposits.
 	DomainPtcAttester                 common.Bytes4 `json:"-"`                                                                                              // DomainPtcAttester defines the BLS signature domain for proto-danksharding attestation verification.
 	DomainProposerPreferences         common.Bytes4 `json:"-"`                                                                                              // DomainProposerPreferences defines the BLS signature domain for proposer preferences.
 
@@ -706,6 +707,7 @@ type BeaconChainConfig struct {
 	PtcSize                             uint64     `yaml:"PTC_SIZE" spec:"true" json:"PTC_SIZE,string"`                                                                 // PtcSize is the number of validators in the Payload Timeliness Committee (preset: 512 mainnet, 16 minimal).
 	MaxPayloadAttestations              uint64     `yaml:"MAX_PAYLOAD_ATTESTATIONS" spec:"true" json:"MAX_PAYLOAD_ATTESTATIONS,string"`                                 // MaxPayloadAttestations defines the maximum number of payload attestations in a block.
 	BuilderRegistryLimit                uint64     `yaml:"BUILDER_REGISTRY_LIMIT" spec:"true" json:"BUILDER_REGISTRY_LIMIT,string"`                                     // BuilderRegistryLimit defines the upper bound of builders can participate in eth2.
+	PayloadBuilderVersion               uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                                   // PayloadBuilderVersion is the version for execution payload builders.
 	BuilderPendingWithdrawalsLimit      uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`               // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
 	BuilderDepositRequestType           ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                                // BuilderDepositRequestType is the type for builder deposit requests.
 	BuilderExitRequestType              ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                                      // BuilderExitRequestType is the type for builder exit requests.
@@ -929,6 +931,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	DomainApplicationBuilder:          utils.Uint32ToBytes4(0x00000001),
 	DomainBLSToExecutionChange:        utils.Uint32ToBytes4(0x0A000000),
 	DomainBeaconBuilder:               utils.Uint32ToBytes4(0x0B000000),
+	DomainBuilderDeposit:              utils.Uint32ToBytes4(0x0E000000),
 	DomainPtcAttester:                 utils.Uint32ToBytes4(0x0C000000),
 	DomainProposerPreferences:         utils.Uint32ToBytes4(0x0D000000),
 
@@ -1057,10 +1060,11 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	// Gloas
 	ChurnLimitQuotientGloas:             1 << 15,
 	ConsolidationChurnLimitQuotient:     1 << 16,
-	BuilderWithdrawalPrefix:             0x03,
+	BuilderWithdrawalPrefix:             0xB0,
 	PtcSize:                             512,
 	MaxPayloadAttestations:              4,
 	BuilderRegistryLimit:                1 << 40,
+	PayloadBuilderVersion:               0,
 	BuilderPendingWithdrawalsLimit:      1 << 20,
 	BuilderDepositRequestType:           0x03,
 	BuilderExitRequestType:              0x04,
