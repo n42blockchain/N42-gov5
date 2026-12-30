@@ -108,7 +108,7 @@ func (s *Service) FetchBlockByHash(hash types.Hash) {
 	s.fetchMissLock.Unlock()
 	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
 		s.observeCatchUpBlock(hash, blk.Number64().Uint64())
-		go s.alignAndImport(blk)
+		go s.alignStored(hash)
 		return
 	}
 	protoID := protocol.ID(p2p.RPCBlockByHashTopicV1 + s.cfg.p2p.Encoding().ProtocolSuffix())
@@ -195,6 +195,25 @@ func (s *Service) BlockApplied(hash types.Hash, number uint64) bool {
 	return s.blockApplied(hash, number)
 }
 
+// alignStored is alignAndImport for a block this node has stored. When a node is
+// behind, the engine asks for one stored block after another, and each walk goes
+// back over the same ancestors: they run one at a time, and one that waits holds
+// no body.
+func (s *Service) alignStored(hash types.Hash) {
+	if _, busy := s.storedWalks.LoadOrStore(hash, struct{}{}); busy {
+		return
+	}
+	defer s.storedWalks.Delete(hash)
+	s.storedWalk.Lock()
+	defer s.storedWalk.Unlock()
+	if s.ctx.Err() != nil {
+		return
+	}
+	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
+		s.alignAndImport(blk)
+	}
+}
+
 // alignAndImport imports a consensus-requested block, aligning the applied
 // branch SYNCHRONOUSLY along its parent chain in one pass: walk back through
 // locally stored ancestors until one imports (its parent is applied — the
@@ -219,7 +238,7 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 		return
 	}
 	cur := blk
-	pending := []block.IBlock{}
+	pending := []block.IBlock{} // without their bodies: they are read again for the replay
 	for depth := 0; depth < 32; depth++ {
 		if s.rejectBadBlock(s.ctx, cur) {
 			return
@@ -244,11 +263,17 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 			s.FetchBlockByHash(cur.ParentHash())
 			return
 		}
-		pending = append(pending, cur)
+		pending = append(pending, block.NewBlock(cur.Header(), nil))
 		cur = p
 	}
 	for i := len(pending) - 1; i >= 0; i-- {
-		if _, err := s.insertAuthorized([]block.IBlock{pending[i]}); err != nil {
+		next := blk
+		if i > 0 {
+			if next, _ = s.cfg.chain.GetBlockByHash(pending[i].Hash()); next == nil {
+				return
+			}
+		}
+		if _, err := s.insertAuthorized([]block.IBlock{next}); err != nil {
 			if errors.Is(err, consensus.ErrExecutionInvalid) {
 				s.setBadBlock(s.ctx, pending[i].Hash())
 			}

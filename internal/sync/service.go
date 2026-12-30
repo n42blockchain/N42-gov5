@@ -153,6 +153,10 @@ type Service struct {
 	// fetchAligning holds the hashes a fetch-on-miss response is importing
 	// (FetchBlockByHash): other peers' copies of the same block are dropped.
 	fetchAligning sync.Map
+	// storedWalks holds the walks back from stored blocks that run or wait
+	// by hash; storedWalk lets one run at a time.
+	storedWalks sync.Map
+	storedWalk  sync.Mutex
 	seenBlockLock  sync.RWMutex
 	badBlockLock   sync.RWMutex
 	badBlockCache  *lru.Cache[types.Hash, bool]
