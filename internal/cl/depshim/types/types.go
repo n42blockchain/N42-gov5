@@ -13,20 +13,15 @@
 // layer references — Header, Bloom, Withdrawal(s), RawBody, BinaryTransactions,
 // DeriveSha and BytesToBloom.
 //
-// THE METHOD BODIES ARE INTENTIONALLY STUBS. They compile but they do not do
-// the right thing at runtime. They are only invoked from the CL→EL block
-// conversion routines (Eth1Block.RlpHeader / Body / NewEth1BlockFromHeaderAndBody),
-// which run inside the execution_client adapter that is wired up in Phase 5.
-// Replace the stubs with a real implementation (either by vendoring erigon's
-// types or by bridging to N42's common/block) when Phase 5 lands.
-//
-// Until then, any code path that triggers a stub method will panic with a
-// clear message identifying the symbol — much safer than silently producing
-// wrong hashes.
+// Header hashes and payload trie roots use Ethereum encoding. Some block
+// and transaction helpers remain stubs for the execution adapter.
 
 package types
 
 import (
+	"bytes"
+	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/rlp"
 	"math/big"
 
 	"github.com/holiman/uint256"
@@ -177,31 +172,19 @@ type RawBody struct {
 // transactions used to compute the transactions root.
 type BinaryTransactions [][]byte
 
-// emptyMPTRoot is keccak256(RLP("")), the canonical empty
-// Merkle-Patricia trie root used by Ethereum for any empty list
-// (TxHash on a 0-tx block, WithdrawalsHash on a no-withdrawal
-// post-Capella block, etc.).
-var emptyMPTRoot = common.Hash{
-	0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6,
-	0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
-	0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0,
-	0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+func (txs BinaryTransactions) Len() int                             { return len(txs) }
+func (txs BinaryTransactions) EncodeIndex(i int, buf *bytes.Buffer) { buf.Write(txs[i]) }
+
+func (ws Withdrawals) Len() int { return len(ws) }
+func (ws Withdrawals) EncodeIndex(i int, buf *bytes.Buffer) {
+	if err := rlp.Encode(buf, ws[i]); err != nil {
+		panic(err)
+	}
 }
 
-// DeriveSha computes the Merkle-Patricia root of a derivable list.
-// For empty inputs we return the canonical empty-trie root; for
-// non-empty inputs the production path (eladapter) MUST supply
-// the real MPT root via a real implementation. The cl/cltypes
-// callers we exercise in tests only pass empty
-// BinaryTransactions / Withdrawals lists.
-func DeriveSha(list any) common.Hash {
-	if l, ok := list.(BinaryTransactions); ok && len(l) == 0 {
-		return emptyMPTRoot
-	}
-	if l, ok := list.(Withdrawals); ok && len(l) == 0 {
-		return emptyMPTRoot
-	}
-	panic("depshim/types: DeriveSha on non-empty list is a stub; eladapter wires the real MPT root")
+// DeriveSha computes the Ethereum MPT root for execution payload headers.
+func DeriveSha(list hash.DerivableList) common.Hash {
+	return common.Hash(hash.DeriveShaETH(list))
 }
 
 // Block is the canonical EL block container — header plus body components.

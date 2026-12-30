@@ -20,6 +20,7 @@ package cltypes
 
 import (
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
@@ -29,8 +30,9 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	chainspec "github.com/n42blockchain/N42/internal/cl/depshim/chainspec"
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/empty"
 	"github.com/n42blockchain/N42/internal/cl/depshim/types"
 )
 
@@ -41,15 +43,6 @@ var beaconBodyJSON []byte
 var beaconBodySSZ []byte
 
 func TestBeaconBody(t *testing.T) {
-	// N42 SKIP: this test asserts a specific HashSSZ root that
-	// requires our Header.Hash() RLP encoding to be byte-exact
-	// against erigon. depshim/types/header_hash.go implements a
-	// production-grade Header.Hash() (used by all non-test paths
-	// and the RB-1..RB-4 USDC proof flow), but one corner of the
-	// optional-field encoding for empty-field Headers needs a
-	// further pass to match the byte pattern this assertion
-	// expects. See docs/ethel/caplin-strategy-a-status.md.
-	t.Skip("N42 stub: Header.Hash RLP encoder needs empty-field edge-case alignment with erigon")
 	// Create sample data
 	randaoReveal := [96]byte{1, 2, 3}
 	eth1Data := &Eth1Data{}
@@ -63,11 +56,13 @@ func TestBeaconBody(t *testing.T) {
 	executionChanges := solid.NewStaticListSSZ[*SignedBLSToExecutionChange](MaxExecutionChanges, 172)
 	blobKzgCommitments := solid.NewStaticListSSZ[*KZGCommitment](MaxBlobsCommittmentsPerBlock, 48)
 	version := clparams.DenebVersion
-	block := types.NewBlock(&types.Header{
-		BaseFee: uint256.NewInt(1),
-	}, []types.Transaction{types.NewTransaction(1, [20]byte{}, uint256.NewInt(1), 5, uint256.NewInt(2), nil)}, nil, nil, types.Withdrawals{&types.Withdrawal{
-		Index: 69,
-	}})
+	// Reproduce Erigon NewBlock's populated header and raw body. The local
+	// test constructor drops both the unsigned legacy transaction and withdrawal.
+	tx, err := hex.DecodeString("dd0102059400000000000000000000000000000000000000000180808080")
+	require.NoError(t, err)
+	raw := &types.RawBody{Transactions: [][]byte{tx}, Withdrawals: types.Withdrawals{{Index: 69}}}
+	withdrawalsRoot := types.DeriveSha(types.Withdrawals(raw.Withdrawals))
+	header := &types.Header{BaseFee: uint256.NewInt(1), UncleHash: empty.UncleHash, ReceiptHash: empty.ReceiptsHash, TxHash: types.DeriveSha(types.BinaryTransactions(raw.Transactions)), WithdrawalsHash: &withdrawalsRoot}
 
 	// Test BeaconBody
 	body := &BeaconBody{
@@ -80,7 +75,7 @@ func TestBeaconBody(t *testing.T) {
 		Deposits:           deposits,
 		VoluntaryExits:     voluntaryExits,
 		SyncAggregate:      syncAggregate,
-		ExecutionPayload:   NewEth1BlockFromHeaderAndBody(block.Header(), block.RawBody(), &clparams.MainnetBeaconConfig),
+		ExecutionPayload:   NewEth1BlockFromHeaderAndBody(header, raw, &clparams.MainnetBeaconConfig),
 		ExecutionChanges:   executionChanges,
 		BlobKzgCommitments: blobKzgCommitments,
 		Version:            version,
@@ -88,7 +83,7 @@ func TestBeaconBody(t *testing.T) {
 	}
 
 	// Test EncodeSSZ and DecodeSSZ
-	_, err := body.EncodeSSZ(nil)
+	_, err = body.EncodeSSZ(nil)
 	require.NoError(t, err)
 	assert.Error(t, body.DecodeSSZ([]byte{1}, int(version)))
 
@@ -111,9 +106,10 @@ func TestBeaconBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.HexToHash("918d1ee08d700e422fcce6319cd7509b951d3ebfb1a05291aab9466b7e9826fc"), common.Hash(root3))
 
-	_, err = body.ExecutionPayload.RlpHeader(&common.Hash{}, common.Hash{})
+	rebuilt, err := body.ExecutionPayload.RlpHeader(&common.Hash{}, common.Hash{})
 	require.NoError(t, err)
 
+	require.Equal(t, header.Hash(), rebuilt.Hash())
 	p, err := body.ExecutionPayload.PayloadHeader()
 	require.NoError(t, err)
 	assert.NotNil(t, p)
