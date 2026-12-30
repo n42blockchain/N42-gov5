@@ -266,3 +266,20 @@ func TestStructLoggerExceptionalCost(t *testing.T) {
 		}
 	}
 }
+
+func TestStructLoggerForkOpcodeName(t *testing.T) {
+	invalid := &vm.ErrInvalidOpCode{}
+	l := NewStructLogger(nil)
+	l.logs = []StructLog{
+		{Op: vm.PUSH0, Err: invalid},
+		{Op: vm.PUSH0},
+		{Op: vm.INVALID, Err: invalid},
+		{Op: vm.OpCode(0x0c), Err: invalid},
+	}
+	logs := l.formatLogs()
+	for i, want := range []string{"opcode 0x5f not defined", "PUSH0", "INVALID", "opcode 0xc not defined"} {
+		if logs[i].Op != want || l.logs[i].OpName() != want {
+			t.Errorf("step %d RPC %q, JSON %q, want %q", i, logs[i].Op, l.logs[i].OpName(), want)
+		}
+	}
+}
