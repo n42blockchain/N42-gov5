@@ -126,6 +126,8 @@ type StructLogger struct {
 	gasLimit uint64
 	usedGas  uint64
 
+	priorStorage Storage
+
 	interrupt uint32 // Atomic flag to signal execution interruption
 	reason    error  // Textual reason for the interruption
 }
@@ -147,6 +149,7 @@ func (l *StructLogger) Reset() {
 	l.output = nil
 	l.logs = l.logs[:0]
 	l.lastStep = nil
+	l.priorStorage = nil
 	l.err = nil
 }
 
@@ -187,26 +190,19 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 	contractAddr := contract.Address()
 
 	var storage Storage
-	if !l.cfg.DisableStorage && (op == vm.SLOAD || op == vm.SSTORE) {
-		if l.storage[contractAddr] == nil {
-			l.storage[contractAddr] = make(Storage)
-		}
-		if op == vm.SLOAD && stackLen >= 1 {
-			var (
-				address = common.Hash(stackData[stackLen-1].Bytes32())
-				value   uint256.Int
-			)
+	if err == nil && !l.cfg.DisableStorage && (op == vm.SLOAD && stackLen >= 1 || op == vm.SSTORE && stackLen >= 2) {
+		// Publish a new snapshot so a late fault can restore the previous one.
+		l.priorStorage = l.storage[contractAddr]
+		storage = l.priorStorage.Copy()
+		address := common.Hash(stackData[stackLen-1].Bytes32())
+		if op == vm.SLOAD {
+			var value uint256.Int
 			l.env.IntraBlockState().GetState(contractAddr, &address, &value)
-			l.storage[contractAddr][address] = value.Bytes32()
-			storage = l.storage[contractAddr].Copy()
-		} else if op == vm.SSTORE && stackLen >= 2 {
-			var (
-				value   = common.Hash(stackData[stackLen-2].Bytes32())
-				address = common.Hash(stackData[stackLen-1].Bytes32())
-			)
-			l.storage[contractAddr][address] = value
-			storage = l.storage[contractAddr].Copy()
+			storage[address] = value.Bytes32()
+		} else {
+			storage[address] = stackData[stackLen-2].Bytes32()
 		}
+		l.storage[contractAddr] = storage
 	}
 
 	var rdata []byte
@@ -243,6 +239,10 @@ func (l *StructLogger) CaptureFault(pc uint64, op vm.OpCode, gas, cost uint64, s
 	if step != nil && step.Pc == pc && step.Op == op && step.Depth == depth && err != nil && err != vm.ErrExecutionReverted {
 		step.Err = err
 		step.GasCost = 0
+		if step.Storage != nil {
+			l.storage[scope.Contract.Address()] = l.priorStorage
+			step.Storage = nil
+		}
 	}
 }
 
