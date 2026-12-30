@@ -137,7 +137,7 @@ func validateGossipSyncCommitteeMessage(
 	if err != nil {
 		return "reject"
 	}
-	domain, err := beaconState.GetDomain(beaconState.BeaconConfig().DomainSyncCommittee, message.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
+	domain, err := gossipDomain(beaconState, beaconState.BeaconConfig().DomainSyncCommittee, message.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
 	if err != nil {
 		return "reject"
 	}
@@ -220,7 +220,7 @@ func validateGossipSyncContribution(
 		return "ignore"
 	}
 	selectionData := &cltypes.SyncAggregatorSelectionData{Slot: contribution.Slot, SubcommitteeIndex: contribution.SubcommitteeIndex}
-	domain, err := beaconState.GetDomain(beaconState.BeaconConfig().DomainSyncCommitteeSelectionProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
+	domain, err := gossipDomain(beaconState, beaconState.BeaconConfig().DomainSyncCommitteeSelectionProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
 	if err != nil {
 		return "reject"
 	}
@@ -228,7 +228,7 @@ func validateGossipSyncContribution(
 	if err != nil || !gossipSignatureValid(message.SelectionProof[:], signingRoot[:], aggregatorPublicKey[:]) {
 		return "reject"
 	}
-	domain, err = beaconState.GetDomain(beaconState.BeaconConfig().DomainContributionAndProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
+	domain, err = gossipDomain(beaconState, beaconState.BeaconConfig().DomainContributionAndProof, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
 	if err != nil {
 		return "reject"
 	}
@@ -242,7 +242,7 @@ func validateGossipSyncContribution(
 			participantPublicKeys = append(participantPublicKeys, publicKey[:])
 		}
 	}
-	domain, err = beaconState.GetDomain(beaconState.BeaconConfig().DomainSyncCommittee, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
+	domain, err = gossipDomain(beaconState, beaconState.BeaconConfig().DomainSyncCommittee, contribution.Slot/beaconState.BeaconConfig().SlotsPerEpoch)
 	if err != nil {
 		return "reject"
 	}
@@ -557,6 +557,8 @@ func (c vector) custody() (string, string) {
 
 func (c vector) networking() (string, string) {
 	switch c.handler {
+	case "gossip_beacon_block":
+		return c.blockGossip()
 	case "gossip_execution_payload_bid", "gossip_execution_payload_envelope", "gossip_proposer_preferences", "gossip_payload_attestation_message":
 		return c.payloadGossip()
 	case "gossip_beacon_attestation", "gossip_beacon_aggregate_and_proof":

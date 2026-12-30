@@ -174,13 +174,7 @@ func (c vector) checkVote(g *gossipChain, msg gossipMessage, seen seenVotes, sen
 	}
 	cfg := s.BeaconConfig()
 	slots := cfg.SlotsPerEpoch
-	latest, _ := gossipCurrentSlot(s, msg.CurrentTimeMS+500)
-	if d.Slot > latest {
-		return "ignore"
-	}
-	// The 500 ms grace interval includes the endpoint.
-	end := (s.GenesisTime() + (d.Slot/slots+2)*slots*cfg.SecondsPerSlot) * 1000
-	if msg.CurrentTimeMS > end+500 {
+	if !voteInWindow(s, d.Slot, msg.CurrentTimeMS) {
 		return "ignore"
 	}
 	if epoch != d.Slot/slots {
@@ -253,4 +247,25 @@ func (c vector) checkVote(g *gossipChain, msg gossipMessage, seen seenVotes, sen
 		seen[key] = append(seen[key], bytes.Clone(bits))
 	}
 	return "valid"
+}
+
+// Both single attestations and aggregates use the same inclusive gossip window.
+func voteInWindow(s *state.CachingBeaconState, slot, now uint64) bool {
+	latest, ok := gossipCurrentSlot(s, now+500)
+	if !ok || slot > latest {
+		return false
+	}
+	cfg := s.BeaconConfig()
+	slots := cfg.SlotsPerEpoch
+	end := (s.GenesisTime() + (slot/slots+2)*slots*cfg.SecondsPerSlot) * 1000
+	return now <= end+500
+}
+
+func TestFutureVoteInCurrentEpoch(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := state.New(&cfg)
+	start := 2 * cfg.SecondsPerSlot * 1000
+	if voteInWindow(s, 2, start-501) || !voteInWindow(s, 2, start-500) {
+		t.Fatal("incorrect slot boundary inside current epoch")
+	}
 }
