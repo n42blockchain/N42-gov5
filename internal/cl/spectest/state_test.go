@@ -272,8 +272,9 @@ func (c vector) rewards(s *state.CachingBeaconState) (string, string) {
 			want[i] += u.Uint64(b[8+8*i:]) - u.Uint64(b[8+8*(i+n):])
 		}
 	}
-	c.handler = "rewards_and_penalties"
-	if err := c.epoch(s); err != nil {
+	// Delta vectors include genesis even though epoch processing skips it.
+	flags := sc.GetUnslashedIndiciesSet(c.cfg, state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+	if err := sc.ProcessRewardsAndPenaltiesPostAltair(s, state.EligibleValidatorsIndicies(s), flags); err != nil {
 		return "fail", err.Error()
 	}
 	for i, v := range want {

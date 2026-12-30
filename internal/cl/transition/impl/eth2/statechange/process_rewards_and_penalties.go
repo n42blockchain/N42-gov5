@@ -82,7 +82,8 @@ func getFlagsTotalBalances(s abstract.BeaconState, flagsUnslashedIndiciesSet [][
 	return flagsTotalBalances
 }
 
-func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValidators []uint64, flagsUnslashedIndiciesSet [][]bool) (err error) {
+// ProcessRewardsAndPenaltiesPostAltair applies the net deltas without the epoch transition genesis guard.
+func ProcessRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValidators []uint64, flagsUnslashedIndiciesSet [][]bool) (err error) {
 	beaconConfig := s.BeaconConfig()
 	weights := beaconConfig.ParticipationWeights()
 
@@ -295,5 +296,5 @@ func ProcessRewardsAndPenalties(s abstract.BeaconState, eligibleValidators []uin
 	if s.Version() == clparams.Phase0Version {
 		return processRewardsAndPenaltiesPhase0(s, eligibleValidators)
 	}
-	return processRewardsAndPenaltiesPostAltair(s, eligibleValidators, unslashedIndicies)
+	return ProcessRewardsAndPenaltiesPostAltair(s, eligibleValidators, unslashedIndicies)
 }
