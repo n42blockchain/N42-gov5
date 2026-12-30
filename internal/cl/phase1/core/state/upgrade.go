@@ -293,29 +293,27 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 	forkData.CurrentVersion = utils.Uint32ToBytes4(uint32(cfg.GloasForkVersion))
 	b.SetFork(forkData)
 
-	// Get the latest block hash from the previous execution payload header
-	latestBlockHash := b.LatestExecutionPayloadHeader().BlockHash
+	latestPayloadHeader := b.LatestExecutionPayloadHeader()
+	latestBlockHeader := b.LatestBlockHeader()
+	latestBlockHash := latestPayloadHeader.BlockHash
 
-	// Replace latest_execution_payload_header with latest_execution_payload_bid
-	// The bid contains only the block_hash from the previous header
-	// Compute the execution_requests_root for an empty ExecutionRequests
-	emptyRequests := cltypes.NewExecutionRequests(cfg)
+	emptyRequests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
 	emptyRequestsRoot, err := emptyRequests.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("UpgradeToGloas: failed to hash empty execution requests: %w", err)
 	}
 
 	bid := &cltypes.ExecutionPayloadBid{
-		ParentBlockHash:       common.Hash{},
+		ParentBlockHash:       latestPayloadHeader.ParentHash,
+		ParentBlockRoot:       latestBlockHeader.ParentRoot,
 		BlockHash:             latestBlockHash,
-		BuilderIndex:          0,
-		Slot:                  0,
+		PrevRandao:            latestPayloadHeader.PrevRandao,
+		GasLimit:              latestPayloadHeader.GasLimit,
+		BuilderIndex:          clparams.BuilderIndexSelfBuild,
+		Slot:                  latestBlockHeader.Slot,
 		Value:                 0,
 		BlobKzgCommitments:    *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		ExecutionRequestsRoot: emptyRequestsRoot,
-		PrevRandao:            common.Hash{},
-		GasLimit:              0,
-		ParentBlockRoot:       common.Hash{},
 	}
 	b.SetLatestExecutionPayloadBid(bid)
 
@@ -325,9 +323,10 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 
 	b.SetNextWithdrawalBuilderIndex(0)
 
-	// Initialize execution_payload_availability to all 1s (all prior slots had payloads)
+	// Treat historical payloads as available, including for skipped slots. The fork
+	// slot starts with its availability bit clear.
 	for i := uint64(0); i < cfg.SlotsPerHistoricalRoot; i++ {
-		b.SetExecutionPayloadAvailability(i, true)
+		b.SetExecutionPayloadAvailability(i, i != b.Slot()%cfg.SlotsPerHistoricalRoot)
 	}
 
 	// Initialize builder_pending_payments with empty payments
@@ -371,58 +370,31 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 	return nil
 }
 
-// onboardBuildersFromPendingDeposits processes pending deposits to onboard builders at the fork.
-// Applies any pending deposit for builders, effectively onboarding builders at the fork.
+// onboardBuildersFromPendingDeposits applies deposits with builder credentials in queue order.
+// If the pubkey is still unregistered as a builder, keep the deposit for a validator
+// that already exists or has an earlier valid deposit in the pending queue.
 // [New in Gloas:EIP7732]
 func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 	cfg := b.BeaconConfig()
 
-	// Build a set of validator pubkeys
-	validatorPubkeys := make(map[common.Bytes48]struct{})
-	b.ValidatorSet().Range(func(_ int, v solid.Validator, _ int) bool {
-		validatorPubkeys[v.PublicKey()] = struct{}{}
-		return true
-	})
-
-	// Process pending deposits
 	pendingDeposits := b.GetPendingDeposits()
 	newPendingDeposits := solid.NewPendingDepositList(cfg)
 
 	for i := 0; i < pendingDeposits.Len(); i++ {
 		deposit := pendingDeposits.Get(i)
 
-		// Deposits for existing validators stay in pending queue
-		if _, isValidator := validatorPubkeys[deposit.PubKey]; isValidator {
+		if !IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg) {
 			newPendingDeposits.Append(deposit)
 			continue
 		}
-
-		// Check if pubkey is associated with an existing builder or has builder credentials
-		// Note: builders list may be mutated by apply_deposit_for_builder, so we check each iteration
-		isExistingBuilder := IsBuilderPubkey(b, deposit.PubKey)
-		hasBuilderCredentials := IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg)
-
-		if isExistingBuilder || hasBuilderCredentials {
-			// Apply deposit for builder
-			if err := ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot); err != nil {
-				return err
+		if err := ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot); err != nil {
+			return err
+		}
+		if !IsBuilderPubkey(b, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+				newPendingDeposits.Append(deposit)
 			}
-			continue
 		}
-
-		// For new validator deposits with valid signature, track pubkey and keep in pending
-		// Deposits with invalid signatures are dropped
-		valid, err := IsValidDepositSignature(cfg, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature)
-		if err != nil {
-			log.Debug("Error validating deposit signature during upgrade", "err", err)
-			continue
-		}
-		if valid {
-			// Track this pubkey so subsequent builder deposits for same pubkey stay pending
-			validatorPubkeys[deposit.PubKey] = struct{}{}
-			newPendingDeposits.Append(deposit)
-		}
-		// Invalid signature deposits are dropped (they would fail in apply_pending_deposit anyway)
 	}
 
 	b.SetPendingDeposits(newPendingDeposits)
