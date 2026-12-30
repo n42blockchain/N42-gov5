@@ -48,39 +48,43 @@ func (s *Sampler) Check(ctx context.Context, peer ColumnClient, b *cltypes.Signe
 	if c := b.GetBlobKzgCommitments(); c == nil || c.Len() == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	want, known := s.missing.Get(root)
-	if !known {
-		want = slices.Clone(s.plan.Samples)
-	}
+	want, known := s.remaining(root, nil)
 	if len(want) == 0 {
 		return nil
 	}
-	take := func(cols []*cltypes.DataColumnSidecar) error {
-		if err := verifyColumns(b, root, want, cols); err != nil {
-			return err
+	take := func(cols []*cltypes.DataColumnSidecar, err error) error {
+		if err == nil {
+			err = verifyColumns(b, root, want, cols)
 		}
-		for _, x := range cols {
-			if slices.Contains(s.plan.Custody, x.Index) {
-				if err := s.save(b.Block.Slot, root, x); err != nil {
-					return err
+		if err == nil {
+			for _, x := range cols {
+				if slices.Contains(s.plan.Custody, x.Index) {
+					if err = s.save(b.Block.Slot, root, x); err != nil {
+						break
+					}
 				}
 			}
-			i := slices.Index(want, x.Index)
-			want = slices.Delete(want, i, i+1)
-			s.missing.Add(root, want)
 		}
-		return nil
+		if err != nil {
+			cols = nil
+		}
+		want, _ = s.remaining(root, cols)
+		if len(want) == 0 {
+			return nil
+		}
+		return err
 	}
 	if !known {
 		cols, _, err := peer.SendColumnSidecarsByRangeReqV1(ctx, b.Block.Slot, 1, want)
-		if err == nil && take(cols) == nil && len(want) == 0 {
+		if take(cols, err) == nil && len(want) == 0 {
 			return nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	id := cltypes.NewDataColumnsByRootIdentifier()
 	id.BlockRoot = root
@@ -90,16 +94,34 @@ func (s *Sampler) Check(ctx context.Context, peer ColumnClient, b *cltypes.Signe
 	req := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](1)
 	req.Append(id)
 	cols, _, err := peer.SendColumnSidecarsByRootIdentifierReq(ctx, req)
-	if err != nil {
-		return err
-	}
-	if err := take(cols); err != nil {
+	if err := take(cols, err); err != nil {
 		return err
 	}
 	if len(want) > 0 {
 		return fmt.Errorf("awaiting %d data columns", len(want))
 	}
 	return nil
+}
+
+// Merge against the latest set, not the snapshot used for the request.
+// A concurrent check may already have supplied some or all of these indices.
+func (s *Sampler) remaining(root common.Hash, verified []*cltypes.DataColumnSidecar) ([]uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	want, known := s.missing.Get(root)
+	if !known {
+		want = s.plan.Samples
+	}
+	want = slices.Clone(want)
+	for _, x := range verified {
+		if i := slices.Index(want, x.Index); i >= 0 {
+			want = slices.Delete(want, i, i+1)
+		}
+	}
+	if len(verified) > 0 {
+		s.missing.Add(root, want)
+	}
+	return want, known
 }
 
 func (s *Sampler) path(slot uint64, root common.Hash, index uint64) string {
@@ -112,10 +134,20 @@ func (s *Sampler) save(slot uint64, root common.Hash, x *cltypes.DataColumnSidec
 		return err
 	}
 	path := s.path(slot, root, x.Index)
-	if err := os.WriteFile(path+".tmp", buf, 0600); err != nil {
+	// Concurrent checks of the same root need distinct temporary files.
+	f, err := os.CreateTemp(s.dir, ".column-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(path+".tmp", path)
+	defer os.Remove(f.Name())
+	if _, err = f.Write(buf); err != nil {
+		f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func (s *Sampler) ReadColumnSidecarByColumnIndex(ctx context.Context, slot uint64, root common.Hash, index int64) (*cltypes.DataColumnSidecar, error) {
