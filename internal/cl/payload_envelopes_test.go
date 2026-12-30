@@ -326,3 +326,44 @@ func TestGossipProposer(t *testing.T) {
 	}
 	t.Fatal("missing block")
 }
+
+func TestGossipCompetingProposer(t *testing.T) {
+	c, fc, steps := openVectorCase(t, "slashing", t.TempDir())
+	fc.OnTick(*steps[0].Tick)
+	importer := &blockImporter{store: fc, slotsPerEpoch: c.cfg.SlotsPerEpoch}
+	if err := importer.importBlock(context.Background(), c.block(steps[2].Block), nil); err != nil {
+		t.Fatal(err)
+	}
+	other := c.block(steps[4].Block)
+	root, _, err := fc.GetHead(nil)
+	if err != nil || root == other.Block.ParentRoot {
+		t.Fatal("expected competing branches", err)
+	}
+	head, err := fc.GetStateAtBlockRoot(root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a different shuffle on the head only. Keep the competing block
+	// and its own parent state from the official case intact.
+	lookahead := head.GetProposerLookahead()
+	pos := int(other.Block.Slot % c.cfg.SlotsPerEpoch)
+	original := lookahead.Get(pos)
+	lookahead.Set(pos, (other.Block.ProposerIndex+1)%uint64(head.ValidatorLength()))
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, c.cfg)
+	validate := blockValidator(clock, c.cfg, clparams.FuluVersion, fc)
+	for _, want := range []pubsub.ValidationResult{pubsub.ValidationIgnore, pubsub.ValidationReject} {
+		raw, err := other.EncodeSSZ(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := &pubsub.Message{Message: &pb.Message{Data: snappy.Encode(nil, raw)}}
+		if got := validate(context.Background(), "", msg); got != want || msg.ValidatorData != nil {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		other.Signature[0] ^= 1
+	}
+	lookahead.Set(pos, original)
+	if err := importer.importBranch(context.Background(), other, nil); err != nil {
+		t.Fatal(err)
+	}
+}

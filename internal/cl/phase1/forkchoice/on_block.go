@@ -615,7 +615,7 @@ func (f *ForkChoiceStore) VerifyGossipProposer(blk *cltypes.SignedBeaconBlock) (
 	}
 	slot := blk.Block.Slot
 	if blk.Block.ProposerIndex >= uint64(head.ValidatorLength()) {
-		return false, true
+		return false, blk.Block.ParentRoot == root
 	}
 	var expected uint64
 	if head.Version() >= clparams.FuluVersion {
@@ -631,9 +631,16 @@ func (f *ForkChoiceStore) VerifyGossipProposer(blk *cltypes.SignedBeaconBlock) (
 			return false, false
 		}
 	}
-	if expected != blk.Block.ProposerIndex {
+	if expected != blk.Block.ProposerIndex && blk.Block.ParentRoot == root {
 		return false, true
 	}
-	ok, err := eth2.VerifyBlockSignature(head, blk)
-	return ok && err == nil, true
+	if ok, err := eth2.VerifyBlockSignature(head, blk); err != nil || !ok {
+		return false, true
+	}
+	// A competing branch can have a different shuffle. Ignore it here;
+	// range sync or a later child's parent walk can still import it.
+	if expected != blk.Block.ProposerIndex {
+		return false, false
+	}
+	return true, true
 }
