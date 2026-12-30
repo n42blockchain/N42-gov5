@@ -138,8 +138,14 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	if err != nil {
 		return err
 	}
-	if blockVersion < clparams.GloasVersion && (f.forkGraph.IsInvalidExecution(blockRoot) || f.forkGraph.IsInvalidExecution(block.Block.ParentRoot)) {
+	if blockVersion < clparams.GloasVersion && f.forkGraph.IsInvalidExecution(blockRoot) {
 		return errors.New("invalid execution branch")
+	}
+	if f.forkGraph.IsInvalidExecution(block.Block.ParentRoot) {
+		parent, ok := f.forkGraph.GetBlock(block.Block.ParentRoot)
+		if !ok || parent == nil || parent.Version() < clparams.GloasVersion {
+			return errors.New("invalid execution branch")
+		}
 	}
 	// Check that block is later than the finalized epoch slot (optimization to reduce calls to get_ancestor)
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)

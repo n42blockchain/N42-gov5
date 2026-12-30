@@ -414,6 +414,11 @@ func (f *ForkChoiceStore) getNodeChildren(node ForkChoiceNode) []ForkChoiceNode 
 		if !ok || block == nil {
 			continue
 		}
+		// Before Gloas the payload is inseparable from the block. A Gloas
+		// payload mark must leave the EMPTY variant reachable.
+		if block.Version() < clparams.GloasVersion && f.forkGraph.IsInvalidExecution(root) {
+			continue
+		}
 		if node.PayloadStatus == f.getParentPayloadStatus(block.Block) {
 			result = append(result, ForkChoiceNode{
 				Root: root, PayloadStatus: cltypes.PayloadStatusPending,
