@@ -30,6 +30,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/das"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
@@ -536,24 +537,15 @@ func (c vector) custody() (string, string) {
 	groups := c.cfg.NumberOfCustodyGroups
 	if c.handler == "get_custody_groups" {
 		id, err := uint256.FromDecimal(m.NodeID)
-		if err != nil || m.Count > groups {
-			return "fail", "invalid custody inputs"
+		if err != nil {
+			return "fail", "invalid node ID"
 		}
-		for uint64(len(got)) < m.Count {
-			b := id.Bytes32()
-			slices.Reverse(b[:])
-			hash := utils.Sha256(b[:])
-			index := binary.LittleEndian.Uint64(hash[:8]) % groups
-			if !slices.Contains(got, index) {
-				got = append(got, index)
-			}
-			id.AddUint64(id, 1)
+		got, err = das.CustodyGroups(id.Bytes32(), m.Count, groups)
+		if err != nil {
+			return "fail", err.Error()
 		}
-		slices.Sort(got)
 	} else {
-		for index := m.Group; index < c.cfg.NumberOfColumns; index += groups {
-			got = append(got, index)
-		}
+		got = das.GroupColumns(m.Group, c.cfg)
 	}
 	if !slices.Equal(got, m.Result) {
 		return "fail", fmt.Sprint("got ", got)
