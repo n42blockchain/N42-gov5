@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
@@ -27,6 +28,7 @@ type Sampler struct {
 	blob_storage.NoopColumnStore
 	plan    ColumnPlan
 	dir     string
+	floor   atomic.Uint64
 	mu      sync.Mutex
 	missing *lru.Cache[common.Hash, []uint64]
 }
@@ -135,6 +137,8 @@ func (s *Sampler) save(slot uint64, root common.Hash, x *cltypes.DataColumnSidec
 	}
 	path := s.path(slot, root, x.Index)
 	// Concurrent checks of the same root need distinct temporary files.
+	// We do not fsync this cache. A power loss can leave a short file;
+	// a failed decode prevents serving it and restart requires fresh proofs.
 	f, err := os.CreateTemp(s.dir, ".column-*")
 	if err != nil {
 		return err
@@ -147,11 +151,19 @@ func (s *Sampler) save(slot uint64, root common.Hash, x *cltypes.DataColumnSidec
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if slot < s.floor.Load() {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Sampler) ReadColumnSidecarByColumnIndex(ctx context.Context, slot uint64, root common.Hash, index int64) (*cltypes.DataColumnSidecar, error) {
-	if !slices.Contains(s.plan.Custody, uint64(index)) {
+	if slot < s.floor.Load() || !slices.Contains(s.plan.Custody, uint64(index)) {
 		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
