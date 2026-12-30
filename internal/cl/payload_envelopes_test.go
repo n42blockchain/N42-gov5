@@ -243,12 +243,13 @@ func TestGossipLoopFollowsTheForkChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	changed := make(chan struct{}, 1)
 	blocks := &fakeImportStore{payloads: map[common.Hash]bool{}}
 	envelopes := &fakeEnvelopeStore{known: map[common.Hash]bool{}}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		(&Service{ctx: ctx}).gossipLoop(follower, envelopes, &blockImporter{slotsPerEpoch: 32, store: blocks}, clock, &cfg)
+		(&Service{ctx: ctx}).gossipLoop(follower, envelopes, &blockImporter{slotsPerEpoch: 32, store: blocks}, clock, &cfg, changed)
 	}()
 
 	send := func(version clparams.StateVersion, epoch uint64, name string, data []byte) {
@@ -287,6 +288,9 @@ func TestGossipLoopFollowsTheForkChange(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 	<-done
+	if len(changed) != 1 {
+		t.Error("no head update after gossip")
+	}
 	if want := []string{"block", "block"}; !reflect.DeepEqual(blocks.calls, want) {
 		t.Fatalf("calls %v, want %v", blocks.calls, want)
 	}

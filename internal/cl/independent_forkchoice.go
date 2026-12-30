@@ -201,10 +201,11 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		return blocks, err
 	}}
 	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
+	changed := make(chan struct{}, 1)
 	if ps := p2pManager.Pubsub(); ps != nil {
-		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg)
+		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg, changed)
 	}
-	s.headDriveLoop(fc, beaconCfg, &statusTeller{set: beaconRpc.SetStatus}) // blocks until ctx done
+	s.headDriveLoop(fc, beaconCfg, &statusTeller{set: beaconRpc.SetStatus}, changed) // blocks until ctx done
 }
 
 // newForkChoice opens a fork choice store at the anchor. States and payload
@@ -323,7 +324,15 @@ func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock
 // poll) on top of blockSyncLoop, which remains the reliable backstop. Topic names
 // carry the fork digest, so a change of it (a fork, a new blob limit) moves the
 // subscriptions.
-func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importer *blockImporter, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig) {
+func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importer *blockImporter, ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, changed chan<- struct{}) {
+	// Coalesce notifications while the engine is busy. The reader always resolves
+	// the latest head from fork choice.
+	notify := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	for s.ctx.Err() == nil {
 		epoch := ethClock.GetCurrentEpoch()
 		version := beaconCfg.GetCurrentStateVersion(epoch)
@@ -342,13 +351,15 @@ func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importe
 				}
 				if err := importer.importBranch(ctx, blk, nil); err != nil {
 					log.Trace("Caplin independent fork choice: gossip OnBlock rejected", "slot", blk.Block.Slot, "err", err)
+					return
 				}
+				notify()
 			})
 		})
 		if version >= clparams.GloasVersion {
 			wg.Go(func() {
 				// Taken in by the validator: only a payload that fork choice took is passed on.
-				s.gossipTopic(ctx, ps, digest, gossip.TopicNameExecutionPayload, envelopeValidator(envelopes, beaconCfg, version), func(*pubsub.Message) {})
+				s.gossipTopic(ctx, ps, digest, gossip.TopicNameExecutionPayload, envelopeValidator(envelopes, beaconCfg, version), func(*pubsub.Message) { notify() })
 			})
 		}
 		waitForkChange(ctx, ethClock, digest)
@@ -506,7 +517,7 @@ func (s *statusTeller) tell(r headResolver) error {
 // headDriveLoop recomputes the fork-choice head and drives the EL's Engine API
 // forkChoiceUpdated to the INDEPENDENTLY chosen head (replacing follower.go's
 // blind EL-tip following). Blocks until the service context is cancelled.
-func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clparams.BeaconChainConfig, status *statusTeller) {
+func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clparams.BeaconChainConfig, status *statusTeller, changed <-chan struct{}) {
 	ticker := time.NewTicker(headDriveInterval2)
 	defer ticker.Stop()
 	var last fcuPointers
@@ -515,28 +526,29 @@ func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clpar
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
-			if err := status.tell(fc); err != nil {
-				log.Trace("Caplin independent fork choice: status not told", "err", err)
-			}
-			finalizedExec, headExec, version, ok, err := resolveHeadExec(fc, beaconCfg)
-			if err != nil {
-				log.Trace("Caplin independent fork choice: GetHead failed", "err", err)
-				continue
-			}
-			if !ok {
-				continue // head's execution payload not yet known
-			}
-			next := fcuPointers{finalized: finalizedExec, head: headExec}
-			if next == last {
-				continue
-			}
-			if _, err := s.engine.ForkChoiceUpdate(s.ctx, finalizedExec, finalizedExec, headExec, nil, version); err != nil {
-				log.Warn("Caplin independent fork choice: forkChoiceUpdated failed", "head", headExec, "err", err)
-				continue
-			}
-			last = next
-			log.Info("Caplin independent fork choice: drove EL to attestation-weighted head",
-				"headExec", headExec, "finalizedExec", finalizedExec)
+		case <-changed:
 		}
+		if err := status.tell(fc); err != nil {
+			log.Trace("Caplin independent fork choice: status not told", "err", err)
+		}
+		finalizedExec, headExec, version, ok, err := resolveHeadExec(fc, beaconCfg)
+		if err != nil {
+			log.Trace("Caplin independent fork choice: GetHead failed", "err", err)
+			continue
+		}
+		if !ok {
+			continue // head's execution payload not yet known
+		}
+		next := fcuPointers{finalized: finalizedExec, head: headExec}
+		if next == last {
+			continue
+		}
+		if _, err := s.engine.ForkChoiceUpdate(s.ctx, finalizedExec, finalizedExec, headExec, nil, version); err != nil {
+			log.Warn("Caplin independent fork choice: forkChoiceUpdated failed", "head", headExec, "err", err)
+			continue
+		}
+		last = next
+		log.Info("Caplin independent fork choice: drove EL to attestation-weighted head",
+			"headExec", headExec, "finalizedExec", finalizedExec)
 	}
 }
