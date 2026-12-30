@@ -121,7 +121,7 @@ func flags() []cli.Flag {
 		&cli.StringFlag{Name: "history.f2dir", Usage: "F2 (no-signature) body store dir. When set, the node can serve ledger bodies (from/to/value/nonce/gas/input) from it — ~45% smaller, no sig/hash"},
 
 		// Caplin (embedded CL). Inert unless built with -tags n42el.
-		&cli.BoolFlag{Name: "caplin.enabled", Usage: "Run an embedded Caplin consensus layer (requires -tags n42el)"},
+		&cli.BoolFlag{Name: "caplin.enabled", Usage: "Run an embedded Caplin consensus layer (requires -tags n42el). Blob data availability is not checked."},
 		&cli.StringFlag{Name: "caplin.network", Usage: "Caplin network preset", Value: "mainnet"},
 		&cli.StringFlag{Name: "caplin.config", Usage: "Beacon YAML file instead of a preset (no preset peers)"},
 		&cli.StringFlag{Name: "caplin.peer", Usage: "Static beacon peer multiaddress including /p2p/<peer-id>"},
