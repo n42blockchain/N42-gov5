@@ -160,11 +160,17 @@ func (s *Sentinel) listenForPeers() {
 	}
 }
 
+func exceedsPeerLimit(active int, limit uint64) bool {
+	// The connection callback runs after libp2p has counted this peer.
+	return uint64(active) > limit
+}
+
 func (s *Sentinel) onConnection(_ network.Network, conn network.Conn) {
 	go func() {
 		peerId := conn.RemotePeer()
 
-		if s.HasTooManyPeers() {
+		active, _, _ := s.GetPeersCount()
+		if exceedsPeerLimit(active, s.cfg.MaxPeerCount) {
 			log.Trace("[Sentinel] Rejecting peer, at peer limit")
 			s.p2p.Host().Peerstore().RemovePeer(peerId)
 			s.p2p.Host().Network().ClosePeer(peerId)
