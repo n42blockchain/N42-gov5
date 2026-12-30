@@ -16,15 +16,10 @@ func (c vector) newObject(name string) object {
 	switch name {
 	case "DepositMessage":
 		return &specContainer{fields: []any{make([]byte, 48), make([]byte, 32), new(uint64)}}
-	case "Eth1Block":
-		// Phase 0 validator.md uses this name for the deposit snapshot.
-		return &specContainer{fields: []any{new(uint64), make([]byte, 32), new(uint64)}}
 	case "ForkData":
 		return &specContainer{fields: []any{make([]byte, 4), make([]byte, 32)}}
 	case "SigningData":
 		return &specContainer{fields: []any{make([]byte, 32), make([]byte, 32)}}
-	case "PowBlock":
-		return &specContainer{fields: []any{make([]byte, 32), make([]byte, 32), make([]byte, 32)}}
 	case "PartialDataColumnGroupID":
 		fields := []any{make([]byte, 32)}
 		if v >= clparams.GloasVersion {

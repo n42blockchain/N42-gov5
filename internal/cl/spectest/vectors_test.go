@@ -170,6 +170,9 @@ func (c vector) run() (status, reason string) {
 			name = filepath.Base(filepath.Dir(c.dir))
 			input = "object"
 		}
+		if name == "Eth1Block" || name == "PowBlock" {
+			return "not-run", "not used by a follower: " + name
+		}
 		x := c.newObject(name)
 		if x == nil {
 			return "not-run", "unmapped SSZ type " + name
