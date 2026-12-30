@@ -185,9 +185,10 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64, take func(bl
 	// stale same-height candidates' retries tug the applied head between
 	// sibling branches every 2s, so the CURRENT proposal's parent never
 	// stayed aligned long enough for its import to succeed.
-	// Per-hash rate limit, covering BOTH paths below: the engine re-requests
-	// a missing proposal on every event that touches it, several times a
-	// second. The remote path fans out to EVERY connected peer — a node
+	// Per-hash rate limit, covering BOTH paths below: the engine asks once for
+	// each proposal it accepts, again with its own Timeouts for the blocks of
+	// withheld certificates and restored commits, and other callers ask for the
+	// same hashes. The remote path fans out to EVERY connected peer — a node
 	// wedged on one unimportable block hammered the same hashes 1.5M times in
 	// a few hours, network spam plus a serve-log line on all six peers per
 	// copy. The local path spawns an alignAndImport per call — the same wedge
@@ -211,7 +212,7 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64, take func(bl
 			return
 		}
 		s.observeCatchUpBlock(hash, blk.Number64().Uint64())
-		go s.alignAndImport(blk, maxView)
+		go s.alignStored(hash, maxView)
 		return
 	}
 	if s.profile1Chain() {
@@ -328,6 +329,30 @@ func (s *Service) notifyAppliedReplay(blk block.IBlock) {
 	}
 }
 
+// walkKey names a walk back that runs or waits.
+type walkKey struct {
+	hash    types.Hash
+	maxView uint64
+}
+
+// alignStored is alignAndImport for a block this node has stored. These walks run
+// one at a time, and one that waits holds no body.
+func (s *Service) alignStored(hash types.Hash, maxView uint64) {
+	key := walkKey{hash, maxView}
+	if _, busy := s.storedWalks.LoadOrStore(key, struct{}{}); busy {
+		return
+	}
+	defer s.storedWalks.Delete(key)
+	s.storedWalk.Lock()
+	defer s.storedWalk.Unlock()
+	if s.ctx.Err() != nil {
+		return
+	}
+	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
+		s.alignAndImport(blk, maxView)
+	}
+}
+
 // alignAndImport imports a consensus-requested block, aligning the applied
 // branch SYNCHRONOUSLY along its parent chain in one pass: walk back through
 // locally stored ancestors until one imports (its parent is applied — the
@@ -353,7 +378,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 		return
 	}
 	cur := blk
-	pending := []block.IBlock{}
+	pending := []block.IBlock{} // without their bodies: they are read again for the replay
 	for depth := 0; depth < 32; depth++ {
 		if s.rejectBadBlock(s.ctx, cur) {
 			return
@@ -387,11 +412,18 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 			s.withParent(cur, func() { s.fetchBlockByHash(parent, limit, nil) })
 			return
 		}
-		pending = append(pending, cur)
+		pending = append(pending, block.NewBlock(cur.Header(), nil))
 		cur = p
 	}
 	for i := len(pending) - 1; i >= 0; i-- {
-		if _, err := s.insertAuthorized([]block.IBlock{pending[i]}); err != nil {
+		next := blk
+		if i > 0 {
+			if next, _ = s.cfg.chain.GetBlockByHash(pending[i].Hash()); next == nil {
+				s.notifyAppliedReplay(cur) // gone meanwhile, as after an insert that fails
+				return
+			}
+		}
+		if _, err := s.insertAuthorized([]block.IBlock{next}); err != nil {
 			// The replay ends on the block before: the engine must know it
 			// as written, or it votes on no child of it.
 			s.notifyAppliedReplay(cur)
