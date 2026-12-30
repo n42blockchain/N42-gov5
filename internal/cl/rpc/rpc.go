@@ -6,15 +6,6 @@
 //   - import paths rewritten to N42 in-repo equivalents + depshim/sentinelproto.
 //   - SetStatus uses common.Hash directly (sentinelproto.Status roots are
 //     common.Hash; no gointerfaces H256 conversion).
-//   - the PeerDAS columnDataPeers helper is dropped (separate erigon file,
-//     not needed for block fork choice); SendColumnSidecarsByRootIdentifierReq
-//     returns errBlockOnlyTransport.
-//
-// The block req/resp path — SendBeaconBlocksBy{Range,Root}Req via the in-process
-// sentinel SendRequest — is the live B+ backfill path; blob/column/exec-payload
-// methods are present for interface satisfaction but not exercised by block-only
-// fork choice.
-
 //go:build n42el
 
 package rpc
@@ -36,21 +27,18 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/sentinelproto"
+	"github.com/n42blockchain/N42/internal/cl/depshim/ssz"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/communication"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/communication/ssz_snappy"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
-	"github.com/n42blockchain/N42/internal/cl/depshim/sentinelproto"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
 const maxMessageLength = 18 * datasize.MB
-
-// errBlockOnlyTransport is returned by PeerDAS column-by-root requests, which
-// the B+ block-only transport does not implement (no column peer selection).
-var errBlockOnlyTransport = errors.New("rpc: PeerDAS column-by-root not supported in block-only transport")
 
 // BeaconRpcP2P represents a beacon chain RPC client.
 type BeaconRpcP2P struct {
@@ -108,13 +96,11 @@ func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqDa
 	return responsePacket, pid, nil
 }
 
-// SendColumnSidecarsByRootIdentifierReq is not supported by the block-only
-// transport (it needs the dropped PeerDAS column peer selector).
 func (b *BeaconRpcP2P) SendColumnSidecarsByRootIdentifierReq(
 	ctx context.Context,
 	req *solid.ListSSZ[*cltypes.DataColumnsByRootIdentifier],
 ) ([]*cltypes.DataColumnSidecar, string, error) {
-	return nil, "", errBlockOnlyTransport
+	return b.requestColumns(ctx, communication.DataColumnSidecarsByRootProtocolV1, req)
 }
 
 func (b *BeaconRpcP2P) SendColumnSidecarsByRangeReqV1(
@@ -130,12 +116,15 @@ func (b *BeaconRpcP2P) SendColumnSidecarsByRangeReqV1(
 	for _, column := range columns {
 		req.Columns.Append(column)
 	}
+	return b.requestColumns(ctx, communication.DataColumnSidecarsByRangeProtocolV1, req)
+}
+func (b *BeaconRpcP2P) requestColumns(ctx context.Context, topic string, req ssz.Marshaler) ([]*cltypes.DataColumnSidecar, string, error) {
 	var buffer buffer.Buffer
 	if err := ssz_snappy.EncodeAndWrite(&buffer, req); err != nil {
 		return nil, "", err
 	}
 
-	responsePacket, pid, err := b.sendRequest(ctx, communication.DataColumnSidecarsByRangeProtocolV1, buffer.Bytes())
+	responsePacket, pid, err := b.sendRequest(ctx, topic, buffer.Bytes())
 	if err != nil {
 		return nil, pid, err
 	}
