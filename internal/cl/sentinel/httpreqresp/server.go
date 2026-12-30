@@ -140,11 +140,11 @@ func NewRequestHandler(host host.Host) http.HandlerFunc {
 		// we have 5 seconds to read the next byte. this is the 5 TTFB_TIMEOUT in the spec
 		stream.SetReadDeadline(time.Now().Add(5 * time.Second))
 		n, err := io.ReadFull(stream, code)
-		// A range can legitimately have zero response chunks, e.g. before
+		// A column or range request can legitimately have zero response chunks, e.g. before
 		// the sidecars arrive. An empty status response is still an error.
 		if err == io.EOF {
 			switch topic {
-			case communication.BeaconBlocksByRangeProtocolV2, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, communication.DataColumnSidecarsByRangeProtocolV1:
+			case communication.BeaconBlocksByRangeProtocolV2, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, communication.DataColumnSidecarsByRangeProtocolV1, communication.DataColumnSidecarsByRootProtocolV1:
 				w.Header().Set(ResponseCodeHeader, "0")
 				w.Header().Set(PeerIdHeader, peerIdBase58)
 				w.Header().Set(TopicHeader, topic)

@@ -120,11 +120,12 @@ func (s *Service) Start() error {
 	s.db = db
 
 	if follow {
-		if netType == clparams.CustomNetwork {
+		independent := s.cfg.SentinelDiscoveryPort > 0 || s.cfg.StaticPeer != ""
+		if netType == clparams.CustomNetwork || (independent && clparams.GetBeaconConfig() == nil) {
 			clparams.InitGlobalStaticConfig(beaconCfg, &clparams.CaplinConfig{CustomConfigPath: s.cfg.ConfigFile})
 		}
 		clparams.ConfigurableCheckpointsURLs = []string{s.cfg.CheckpointSyncURL}
-		if s.cfg.SentinelDiscoveryPort > 0 || s.cfg.StaticPeer != "" {
+		if independent {
 			// B+ independent fork choice (#34): run real attestation-weighted
 			// LMD-GHOST over a diverse beacon peer set and drive the EL to the
 			// independently-chosen head — adversarial-environment safe.

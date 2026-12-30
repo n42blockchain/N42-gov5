@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/spf13/afero"
@@ -64,6 +65,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
+	"github.com/n42blockchain/N42/internal/p2p/enr"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
@@ -169,6 +171,20 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		HeadSlot:       anchorState.Slot(),
 		HeadRoot:       anchorRoot,
 	}
+	plan, err := das.NewColumnPlan(p2pManager.LocalNode().Node().ID(), beaconCfg)
+	if err != nil {
+		log.Error("Caplin column plan failed", "err", err)
+		return
+	}
+	sampler, err := das.NewSampler(plan, filepath.Join(s.cfg.DataDir, "columns"))
+	if err != nil {
+		log.Error("Caplin column storage failed", "err", err)
+		return
+	}
+	custody := das.CustodyStatus{
+		Plan: plan, Count: beaconCfg.CustodyRequirement, Anchor: anchorState.Slot(),
+		Lowest: func() uint64 { return max(fc.LowestAvailableSlot(), sampler.EarliestSlot()) },
+	}
 	sentinelClient, _, err := sentinelservice.StartSentinelService(
 		s.ctx,
 		&clsentinel.SentinelConfig{
@@ -181,8 +197,8 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		&sentinelservice.ServerConfig{InitialStatus: initialStatus},
 		ethClock,
 		fc,
-		blob_storage.NoopColumnStore{},
-		peerdasstate.NoopPeerDasState{},
+		sampler,
+		custody,
 		p2pManager,
 		logger,
 	)
@@ -191,6 +207,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		return
 	}
 
+	p2pManager.LocalNode().Set(enr.WithEntry(networkConfig.CgcKey, custody.GetAdvertisedCgc()))
 	beaconRpc := rpc.NewBeaconRpcP2P(s.ctx, sentinelClient, beaconCfg, ethClock, anchorState)
 	if err := beaconRpc.SetStatus(anchorRoot, fc.FinalizedCheckpoint().Epoch, anchorRoot, anchorState.Slot()); err != nil {
 		log.Warn("Caplin independent fork choice: SetStatus failed", "err", err)
@@ -200,17 +217,23 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc.OnTick)
-	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, maxBytes: maxWalkBackBytes, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
+	go s.pruneColumns(fc, sampler, beaconCfg)
+	late, _ := lru.New[common.Hash, bool](64)
+	gate := &columnGate{columnStore: fc, late: late, check: func(ctx context.Context, b *cltypes.SignedBeaconBlock, root common.Hash) error {
+		return sampler.Check(ctx, beaconRpc, b, root)
+	}}
+	importer := &blockImporter{store: gate, slotsPerEpoch: beaconCfg.SlotsPerEpoch, maxBytes: maxWalkBackBytes, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
 		return envs, err
 	}, blocksByRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
 		blocks, _, err := beaconRpc.SendBeaconBlocksByRootReq(ctx, [][32]byte{root})
 		return blocks, err
 	}}
+	go gate.retry(s.ctx, importer.fetchEnvelope)
 	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
 	changed := make(chan struct{}, 1)
 	if ps := p2pManager.Pubsub(); ps != nil {
-		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg, changed)
+		go s.gossipLoop(ps, gate, importer, ethClock, beaconCfg, changed)
 	}
 	s.headDriveLoop(fc, beaconCfg, &statusTeller{set: beaconRpc.SetStatus}, changed) // blocks until ctx done
 }
@@ -242,6 +265,28 @@ func newForkChoice(dir string, anchorState *state2.CachingBeaconState, beaconCfg
 	// metadata/status reads sentinel.Identity makes via GetPeerDas().
 	fc.InitPeerDas(das.NewNoopPeerDas(peerdasstate.NoopPeerDasState{}))
 	return fc, nil
+}
+
+// Walk the column directory off the sync and fork choice paths, once per
+// finalized block. Use its actual slot, including across skipped slots.
+func (s *Service) pruneColumns(fc *forkchoice.ForkChoiceStore, sampler *das.Sampler, cfg *clparams.BeaconChainConfig) {
+	ticker := time.NewTicker(blockSyncInterval)
+	defer ticker.Stop()
+	var last uint64
+	for {
+		if h, ok := fc.GetHeader(fc.FinalizedCheckpoint().Root); ok && h.Slot > last {
+			if err := sampler.PruneFinalized(s.ctx, h.Slot, cfg); err != nil {
+				log.Warn("Caplin column pruning failed", "err", err)
+			} else {
+				last = h.Slot
+			}
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // forkChoiceTickLoop advances the fork-choice clock (slot boundaries, proposer

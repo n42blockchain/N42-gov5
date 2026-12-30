@@ -29,7 +29,7 @@ func TestEmptyRangeResponse(t *testing.T) {
 	if err := sender.Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	for _, topic := range []string{communication.DataColumnSidecarsByRangeProtocolV1, communication.BeaconBlocksByRangeProtocolV2, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, communication.StatusProtocolV2} {
+	for _, topic := range []string{communication.DataColumnSidecarsByRootProtocolV1, communication.DataColumnSidecarsByRangeProtocolV1, communication.BeaconBlocksByRangeProtocolV2, communication.ExecutionPayloadEnvelopesByRangeProtocolV1, communication.StatusProtocolV2} {
 		remote.SetStreamHandler(protocol.ID(topic), func(s network.Stream) { defer s.Close(); io.Copy(io.Discard, s) })
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Header.Set(PeerIdHeader, remote.ID().String())
