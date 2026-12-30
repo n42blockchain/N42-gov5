@@ -98,6 +98,9 @@ func ApplyHiveGenesisEnv(genesis *Genesis, lookup func(string) (string, bool)) b
 	if value, ok := envBig(get, "HIVE_OSAKA_TIMESTAMP"); ok {
 		cfg.OsakaTime = value
 	}
+	if value, ok := envBig(get, "HIVE_AMSTERDAM_TIMESTAMP"); ok && !cfg.IsProfile1() {
+		cfg.GlamsterdamTime, cfg.AmsterdamTime = value, nil
+	}
 	if value, ok := envBig(get, "HIVE_BPO1_TIMESTAMP"); ok {
 		cfg.BPO1Time = value
 	}
@@ -148,6 +151,7 @@ func hasHiveGenesisEnv(lookup hiveEnvLookup) bool {
 		"HIVE_CANCUN_TIMESTAMP",
 		"HIVE_PRAGUE_TIMESTAMP",
 		"HIVE_OSAKA_TIMESTAMP",
+		"HIVE_AMSTERDAM_TIMESTAMP",
 		"HIVE_BPO1_TIMESTAMP",
 		"HIVE_BPO2_TIMESTAMP",
 		"HIVE_BPO3_TIMESTAMP",
@@ -232,6 +236,7 @@ func cloneChainConfig(src *params.ChainConfig) *params.ChainConfig {
 	dst.PectraTime = cloneBig(src.PectraTime)
 	dst.OsakaTime = cloneBig(src.OsakaTime)
 	dst.GlamsterdamTime = cloneBig(src.GlamsterdamTime)
+	dst.AmsterdamTime = cloneBig(src.AmsterdamTime)
 	dst.BPO1Time = cloneBig(src.BPO1Time)
 	dst.BPO2Time = cloneBig(src.BPO2Time)
 	dst.BPO3Time = cloneBig(src.BPO3Time)

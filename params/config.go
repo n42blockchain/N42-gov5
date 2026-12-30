@@ -253,9 +253,10 @@ type ChainConfig struct {
 	GlamsterdamTime *big.Int `json:"glamsterdamTime,omitempty"` // EIP-7904 gas repricing
 
 	// AmsterdamTime is the Ethereum name of GlamsterdamTime, the only spelling
-	// a Profile-1 genesis may use. It is read only under N42Profile; there
-	// NormalizeConsensus copies it into GlamsterdamTime so every existing fork
-	// check sees it. A legacy genesis keeps ignoring it.
+	// a Profile-1 genesis may use. Under N42Profile NormalizeConsensus copies it
+	// into GlamsterdamTime so every existing fork check sees it. A genesis file of
+	// an Ethereum chain may use either name (AdoptAmsterdamTime). Every other
+	// genesis keeps ignoring it.
 	AmsterdamTime *big.Int `json:"amsterdamTime,omitempty"`
 
 	// DepositContractAddress is the beacon deposit contract whose DepositEvent

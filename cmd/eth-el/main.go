@@ -572,6 +572,9 @@ func loadCustomGenesis(path string) (*conf.Genesis, error) {
 	if genesis.Config == nil {
 		return nil, fmt.Errorf("custom genesis %q has no chain config", path)
 	}
+	if err := params.AdoptAmsterdamTime(genesis.Config); err != nil {
+		return nil, fmt.Errorf("custom genesis %q: %w", path, err)
+	}
 	genesis.Config = params.NormalizeConsensus(genesis.Config)
 	return genesis, nil
 }

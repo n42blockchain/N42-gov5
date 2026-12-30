@@ -20,7 +20,10 @@
 
 package params
 
-import "math/big"
+import (
+	"fmt"
+	"math/big"
+)
 
 // N42Profile1 is the config.n42Profile value of Standard Profile 1.
 const N42Profile1 = 1
@@ -38,4 +41,19 @@ func normalizeProfile1(cfg *ChainConfig) {
 		return
 	}
 	cfg.GlamsterdamTime = new(big.Int).Set(cfg.AmsterdamTime)
+}
+
+// AdoptAmsterdamTime takes the amsterdamTime of an Ethereum genesis file as
+// GlamsterdamTime. Both names with different times are refused. A Profile-1 config
+// is left to normalizeProfile1 and its own checks.
+func AdoptAmsterdamTime(cfg *ChainConfig) error {
+	if cfg == nil || cfg.IsProfile1() || cfg.AmsterdamTime == nil {
+		return nil
+	}
+	if cfg.GlamsterdamTime == nil {
+		cfg.GlamsterdamTime = new(big.Int).Set(cfg.AmsterdamTime)
+	} else if cfg.GlamsterdamTime.Cmp(cfg.AmsterdamTime) != 0 {
+		return fmt.Errorf("config.amsterdamTime %v and config.glamsterdamTime %v name the same fork and differ", cfg.AmsterdamTime, cfg.GlamsterdamTime)
+	}
+	return nil
 }
