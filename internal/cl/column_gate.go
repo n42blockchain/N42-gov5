@@ -29,7 +29,7 @@ type columnGate struct {
 	late  *lru.Cache[common.Hash, bool]
 }
 
-func (g *columnGate) OnBlock(ctx context.Context, b *cltypes.SignedBeaconBlock, newPayload, full, checkDA bool) error {
+func (g *columnGate) checkBlock(ctx context.Context, b *cltypes.SignedBeaconBlock) error {
 	if b.Version() == clparams.FuluVersion && b.GetBlobKzgCommitments().Len() > 0 {
 		root, err := b.Block.HashSSZ()
 		if err != nil {
@@ -39,7 +39,7 @@ func (g *columnGate) OnBlock(ctx context.Context, b *cltypes.SignedBeaconBlock, 
 			return fmt.Errorf("%w: %w", forkchoice.ErrEIP7594ColumnDataNotAvailable, err)
 		}
 	}
-	return g.columnStore.OnBlock(ctx, b, newPayload, full, checkDA)
+	return nil
 }
 
 func (g *columnGate) OnExecutionPayload(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, checkDA, validate bool) error {

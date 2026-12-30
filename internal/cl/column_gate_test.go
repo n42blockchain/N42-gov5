@@ -5,7 +5,9 @@ package cl
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -46,7 +48,8 @@ func TestColumnGate(t *testing.T) {
 			return nil
 		}}
 		ctx := t.Context()
-		take := func() error { return g.OnBlock(ctx, b, true, true, false) }
+		importer := &blockImporter{store: g, slotsPerEpoch: 32}
+		take := func() error { return importer.takeBlock(ctx, b) }
 		if v == clparams.GloasVersion {
 			if err := take(); err != nil || len(f.calls) != 1 {
 				t.Fatalf("empty block unavailable: %v", err)
@@ -76,5 +79,34 @@ func TestColumnGateUnknownBlock(t *testing.T) {
 	err := g.OnExecutionPayload(t.Context(), envelopeOf(common.Hash{42}), false, true)
 	if !errors.Is(err, forkchoice.ErrIgnore) || len(f.calls) != 0 {
 		t.Fatalf("forwarded unchecked payload: %v %v", err, f.calls)
+	}
+}
+
+func TestSlowFuluSampleDoesNotBlockImport(t *testing.T) {
+	slow, _ := testGloasBlock(t, clparams.FuluVersion, 9, common.Hash{})
+	slow.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{0xc0})
+	fast, _ := testGloasBlock(t, clparams.FuluVersion, 10, common.Hash{})
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	gate := &columnGate{columnStore: columnTestStore{&fakeImportStore{}, slow}, check: func(ctx context.Context, _ *cltypes.SignedBeaconBlock, _ common.Hash) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	b := &blockImporter{store: gate, slotsPerEpoch: 32}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() { _ = b.takeBlock(ctx, slow) })
+	<-started
+	done := make(chan error, 1)
+	wg.Go(func() { done <- b.takeBlock(ctx, fast) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow sample blocked an unrelated import")
 	}
 }

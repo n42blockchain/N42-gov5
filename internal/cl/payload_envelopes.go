@@ -185,6 +185,12 @@ func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeac
 
 // takeBlock hands blk and then its votes to fork choice.
 func (b *blockImporter) takeBlock(ctx context.Context, blk *cltypes.SignedBeaconBlock) error {
+	// Only the stateful import needs serialization. Sampling can wait on peers.
+	if gate, ok := b.store.(*columnGate); ok {
+		if err := gate.checkBlock(ctx, blk); err != nil {
+			return err
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.store.OnBlock(ctx, blk, true, true, false); err != nil {
