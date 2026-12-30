@@ -132,7 +132,14 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	if maxPeers == 0 {
 		maxPeers = 64
 	}
+	if s.cfg.NoDiscovery {
+		nc := *networkConfig
+		nc.BootNodes, nc.StaticPeers = nil, nil
+		networkConfig = &nc
+	}
 	p2pCfg := &clp2p.P2PConfig{
+		NoDiscovery:   s.cfg.NoDiscovery,
+		StaticPeer:    s.cfg.StaticPeer,
 		NetworkConfig: networkConfig,
 		BeaconConfig:  beaconCfg,
 		IpAddr:        ipAddr,

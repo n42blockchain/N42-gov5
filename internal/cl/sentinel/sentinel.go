@@ -24,6 +24,9 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	peerdasstate "github.com/n42blockchain/N42/internal/cl/das/state"
+	"github.com/n42blockchain/N42/internal/cl/depshim/crypto"
+	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
+	"github.com/n42blockchain/N42/internal/cl/depshim/sentinelproto"
 	"github.com/n42blockchain/N42/internal/cl/p2p"
 	"github.com/n42blockchain/N42/internal/cl/persistence/blob_storage"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
@@ -32,9 +35,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/sentinel/httpreqresp"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/peers"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	"github.com/n42blockchain/N42/internal/cl/depshim/crypto"
-	"github.com/n42blockchain/N42/internal/cl/depshim/sentinelproto"
-	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 	"github.com/n42blockchain/N42/internal/p2p/discover"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
@@ -158,7 +158,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 		s.p2p.Host(),
 		s.peers,
 		s.cfg.NetworkConfig,
-		s.p2p.UDPv5Listener().LocalNode(),
+		s.p2p.LocalNode(),
 		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks).Start()
 
 	// Configuring handshake
@@ -183,7 +183,7 @@ func (s *Sentinel) Stop() {
 }
 
 func (s *Sentinel) String() string {
-	return s.listener.Self().String()
+	return s.p2p.LocalNode().Node().String()
 }
 
 func (s *Sentinel) HasTooManyPeers() bool {
@@ -252,14 +252,14 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 
 func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddresses []string, metadata *cltypes.Metadata) {
 	pid = s.p2p.Host().ID().String()
-	enrStr = s.listener.LocalNode().Node().String()
+	enrStr = s.p2p.LocalNode().Node().String()
 	p2pAddresses = make([]string, 0, len(s.p2p.Host().Addrs()))
 	for _, addr := range s.p2p.Host().Addrs() {
 		p2pAddresses = append(p2pAddresses, fmt.Sprintf("%s/p2p/%s", addr.String(), pid))
 	}
 	discoveryAddresses = []string{}
 
-	nodeIP := s.listener.LocalNode().Node().IP()
+	nodeIP := s.p2p.LocalNode().Node().IP()
 	if nodeIP == nil {
 		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement.")
 	} else {
@@ -267,12 +267,12 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 		if nodeIP.To4() == nil {
 			protocol = "ip6"
 		}
-		if s.listener.LocalNode().Node().TCP() != 0 {
-			port := s.listener.LocalNode().Node().TCP()
+		if s.p2p.LocalNode().Node().TCP() != 0 {
+			port := s.p2p.LocalNode().Node().TCP()
 			discoveryAddresses = append(discoveryAddresses, fmt.Sprintf("/%s/%s/tcp/%d/p2p/%s", protocol, nodeIP, port, pid))
 		}
-		if s.listener.LocalNode().Node().UDP() != 0 {
-			port := s.listener.LocalNode().Node().UDP()
+		if s.p2p.LocalNode().Node().UDP() != 0 {
+			port := s.p2p.LocalNode().Node().UDP()
 			discoveryAddresses = append(discoveryAddresses, fmt.Sprintf("/%s/%s/udp/%d/p2p/%s", protocol, nodeIP, port, pid))
 		}
 	}
@@ -281,15 +281,15 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 	syncnetField := make([]byte, 1)
 	attSubEnr := enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField)
 	syncNetEnr := enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnetField)
-	if err := s.listener.LocalNode().Node().Load(attSubEnr); err != nil {
+	if err := s.p2p.LocalNode().Node().Load(attSubEnr); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load att subnet", "err", err)
 	}
-	if err := s.listener.LocalNode().Node().Load(syncNetEnr); err != nil {
+	if err := s.p2p.LocalNode().Node().Load(syncNetEnr); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
 	}
 	cgc := s.forkChoiceReader.GetPeerDas().StateReader().GetAdvertisedCgc()
 	metadata = &cltypes.Metadata{
-		SeqNumber:         s.listener.LocalNode().Seq(),
+		SeqNumber:         s.p2p.LocalNode().Seq(),
 		Attnets:           [8]byte(subnetField),
 		Syncnets:          (*[1]byte)(syncnetField),
 		CustodyGroupCount: &cgc,
@@ -298,7 +298,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 }
 
 func (s *Sentinel) LocalNode() *enode.LocalNode {
-	return s.listener.LocalNode()
+	return s.p2p.LocalNode()
 }
 
 func (s *Sentinel) Host() host.Host {

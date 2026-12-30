@@ -89,7 +89,11 @@ func (s *Sentinel) stickToPeers(peers []multiaddr.Multiaddr) {
 			if err := s.connectWithAllPeers(peers); err != nil {
 				log.Debug("[Sentinel] Could not connect with static peers", "err", err)
 			}
-			time.Sleep(3 * time.Minute)
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(3 * time.Minute):
+			}
 		}
 	}()
 }
@@ -105,11 +109,21 @@ func (s *Sentinel) listenForPeers() {
 		}
 	}
 	log.Info("CL Sentinel static peers", "len", len(enodes))
+	multiAddresses := p2p.ConvertToMultiAddr(enodes)
+	if s.cfg.StaticPeer != "" {
+		addr, err := multiaddr.NewMultiaddr(s.cfg.StaticPeer)
+		if err != nil {
+			log.Error("Invalid static peer", "err", err)
+			return
+		}
+		multiAddresses = append(multiAddresses, addr)
+	}
+	if len(multiAddresses) > 0 {
+		s.stickToPeers(multiAddresses)
+	}
 	if s.cfg.NoDiscovery {
 		return
 	}
-	multiAddresses := p2p.ConvertToMultiAddr(enodes)
-	s.stickToPeers(multiAddresses)
 
 	iterator := s.listener.RandomNodes()
 	defer iterator.Close()

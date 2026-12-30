@@ -123,6 +123,9 @@ func flags() []cli.Flag {
 		// Caplin (embedded CL). Inert unless built with -tags n42el.
 		&cli.BoolFlag{Name: "caplin.enabled", Usage: "Run an embedded Caplin consensus layer (requires -tags n42el)"},
 		&cli.StringFlag{Name: "caplin.network", Usage: "Caplin network preset", Value: "mainnet"},
+		&cli.StringFlag{Name: "caplin.config", Usage: "Beacon YAML file instead of a preset (no preset peers)"},
+		&cli.StringFlag{Name: "caplin.peer", Usage: "Static beacon peer multiaddress including /p2p/<peer-id>"},
+		&cli.BoolFlag{Name: "caplin.nodiscover", Usage: "Disable beacon discv5 and bootnode dialing"},
 		&cli.StringFlag{Name: "caplin.datadir", Usage: "Caplin data directory (default: <datadir>/caplin)"},
 		&cli.IntFlag{Name: "caplin.sentinel.port", Usage: "Caplin sentinel libp2p TCP port", Value: 9000},
 		&cli.IntFlag{Name: "caplin.sentinel.discovery.port", Usage: "Caplin sentinel discv5 UDP port", Value: 9000},
@@ -617,6 +620,9 @@ func assembleConfig(c *cli.Context) conf.EthELCfg {
 	cfg.Torrent.EnablePEX = c.Bool("torrent.pex")
 
 	cfg.Beacon.Enabled = c.Bool("caplin.enabled")
+	cfg.Beacon.ConfigFile = c.String("caplin.config")
+	cfg.Beacon.StaticPeer = c.String("caplin.peer")
+	cfg.Beacon.NoDiscovery = c.Bool("caplin.nodiscover")
 	cfg.Beacon.Network = c.String("caplin.network")
 	cfg.Beacon.DataDir = c.String("caplin.datadir")
 	cfg.Beacon.SentinelPort = c.Int("caplin.sentinel.port")

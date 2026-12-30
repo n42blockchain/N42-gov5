@@ -9,16 +9,18 @@
 package p2p
 
 import (
-	"github.com/n42blockchain/N42/internal/p2p/discover"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/metrics"
+	"github.com/n42blockchain/N42/internal/p2p/discover"
+	"github.com/n42blockchain/N42/internal/p2p/enode"
 )
 
 type P2PManager interface {
 	Pubsub() *pubsub.PubSub
 	Host() host.Host
 	BandwidthCounter() *metrics.BandwidthCounter
+	LocalNode() *enode.LocalNode
 	UDPv5Listener() *discover.UDPv5
 	UpdateENRAttSubnets(subnetIndex int, on bool)
 	UpdateENRSyncNets(subnetIndex int, on bool)

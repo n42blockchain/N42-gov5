@@ -19,6 +19,11 @@ type BeaconCfg struct {
 	// Valid values: "mainnet", "sepolia", "holesky", "hoodi".
 	Network string `json:"network" yaml:"network"`
 
+	// ConfigFile overrides the preset with a local beacon config YAML.
+	ConfigFile  string `json:"config_file" yaml:"config_file"`
+	StaticPeer  string `json:"static_peer" yaml:"static_peer"`
+	NoDiscovery bool   `json:"no_discovery" yaml:"no_discovery"`
+
 	// DataDir is the directory where Caplin keeps its independent MDBX
 	// instance and any blob/snapshot data. Defaults to <ethexec-datadir>/caplin
 	// when empty.

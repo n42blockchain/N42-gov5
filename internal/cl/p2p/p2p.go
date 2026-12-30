@@ -20,21 +20,21 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/n42blockchain/N42/internal/cl/clparams"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/lru"
-	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
-	"github.com/n42blockchain/N42/internal/cl/depshim/crypto"
-	"github.com/n42blockchain/N42/internal/cl/depshim/nat"
-	"github.com/n42blockchain/N42/internal/p2p/discover"
-	"github.com/n42blockchain/N42/internal/p2p/enode"
-	"github.com/n42blockchain/N42/internal/p2p/enr"
-	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/crypto"
+	"github.com/n42blockchain/N42/internal/cl/depshim/nat"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/lru"
+	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
+	"github.com/n42blockchain/N42/internal/p2p/discover"
+	"github.com/n42blockchain/N42/internal/p2p/enode"
+	"github.com/n42blockchain/N42/internal/p2p/enr"
+	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
 type P2PConfig struct {
@@ -51,6 +51,7 @@ type P2PConfig struct {
 	HostAddress    string
 	HostDNS        string
 	NoDiscovery    bool
+	StaticPeer     string
 	TmpDir         string
 	LocalDiscovery bool
 
@@ -67,12 +68,13 @@ type P2PConfig struct {
 }
 
 type p2pManager struct {
-	cfg      *P2PConfig
-	pubsub   *pubsub.PubSub
-	bwc      *metrics.BandwidthCounter
-	host     host.Host
-	udpv5    *discover.UDPv5
-	ethClock eth_clock.EthereumClock
+	cfg       *P2PConfig
+	pubsub    *pubsub.PubSub
+	bwc       *metrics.BandwidthCounter
+	host      host.Host
+	udpv5     *discover.UDPv5
+	localNode *enode.LocalNode
+	ethClock  eth_clock.EthereumClock
 
 	bannedPeers *lru.CacheWithTTL[peer.ID, struct{}]
 }
@@ -160,16 +162,24 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 		PrivateKey: privateKey,
 		Bootnodes:  enodes,
 	}
-	p.udpv5, err = NewUDPv5Listener(ctx, cfg, discCfg, logger)
-	if err != nil {
-		return nil, err
-	}
+	if cfg.NoDiscovery {
+		p.localNode, err = newLocalNode(ctx, privateKey, net.ParseIP(cfg.IpAddr), cfg.ExternalIP, 0, int(cfg.TCPPort), cfg.TmpDir, logger)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		p.udpv5, err = NewUDPv5Listener(ctx, cfg, discCfg, logger)
+		if err != nil {
+			return nil, err
+		}
 
-	// connect to bootnodes
-	if err := p.connectToBootnodes(ctx, discCfg); err != nil {
-		return nil, err
-	}
+		// connect to bootnodes
+		if err := p.connectToBootnodes(ctx, discCfg); err != nil {
+			return nil, err
+		}
 
+		p.localNode = p.udpv5.LocalNode()
+	}
 	// setup ENR
 	if err := p.setupENR(); err != nil {
 		return nil, err
@@ -178,6 +188,8 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 	go p.peerMonitor(ctx)
 	return &p, nil
 }
+
+func (p *p2pManager) LocalNode() *enode.LocalNode { return p.localNode }
 
 func (p *p2pManager) Pubsub() *pubsub.PubSub {
 	return p.pubsub
@@ -203,7 +215,7 @@ func setBit(field []byte, i int) {
 }
 
 func (p *p2pManager) setupENR() error {
-	node := p.udpv5.LocalNode()
+	node := p.localNode
 	if node == nil {
 		panic("local node is nil")
 	}
@@ -239,7 +251,7 @@ func (p *p2pManager) setupENR() error {
 }
 
 func (s *p2pManager) updateENR() {
-	node := s.udpv5.LocalNode()
+	node := s.localNode
 	if node == nil {
 		panic("local node is nil")
 	}
@@ -271,7 +283,7 @@ func (s *p2pManager) updateENR() {
 func (s *p2pManager) UpdateENRAttSubnets(subnetIndex int, on bool) {
 	// Attestation subnets use a Bitvector64 (8 bytes for 64 subnets).
 	subnetField := make([]byte, 8)
-	if err := s.udpv5.LocalNode().Node().Load(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField)); err != nil {
+	if err := s.localNode.Node().Load(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField)); err != nil {
 		log.Error("[Sentinel] Could not load AttSubnetKey", "err", err)
 		return
 	}
@@ -285,14 +297,14 @@ func (s *p2pManager) UpdateENRAttSubnets(subnetIndex int, on bool) {
 	} else {
 		subnetField[subnetIndex/8] &^= 1 << (subnetIndex % 8)
 	}
-	s.udpv5.LocalNode().Set(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField))
+	s.localNode.Set(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField))
 	log.Debug("[Sentinel] Updated att subnet", "subnetIndex", subnetIndex, "on", on)
 }
 
 func (s *p2pManager) UpdateENRSyncNets(subnetIndex int, on bool) {
 	// Sync committee subnets use a Bitvector4 (1 byte for 4 subnets).
 	subnetField := make([]byte, 1)
-	if err := s.udpv5.LocalNode().Node().Load(enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField)); err != nil {
+	if err := s.localNode.Node().Load(enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField)); err != nil {
 		log.Error("[Sentinel] Could not load SyncCommsSubnetKey", "err", err)
 		return
 	}
@@ -306,6 +318,6 @@ func (s *p2pManager) UpdateENRSyncNets(subnetIndex int, on bool) {
 	} else {
 		subnetField[subnetIndex/8] &^= 1 << (subnetIndex % 8)
 	}
-	s.udpv5.LocalNode().Set(enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField))
+	s.localNode.Set(enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField))
 	log.Debug("[Sentinel] Updated sync subnet", "subnetIndex", subnetIndex, "on", on)
 }

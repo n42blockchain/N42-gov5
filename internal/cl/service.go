@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/libp2p/go-libp2p/core/peer"
+
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
@@ -82,23 +84,47 @@ func (s *Service) Start() error {
 		return nil
 	}
 
+	if s.cfg.StaticPeer != "" {
+		if _, err := peer.AddrInfoFromString(s.cfg.StaticPeer); err != nil {
+			return fmt.Errorf("caplin: invalid static peer: %w", err)
+		}
+	}
+	var networkConfig *clparams.NetworkConfig
+	var beaconCfg *clparams.BeaconChainConfig
+	var netType clparams.NetworkType
+	follow := s.cfg.CheckpointSyncURL != "" && s.engine != nil
+	if follow {
+		if s.cfg.ConfigFile != "" {
+			bc, nc, err := clparams.CustomConfig(s.cfg.ConfigFile)
+			if err != nil {
+				return fmt.Errorf("caplin: load config: %w", err)
+			}
+			if clparams.GetBeaconConfig() != nil {
+				return fmt.Errorf("caplin: beacon config already initialized")
+			}
+			// CustomConfig uses mainnet defaults. Never inherit its peers.
+			nc.BootNodes, nc.StaticPeers = nil, nil
+			networkConfig, beaconCfg, netType = &nc, &bc, clparams.CustomNetwork
+		} else {
+			var err error
+			networkConfig, beaconCfg, netType, err = clparams.GetConfigsByNetworkName(s.cfg.Network)
+			if err != nil {
+				return fmt.Errorf("caplin: unknown network %q: %w", s.cfg.Network, err)
+			}
+		}
+	}
 	db, err := kvadapter.Open(s.ctx, kvadapter.Config{DataDir: s.cfg.DataDir})
 	if err != nil {
 		return err
 	}
 	s.db = db
 
-	// Lightweight EL-follower (#31 Phase 7, option B): when a checkpoint-sync
-	// endpoint is configured, drive the EL's fork choice from the finalized
-	// beacon checkpoint over HTTP — no beacon P2P / gossip stack required. The
-	// EL syncs payloads via its own devp2p; Caplin pins finality.
-	if s.cfg.CheckpointSyncURL != "" && s.engine != nil {
-		networkConfig, beaconCfg, netType, err := clparams.GetConfigsByNetworkName(s.cfg.Network)
-		if err != nil {
-			return fmt.Errorf("caplin: unknown network %q: %w", s.cfg.Network, err)
+	if follow {
+		if netType == clparams.CustomNetwork {
+			clparams.InitGlobalStaticConfig(beaconCfg, &clparams.CaplinConfig{CustomConfigPath: s.cfg.ConfigFile})
 		}
 		clparams.ConfigurableCheckpointsURLs = []string{s.cfg.CheckpointSyncURL}
-		if s.cfg.SentinelDiscoveryPort > 0 {
+		if s.cfg.SentinelDiscoveryPort > 0 || s.cfg.StaticPeer != "" {
 			// B+ independent fork choice (#34): run real attestation-weighted
 			// LMD-GHOST over a diverse beacon peer set and drive the EL to the
 			// independently-chosen head — adversarial-environment safe.
