@@ -379,7 +379,7 @@ func (s *TransactionAPI) GetTransactionReceipt(ctx context.Context, hash avmcomm
 	if len(receipt.Logs) == 0 {
 		fields["logs"] = []*avmtypes.Log{}
 	} else {
-		fields["logs"] = avmtypes.FromastLogs(receipt.Logs)
+		fields["logs"] = rpcLogs(receipt.Logs, headerTime(header))
 	}
 	// If the ContractAddress is 20 0x0 bytes, assume it is not a contract creation
 	if !receipt.ContractAddress.IsNull() {
@@ -417,7 +417,7 @@ func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash avmcommo
 			if headerBaseFee == nil {
 				headerBaseFee = new(uint256.Int)
 			}
-			return newRPCTransaction(lookup.tx, lookup.blockHash, lookup.blockNumber, lookup.index, headerBaseFee.ToBig()), nil
+			return newRPCTransaction(lookup.tx, lookup.blockHash, lookup.blockNumber, blk.Time(), lookup.index, headerBaseFee.ToBig()).forChain(s.api.GetChainConfig()), nil
 		}
 	}
 	if tx, blockHash, blockNumber, index, err = s.api.readCanonicalTransaction(ctx, avmtypes.ToastHash(hash)); err != nil {
@@ -433,7 +433,7 @@ func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash avmcommo
 		if headerBaseFee == nil {
 			headerBaseFee = new(uint256.Int)
 		}
-		return newRPCTransaction(tx, blockHash, blockNumber, index, headerBaseFee.ToBig()), nil
+		return newRPCTransaction(tx, blockHash, blockNumber, headerTime(header), index, headerBaseFee.ToBig()).forChain(s.api.GetChainConfig()), nil
 	}
 
 	if tx := s.api.TxsPool().GetTx(avmtypes.ToastHash(hash)); tx != nil {
@@ -488,7 +488,7 @@ func (s *TransactionAPI) GetTransactionByBlockHashAndIndex(ctx context.Context, 
 	if headerBaseFee == nil {
 		headerBaseFee = new(uint256.Int)
 	}
-	return newRPCTransaction(txs[index], avmtypes.ToastHash(blockHash), uint256ToUint64OrZero(blk.Number64()), uint64(index), headerBaseFee.ToBig())
+	return newRPCTransaction(txs[index], avmtypes.ToastHash(blockHash), uint256ToUint64OrZero(blk.Number64()), blk.Time(), uint64(index), headerBaseFee.ToBig()).forChain(s.api.GetChainConfig())
 }
 
 // SubmitTransaction submits a transaction to the transaction pool.

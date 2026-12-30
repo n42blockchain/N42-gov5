@@ -97,6 +97,13 @@ func (rs ethReceiptList) EncodeIndex(i int, w *bytes.Buffer) {
 	_, _ = w.Write(out)
 }
 
+// EncodeEthReceipt returns the consensus encoding of one receipt.
+func EncodeEthReceipt(r *block.Receipt) []byte {
+	var w bytes.Buffer
+	ethReceiptList{r}.EncodeIndex(0, &w)
+	return w.Bytes()
+}
+
 func ethLogRLPSize(log *block.Log) uint64 {
 	topicsContent := uint64(len(log.Topics)) * 33 // 0xa0 + 32 bytes
 	content := uint64(21) + rlp.ListSize(topicsContent) + rlp.BytesSize(log.Data)

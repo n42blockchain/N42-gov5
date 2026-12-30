@@ -58,6 +58,7 @@ var rpcServices = []any{
 	(*gateway.API)(nil), (*coprocessor.API)(nil), (*mobileverify.API)(nil),
 	(*engineapi.EthAPIMinimal)(nil), (*engineapi.NetAPIMinimal)(nil), (*engineapi.Web3APIMinimal)(nil),
 	(*publicrpc.NetPeersAPI)(nil), (*publicrpc.AdminAPI)(nil),
+	(*publicrpc.CapabilitiesAPI)(nil), (*engineapi.TestingAPI)(nil), (*api.RawAPI)(nil), (*api.EthereumSimulateAPI)(nil),
 }
 
 // pushedPayloads are subscription payloads, which method signatures do not

@@ -25,9 +25,11 @@ package api
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +52,7 @@ import (
 	"github.com/n42blockchain/N42/internal/txlookup"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
+	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
@@ -393,6 +396,9 @@ func (n *API) newEvm(msg internal.Message, ibs evmtypes.IntraBlockState, header 
 
 	txContext := internal.NewEVMTxContext(msg)
 	context := internal.NewCheckedEVMBlockContext(concreteHeader, getHeader, n.engine, n.GetChainConfig())
+	if vmConfig.NoBaseFee && isEthereumChain(n.GetChainConfig()) && msg.GasPrice().IsZero() {
+		context.BaseFee = new(uint256.Int) // a call without a gas price sees no base fee
+	}
 
 	return vm2.NewEVM(context, txContext, ibs, n.GetChainConfig(), *vmConfig), vmError, nil
 }
@@ -972,7 +978,10 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	var va uint256.Int
-	k := types.HexToHash(key)
+	k, err := decodeStorageKey(key)
+	if err != nil {
+		return nil, err
+	}
 	state.GetState(address, &k, &va)
 	if err := stateReadError(state); err != nil {
 		return nil, err
@@ -981,12 +990,35 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 	return b32[:], nil
 }
 
-// GetStorageValues returns multiple storage values for a contract in a single call.
-// EIP-7834: batch storage value retrieval.
-func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Address, keys []string, blockNrOrHash *uint64) ([]string, error) {
+// decodeStorageKey reads a storage key: hex of at most 32 bytes, with or without
+// 0x and leading zeros.
+func decodeStorageKey(key string) (types.Hash, error) {
+	digits := strings.TrimPrefix(strings.TrimPrefix(key, "0x"), "0X")
+	if len(digits) > 2*types.HashLength {
+		return types.Hash{}, &engineInvalidParamsError{msg: fmt.Sprintf("storage key too long (want at most 32 bytes): %q", key)}
+	}
+	if len(digits)%2 == 1 {
+		digits = "0" + digits
+	}
+	raw, err := hex.DecodeString(digits)
+	if err != nil {
+		return types.Hash{}, &engineInvalidParamsError{msg: fmt.Sprintf("invalid hex in storage key: %q", key)}
+	}
+	return types.BytesToHash(raw), nil
+}
+
+// GetStorageValues returns storage values of several accounts in a single call.
+func (s *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[types.Address][]string, blockNrOrHash jsonrpc.BlockNumberOrHash) (map[types.Address][]hexutil.Bytes, error) {
 	const maxKeys = 1024
-	if len(keys) > maxKeys {
-		return nil, fmt.Errorf("too many keys: %d, max %d", len(keys), maxKeys)
+	total := 0
+	for _, keys := range requests {
+		total += len(keys)
+	}
+	if total == 0 {
+		return nil, &engineInvalidParamsError{msg: "empty request"}
+	}
+	if total > maxKeys {
+		return nil, &engineInvalidParamsError{msg: fmt.Sprintf("too many keys: %d, max %d", total, maxKeys)}
 	}
 
 	tx, err := s.api.db.BeginRo(ctx)
@@ -995,30 +1027,28 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 	}
 	defer tx.Rollback()
 
-	// Convert *uint64 to BlockNumberOrHash; nil means latest.
-	var bnOrHash jsonrpc.BlockNumberOrHash
-	if blockNrOrHash != nil {
-		bn := jsonrpc.BlockNumber(int64(*blockNrOrHash))
-		bnOrHash = jsonrpc.BlockNumberOrHashWithNumber(bn)
-	} else {
-		bnOrHash = jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber)
-	}
-
-	ibs := s.api.State(tx, bnOrHash)
+	ibs := s.api.State(tx, blockNrOrHash)
 	if ibs == nil {
-		if err := s.api.StateUnavailableError(tx, bnOrHash); err != nil {
+		if err := s.api.StateUnavailableError(tx, blockNrOrHash); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("state not available")
 	}
 
-	results := make([]string, len(keys))
-	for i, key := range keys {
-		var va uint256.Int
-		k := types.HexToHash(key)
-		ibs.GetState(address, &k, &va)
-		b32 := va.Bytes32()
-		results[i] = hexutil.Encode(b32[:])
+	results := make(map[types.Address][]hexutil.Bytes, len(requests))
+	for address, keys := range requests {
+		values := make([]hexutil.Bytes, len(keys))
+		for i, key := range keys {
+			k, err := decodeStorageKey(key)
+			if err != nil {
+				return nil, err
+			}
+			var va uint256.Int
+			ibs.GetState(address, &k, &va)
+			b32 := va.Bytes32()
+			values[i] = b32[:]
+		}
+		results[address] = values
 	}
 	if err := stateReadError(ibs); err != nil {
 		return nil, err
@@ -1029,17 +1059,21 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 // GetUncleCountByBlockHash returns number of uncles in the block for the given block hash
 func (s *BlockChainAPI) GetUncleCountByBlockHash(ctx context.Context, blockHash avmcommon.Hash) *hexutil.Uint {
 	if block, _ := s.getBlockByHash(avmtypes.ToastHash(blockHash)); block != nil {
-		// POA/POS consensus does not have uncles
-		n := hexutil.Uint(0)
+		uncles, err := s.api.uncles(ctx, block)
+		if err != nil {
+			return nil
+		}
+		n := hexutil.Uint(len(uncles))
 		return &n
 	}
 	return nil
 }
 
 // GetUncleByBlockHashAndIndex returns the uncle block for the given block hash and index.
-// POA/POS consensus does not have uncle blocks, always returns nil.
+// Only Ethereum proof-of-work blocks have uncles.
 func (s *BlockChainAPI) GetUncleByBlockHashAndIndex(ctx context.Context, blockHash avmcommon.Hash, index hexutil.Uint) (map[string]interface{}, error) {
-	return nil, nil
+	blk, _ := s.getBlockByHash(avmtypes.ToastHash(blockHash))
+	return s.api.uncleByIndex(ctx, blk, index)
 }
 
 // Result structs for GetProof
@@ -1127,12 +1161,18 @@ type BlockOverrides struct {
 	Coinbase   *types.Address
 	Random     *types.Hash
 	BaseFee    *hexutil.Big
+
+	// Withdrawals can't be overridden: no call sees them.
+	Withdrawals interface{}
 }
 
 // Apply overrides the given header fields into the given block context.
 func (diff *BlockOverrides) Apply(blockCtx *evmtypes.BlockContext) error {
 	if diff == nil {
 		return nil
+	}
+	if diff.Withdrawals != nil {
+		return &engineInvalidParamsError{msg: `block override "withdrawals" is not supported for this RPC method`}
 	}
 	if diff.Number != nil {
 		number, err := uint256FromBig(diff.Number.ToInt())
@@ -1234,13 +1274,18 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 	// this makes sure resources are cleaned up.
 	defer cancel()
 
+	if isEthereumChain(api.GetChainConfig()) {
+		if err := args.checkEthereumCall(api.GetChainConfig(), header); err != nil {
+			return nil, err
+		}
+	}
 	// Get a new instance of the EVM.
 	msg, err := args.ToMessage(globalGasCap, headerBaseFeeBig(header))
 	if err != nil {
 		return nil, err
 	}
 
-	evm, vmError, err := api.newEvm(msg, ibs, header, &vm2.Config{NoBaseFee: true}, api.ancestorHeaderIn(tx))
+	evm, vmError, err := api.newEvm(msg, ibs, header, &vm2.Config{NoBaseFee: true, NoTxGasCap: isEthereumChain(api.GetChainConfig())}, api.ancestorHeaderIn(tx))
 	if err != nil {
 		return nil, err
 	}
@@ -1430,6 +1475,20 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 			hi = allowance.Uint64()
 		}
 	}
+	eth := isEthereumChain(n.GetChainConfig())
+	if eth && hi > fixedgas.MaxTxnGasLimit {
+		iblock, err := BlockByNumberOrHash(ctx, blockNrOrHash, n)
+		if err != nil {
+			return 0, err
+		}
+		if iblock == nil {
+			return 0, errors.New("block not found")
+		}
+		// EIP-7825: no transaction can have more; Amsterdam lifts the limit.
+		if cfg := n.GetChainConfig(); cfg.IsOsaka(iblock.Time()) && !cfg.IsGlamsterdam(iblock.Time()) {
+			hi = fixedgas.MaxTxnGasLimit
+		}
+	}
 	// Recap the highest gas allowance with specified gascap.
 	if gasCap != 0 && hi > gasCap {
 		log.Warn("Caller gas above allowance, capping", "requested", hi, "cap", gasCap)
@@ -1450,6 +1509,19 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 			return true, nil, err // Bail out
 		}
 		return result.Failed(), result, nil
+	}
+	if eth {
+		// A call that fails with everything fails with less. What one that
+		// succeeds has used is the least it needs, below 21000 on Amsterdam.
+		failed, result, err := executable(hi)
+		if err != nil {
+			return 0, err
+		}
+		if !failed {
+			lo = result.UsedGas - 1
+		} else {
+			lo = hi // to the check of the highest allowance below
+		}
 	}
 	// Execute the binary search and hone in on an executable gas limit
 	for lo+1 < hi {
@@ -1507,6 +1579,9 @@ func (s *BlockChainAPI) GetBlockByNumber(ctx context.Context, number jsonrpc.Blo
 	block, err := s.getBlockByNumber(number)
 	if block != nil && err == nil {
 		response, err := RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		if err == nil && isEthereumChain(s.api.GetChainConfig()) {
+			s.api.addEthereumBody(ctx, response, block)
+		}
 		if err == nil && number == jsonrpc.PendingBlockNumber {
 			// Pending blocks need to nil out a few fields
 			for _, field := range []string{"hash", "nonce", "miner"} {
@@ -1524,7 +1599,11 @@ func (s *BlockChainAPI) GetBlockByHash(ctx context.Context, hash avmcommon.Hash,
 	block, err := s.getBlockByHash(avmtypes.ToastHash(hash))
 
 	if block != nil {
-		return RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		response, err := RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+		if err == nil && isEthereumChain(s.api.GetChainConfig()) {
+			s.api.addEthereumBody(ctx, response, block)
+		}
+		return response, err
 	}
 	// CP1 section 7: a hash below headersFrom is unknown, not an error.
 	if err == nil {

@@ -121,6 +121,11 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 	if !ok || header == nil {
 		return types.Hash{}
 	}
+	return hash.RlpHash(ethereumHeader(header, cfg))
+}
+
+// ethereumHeader returns the header in Ethereum's RLP form.
+func ethereumHeader(header *block.Header, cfg *params.ChainConfig) *ethRPCHeader {
 	var (
 		baseFee       *big.Int
 		withdrawals   *types.Hash
@@ -187,7 +192,7 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 	if header.Difficulty != nil && !header.Difficulty.IsZero() && header.UncleHash != (types.Hash{}) {
 		uncleHash = header.UncleHash
 	}
-	return hash.RlpHash(&ethRPCHeader{
+	return &ethRPCHeader{
 		ParentHash:          header.ParentHash,
 		UncleHash:           uncleHash,
 		Coinbase:            header.Coinbase,
@@ -211,7 +216,7 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 		RequestsHash:        requestsHash,
 		BlockAccessListHash: balHash,
 		SlotNumber:          slot,
-	})
+	}
 }
 
 func ethCompatibleBlockHash(blk block.IBlock, cfg *params.ChainConfig) types.Hash {

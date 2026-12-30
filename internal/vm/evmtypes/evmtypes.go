@@ -38,6 +38,9 @@ type BlockContext struct {
 	// EIP-4844: Blob gas fields (Cancun)
 	BlobBaseFee   *uint256.Int // Provides information for BLOBBASEFEE
 	ExcessBlobGas uint64       // Excess blob gas for EIP-4844
+	// BlobFeeGiven: BlobBaseFee is the price blobs pay, not the one ExcessBlobGas
+	// gives (a simulated block's override).
+	BlobFeeGiven bool
 
 	// EIP-7843: Beacon slot number (Amsterdam/Fusaka)
 	Slot uint64 // Provides information for SLOTNUM; set to consensus layer slot number

@@ -243,7 +243,10 @@ func (oracle *Oracle) resolveBlockRange(ctx context.Context, reqEnd jsonrpc.Bloc
 		)
 		switch reqEnd {
 		case jsonrpc.PendingBlockNumber:
-			if pendingBlock, pendingReceipts = oracle.miner.PendingBlockAndReceipts(); pendingBlock != nil {
+			if oracle.miner != nil { // eth-el has none
+				pendingBlock, pendingReceipts = oracle.miner.PendingBlockAndReceipts()
+			}
+			if pendingBlock != nil {
 				resolved = pendingBlock.Header()
 			} else {
 				// Pending block not supported by backend, process only until latest block.

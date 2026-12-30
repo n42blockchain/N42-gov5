@@ -200,7 +200,7 @@ func TestReturnHashes(t *testing.T) {
 // TestReturnLogs 测试 returnLogs 函数
 func TestReturnLogs(t *testing.T) {
 	t.Run("nil input", func(t *testing.T) {
-		result := returnLogs(nil)
+		result := (&FilterAPI{}).returnLogs(nil)
 		if result == nil {
 			t.Error("returnLogs(nil) should return empty slice, not nil")
 		}

@@ -69,6 +69,7 @@ type Service struct {
 	apiCore *api.API
 	adapter *api.EngineStateAdapter
 	v1      *api.EngineAPIV1
+	v4      *api.EngineAPIv4
 	txspool common.ITxsPool
 
 	missingAncestorObserver func(types.Hash)
@@ -132,6 +133,7 @@ func (s *Service) Start(_ context.Context) error {
 			svc.EnableEthELReorgDepth()
 			svc.SetMissingAncestorObserver(s.missingAncestorObserver)
 		case *api.EngineAPIv4:
+			s.v4 = svc
 			svc.SetStateAdapter(s.adapter)
 			svc.EnableEthELReorgDepth()
 			svc.SetMissingAncestorObserver(s.missingAncestorObserver)

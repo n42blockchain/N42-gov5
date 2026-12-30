@@ -94,6 +94,10 @@ type structLogMarshaling struct {
 
 // OpName formats the operand name in a human-readable format.
 func (s *StructLog) OpName() string {
+	// An opcode known to a later fork can still be undefined at this block.
+	if _, invalid := s.Err.(*vm.ErrInvalidOpCode); invalid && s.Op != vm.INVALID {
+		return fmt.Sprintf("opcode 0x%x not defined", byte(s.Op))
+	}
 	return s.Op.String()
 }
 
@@ -116,10 +120,13 @@ type StructLogger struct {
 
 	storage  map[common.Address]Storage
 	logs     []StructLog
+	lastStep *StructLog
 	output   []byte
 	err      error
 	gasLimit uint64
 	usedGas  uint64
+
+	priorStorage Storage
 
 	interrupt uint32 // Atomic flag to signal execution interruption
 	reason    error  // Textual reason for the interruption
@@ -141,6 +148,8 @@ func (l *StructLogger) Reset() {
 	l.storage = make(map[common.Address]Storage)
 	l.output = nil
 	l.logs = l.logs[:0]
+	l.lastStep = nil
+	l.priorStorage = nil
 	l.err = nil
 }
 
@@ -152,6 +161,7 @@ func (l *StructLogger) CaptureStart(env vm.VMInterface, from common.Address, to 
 // CaptureState logs a new structured log message and pushes it out to the environment.
 // It also tracks SLOAD/SSTORE ops for storage change tracking.
 func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, scope *vm.ScopeContext, rData []byte, depth int, err error) {
+	l.lastStep = nil
 	if atomic.LoadUint32(&l.interrupt) > 0 {
 		return
 	}
@@ -180,26 +190,19 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 	contractAddr := contract.Address()
 
 	var storage Storage
-	if !l.cfg.DisableStorage && (op == vm.SLOAD || op == vm.SSTORE) {
-		if l.storage[contractAddr] == nil {
-			l.storage[contractAddr] = make(Storage)
-		}
-		if op == vm.SLOAD && stackLen >= 1 {
-			var (
-				address = common.Hash(stackData[stackLen-1].Bytes32())
-				value   uint256.Int
-			)
+	if err == nil && !l.cfg.DisableStorage && (op == vm.SLOAD && stackLen >= 1 || op == vm.SSTORE && stackLen >= 2) {
+		// Publish a new snapshot so a late fault can restore the previous one.
+		l.priorStorage = l.storage[contractAddr]
+		storage = l.priorStorage.Copy()
+		address := common.Hash(stackData[stackLen-1].Bytes32())
+		if op == vm.SLOAD {
+			var value uint256.Int
 			l.env.IntraBlockState().GetState(contractAddr, &address, &value)
-			l.storage[contractAddr][address] = value.Bytes32()
-			storage = l.storage[contractAddr].Copy()
-		} else if op == vm.SSTORE && stackLen >= 2 {
-			var (
-				value   = common.Hash(stackData[stackLen-2].Bytes32())
-				address = common.Hash(stackData[stackLen-1].Bytes32())
-			)
-			l.storage[contractAddr][address] = value
-			storage = l.storage[contractAddr].Copy()
+			storage[address] = value.Bytes32()
+		} else {
+			storage[address] = stackData[stackLen-2].Bytes32()
 		}
+		l.storage[contractAddr] = storage
 	}
 
 	var rdata []byte
@@ -208,6 +211,9 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 		copy(rdata, rData)
 	}
 
+	if err != nil && err != vm.ErrExecutionReverted {
+		cost = 0
+	}
 	l.logs = append(l.logs, StructLog{
 		Pc:            pc,
 		Op:            op,
@@ -222,11 +228,22 @@ func (l *StructLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, s
 		RefundCounter: l.env.IntraBlockState().GetRefund(),
 		Err:           err,
 	})
+	l.lastStep = &l.logs[len(l.logs)-1]
 }
 
 // CaptureFault implements the EVMLogger interface to trace an execution fault
 // while running an opcode.
 func (l *StructLogger) CaptureFault(pc uint64, op vm.OpCode, gas, cost uint64, scope *vm.ScopeContext, depth int, err error) {
+	// A fault follows CaptureState. A completed REVERT isn't an exceptional halt.
+	step := l.lastStep
+	if step != nil && step.Pc == pc && step.Op == op && step.Depth == depth && err != nil && err != vm.ErrExecutionReverted {
+		step.Err = err
+		step.GasCost = 0
+		if step.Storage != nil {
+			l.storage[scope.Contract.Address()] = l.priorStorage
+			step.Storage = nil
+		}
+	}
 }
 
 // CaptureEnd is called after the call finishes to finalize the tracing.
@@ -255,15 +272,15 @@ func (l *StructLogger) GetResult() (json.RawMessage, error) {
 	failed := l.err != nil
 	returnData := common.CopyBytes(l.output)
 	// Return data when successful and revert reason when reverted, otherwise empty.
-	returnVal := fmt.Sprintf("%x", returnData)
+	returnVal := hexutil.Encode(returnData)
 	if failed && l.err != vm.ErrExecutionReverted {
-		returnVal = ""
+		returnVal = "0x"
 	}
 	return json.Marshal(&ExecutionResult{
 		Gas:         l.usedGas,
 		Failed:      failed,
 		ReturnValue: returnVal,
-		StructLogs:  formatLogs(l.StructLogs()),
+		StructLogs:  l.formatLogs(),
 	})
 }
 
@@ -437,21 +454,29 @@ type StructLogRes struct {
 	Stack         *[]string          `json:"stack,omitempty"`
 	Memory        *[]string          `json:"memory,omitempty"`
 	Storage       *map[string]string `json:"storage,omitempty"`
+	ReturnData    hexutil.Bytes      `json:"returnData,omitempty"`
 	RefundCounter uint64             `json:"refund,omitempty"`
 }
 
 // formatLogs formats EVM returned structured logs for json output
-func formatLogs(logs []StructLog) []StructLogRes {
+func (l *StructLogger) formatLogs() []StructLogRes {
+	logs := l.logs
+	// Opcode 0x44 has a name of its own from the merge on.
+	merged := l.env != nil && l.env.Context().PrevRanDao != nil
 	formatted := make([]StructLogRes, len(logs))
 	for index, trace := range logs {
 		formatted[index] = StructLogRes{
 			Pc:            trace.Pc,
-			Op:            trace.Op.String(),
+			Op:            trace.OpName(),
 			Gas:           trace.Gas,
 			GasCost:       trace.GasCost,
 			Depth:         trace.Depth,
 			Error:         trace.ErrorString(),
+			ReturnData:    trace.ReturnData,
 			RefundCounter: trace.RefundCounter,
+		}
+		if merged && trace.Op == vm.DIFFICULTY {
+			formatted[index].Op = "PREVRANDAO"
 		}
 		if trace.Stack != nil {
 			stack := make([]string, len(trace.Stack))
@@ -463,14 +488,14 @@ func formatLogs(logs []StructLog) []StructLogRes {
 		if trace.Memory != nil {
 			memory := make([]string, 0, (len(trace.Memory)+31)/32)
 			for i := 0; i+32 <= len(trace.Memory); i += 32 {
-				memory = append(memory, fmt.Sprintf("%x", trace.Memory[i:i+32]))
+				memory = append(memory, hexutil.Encode(trace.Memory[i:i+32]))
 			}
 			formatted[index].Memory = &memory
 		}
 		if trace.Storage != nil {
 			storage := make(map[string]string)
 			for i, storageValue := range trace.Storage {
-				storage[fmt.Sprintf("%x", i)] = fmt.Sprintf("%x", storageValue)
+				storage[i.Hex()] = storageValue.Hex()
 			}
 			formatted[index].Storage = &storage
 		}

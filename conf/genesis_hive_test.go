@@ -259,3 +259,21 @@ func TestCloneChainConfigPreservesExtendedFields(t *testing.T) {
 		t.Fatal("expected cloneChainConfig() to deep-copy pointer fields")
 	}
 }
+
+// HIVE_AMSTERDAM_TIMESTAMP sets the fork whatever name the file gave it, but not on
+// Profile 1.
+func TestApplyHiveGenesisEnvAmsterdam(t *testing.T) {
+	env := func(key string) (string, bool) { return "570", key == "HIVE_AMSTERDAM_TIMESTAMP" }
+	genesis := &Genesis{Config: &params.ChainConfig{AmsterdamTime: big.NewInt(9)}}
+	if !ApplyHiveGenesisEnv(genesis, env) || !genesis.Config.IsGlamsterdam(570) || genesis.Config.IsGlamsterdam(569) {
+		t.Fatalf("Amsterdam not at 570: %v", genesis.Config.GlamsterdamTime)
+	}
+	if err := params.AdoptAmsterdamTime(genesis.Config); err != nil {
+		t.Fatal(err)
+	}
+	p1 := &Genesis{Config: &params.ChainConfig{N42Profile: params.N42Profile1, AmsterdamTime: big.NewInt(9)}}
+	ApplyHiveGenesisEnv(p1, env)
+	if !p1.Config.IsGlamsterdam(9) || p1.Config.IsGlamsterdam(8) {
+		t.Fatalf("Profile 1 took the environment: %v", p1.Config.GlamsterdamTime)
+	}
+}

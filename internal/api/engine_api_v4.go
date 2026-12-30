@@ -489,7 +489,7 @@ func (e *EngineAPIv4) ForkchoiceUpdatedV4(
 // payload representation under its id and returns the forkchoice response.
 // An Amsterdam payload also keeps its block access list and slot number.
 func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.Hash, attrs *PayloadAttributesV4) *ForkchoiceUpdatedResponseV3 {
-	payload, executionRequests, blockValue, blobsBundle, accessList := e.buildExecutionPayloadV4Stateful(head, headHash, attrs)
+	payload, executionRequests, blockValue, blobsBundle, accessList := e.buildExecutionPayloadV4Stateful(head, headHash, attrs, nil)
 	amsterdam := false
 	if cfg := e.v1.chainConfig(); cfg != nil {
 		amsterdam = cfg.UsesEIP7928AccessList(uint64(attrs.Timestamp))
@@ -729,7 +729,7 @@ func payloadBodyFromBlock(blk block.IBlock, withdrawals []*Withdrawal) *Executio
 
 // buildExecutionPayloadV4Stateful builds a Prague+ payload on parent's state.
 // It also returns the encoded block access list of an Amsterdam payload.
-func (e *EngineAPIv4) buildExecutionPayloadV4Stateful(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV4) (*ExecutionPayloadV4, []hexutil.Bytes, *big.Int, *BlobsBundleV1, []byte) {
+func (e *EngineAPIv4) buildExecutionPayloadV4Stateful(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV4, given *givenPayload) (*ExecutionPayloadV4, []hexutil.Bytes, *big.Int, *BlobsBundleV1, []byte) {
 	if attrs == nil {
 		return nil, nil, nil, nil, nil
 	}
@@ -746,7 +746,7 @@ func (e *EngineAPIv4) buildExecutionPayloadV4Stateful(parent block.IBlock, paren
 		Timestamp:             attrs.Timestamp,
 		PrevRandao:            attrs.PrevRandao,
 		SuggestedFeeRecipient: attrs.SuggestedFeeRecipient,
-	}, attrs.Withdrawals, attrs.ParentBeaconBlockRoot, slotNumber, targetGasLimit)
+	}, attrs.Withdrawals, attrs.ParentBeaconBlockRoot, slotNumber, targetGasLimit, given)
 	if result == nil || result.block == nil {
 		return nil, nil, nil, nil, nil
 	}

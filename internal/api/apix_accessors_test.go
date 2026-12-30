@@ -60,16 +60,16 @@ func TestBlockChainAPIGetStorageAtAndValuesAtHead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, `"0x`+strings.Repeat("0", 64)+`"`, string(enc))
 
-	values, err := bcAPI.GetStorageValues(context.Background(), fx.ContractAddr, []string{types.Hash{}.Hex(), types.Hash{0x1}.Hex()}, nil)
+	values, err := bcAPI.GetStorageValues(context.Background(), map[types.Address][]string{fx.ContractAddr: {types.Hash{}.Hex(), types.Hash{0x1}.Hex()}}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
 	require.NoError(t, err)
-	require.Len(t, values, 2)
+	require.Len(t, values[fx.ContractAddr], 2)
 
 	// Over the key limit is rejected.
 	tooMany := make([]string, 1025)
 	for i := range tooMany {
 		tooMany[i] = types.Hash{}.Hex()
 	}
-	_, err = bcAPI.GetStorageValues(context.Background(), fx.ContractAddr, tooMany, nil)
+	_, err = bcAPI.GetStorageValues(context.Background(), map[types.Address][]string{fx.ContractAddr: tooMany}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
 	require.Error(t, err)
 }
 

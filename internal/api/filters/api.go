@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
+	"github.com/n42blockchain/N42/params"
 )
 
 // deferRecover is a deferred panic handler for filter subscription goroutines.
@@ -333,8 +334,8 @@ func (filterApi *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*jso
 		for {
 			select {
 			case logs := <-matchedLogs:
-				for _, log := range logs {
-					notifier.Notify(rpcSub.ID, avmtypes.FromastLog(log))
+				for _, log := range filterApi.returnLogs(logs) {
+					notifier.Notify(rpcSub.ID, log)
 				}
 			case <-rpcSub.Err(): // client send an unsubscribe request
 				logsSub.Unsubscribe()
@@ -404,18 +405,26 @@ const maxFilterBlockRange = 10000
 // only, so a {fromBlock:0, toBlock:latest} query is bounded rather than
 // falling through to a full-chain scan. The original begin/end (still
 // carrying any pending sentinel) are what the caller passes to the filter.
+// On an Ethereum chain a range that is reversed or ends above the head is an
+// error, not an empty answer; other chains answer with what is there.
 func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 	rb, re := begin, end
-	if rb < 0 || re < 0 {
-		if bc := filterApi.api.BlockChain(); bc != nil {
-			if cur := bc.CurrentBlock(); cur != nil {
-				head := int64(cur.Number64().Uint64())
-				if rb < 0 {
-					rb = head
-				}
-				if re < 0 {
-					re = head
-				}
+	if bc := filterApi.api.BlockChain(); bc != nil {
+		if cur := bc.CurrentBlock(); cur != nil {
+			head := int64(cur.Number64().Uint64())
+			if rb < 0 {
+				rb = head
+			}
+			if re < 0 {
+				re = head
+			}
+			cfg := bc.Config()
+			ethereum := cfg != nil && cfg.Consensus == params.EtHashConsensus
+			if ethereum && re < rb {
+				return invalidRangeError("invalid block range params")
+			}
+			if ethereum && re > head {
+				return invalidRangeError("block range extends beyond current head block")
 			}
 		}
 	}
@@ -424,6 +433,12 @@ func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 	}
 	return nil
 }
+
+// invalidRangeError is a refused block range (-32602, invalid params).
+type invalidRangeError string
+
+func (e invalidRangeError) Error() string  { return string(e) }
+func (e invalidRangeError) ErrorCode() int { return -32602 }
 
 // GetLogs returns logs matching the given argument that are stored within the state.
 func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*avmtypes.Log, error) {
@@ -464,7 +479,7 @@ func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([
 	if err != nil {
 		return nil, err
 	}
-	return returnLogs(logs), err
+	return filterApi.returnLogs(logs), err
 }
 
 // UninstallFilter removes the filter with the given filter id.
@@ -529,7 +544,7 @@ func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([
 	if err != nil {
 		return nil, err
 	}
-	return returnLogs(logs), nil
+	return filterApi.returnLogs(logs), nil
 }
 
 // GetFilterChanges returns the logs for the filter with the given id since
@@ -557,7 +572,7 @@ func (filterApi *FilterAPI) GetFilterChanges(id jsonrpc.ID) (interface{}, error)
 		case LogsSubscription, MinedAndPendingLogsSubscription:
 			logs := f.logs
 			f.logs = nil
-			return returnLogs(logs), nil
+			return filterApi.returnLogs(logs), nil
 		}
 	}
 
@@ -575,10 +590,26 @@ func returnHashes(hashes []types.Hash) []types.Hash {
 
 // returnLogs converts logs to their JSON-RPC form (hex quantities and data, as the receipt
 // APIs serve them). A nil logs array becomes an empty one.
-func returnLogs(logs []*block.Log) []*avmtypes.Log {
-	out := make([]*avmtypes.Log, 0, len(logs))
+func (filterApi *FilterAPI) returnLogs(logs []*block.Log) []*avmtypes.Log {
+	var (
+		out  = make([]*avmtypes.Log, 0, len(logs))
+		hash types.Hash
+		time uint64
+	)
 	for _, l := range logs {
-		out = append(out, avmtypes.FromastLog(l))
+		if l.BlockHash != hash { // logs come block by block: one header read each
+			hash, time = l.BlockHash, 0
+			if bc := filterApi.api.BlockChain(); bc != nil {
+				if header, _ := bc.GetHeaderByHash(hash); header != nil {
+					if h, ok := header.(*block.Header); ok {
+						time = h.Time
+					}
+				}
+			}
+		}
+		rpcLog := avmtypes.FromastLog(l)
+		rpcLog.BlockTimestamp = time
+		out = append(out, rpcLog)
 	}
 	return out
 }

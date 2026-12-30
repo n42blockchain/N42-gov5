@@ -22,6 +22,9 @@
 package logger
 
 import (
+	"bytes"
+	"slices"
+
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/transaction"
@@ -100,8 +103,10 @@ func (al accessList) accessList() transaction.AccessList {
 		for slot := range slots {
 			tuple.StorageKeys = append(tuple.StorageKeys, slot)
 		}
+		slices.SortFunc(tuple.StorageKeys, func(a, b common.Hash) int { return bytes.Compare(a[:], b[:]) })
 		acl = append(acl, tuple)
 	}
+	slices.SortFunc(acl, func(a, b transaction.AccessTuple) int { return bytes.Compare(a.Address[:], b.Address[:]) })
 	return acl
 }
 

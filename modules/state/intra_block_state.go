@@ -636,6 +636,10 @@ func (sdb *IntraBlockState) AddLog(log2 *block.Log) {
 	sdb.logSize++
 }
 
+// LogSize is the number of logs so far, over all transactions of the block; the
+// next log has it as its index.
+func (sdb *IntraBlockState) LogSize() uint { return sdb.logSize }
+
 func (sdb *IntraBlockState) GetLogs(hash types.Hash) []*block.Log {
 	return sdb.logs[hash]
 }

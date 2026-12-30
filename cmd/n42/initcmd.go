@@ -141,6 +141,11 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 	if err != nil {
 		utils.Fatalf("invalid init network selection: %v", err)
 	}
+	if preset.Profile.IsEthereumEL() {
+		if err := params.AdoptAmsterdamTime(genesis.Config); err != nil {
+			utils.Fatalf("invalid genesis file: %v", err)
+		}
+	}
 	DefaultConfig.NodeCfg.Chain = preset.Chain
 	DefaultConfig.NodeCfg.Profile = preset.Profile.String()
 	DefaultConfig.NodeCfg.JMTCommitment = preset.Commitment == params.StateCommitmentPresetJMT

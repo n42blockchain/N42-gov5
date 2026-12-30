@@ -43,8 +43,7 @@ type ethConfigResponse struct {
 }
 
 // ethConfigForks are the timestamp-scheduled Ethereum forks EIP-7910
-// describes, in activation order. Glamsterdam is left out until its N42
-// definition matches Amsterdam (it is unscheduled on every Ethereum chain).
+// describes, in activation order.
 var ethConfigForks = []struct {
 	name string
 	time func(*params.ChainConfig) *big.Int
@@ -55,6 +54,7 @@ var ethConfigForks = []struct {
 	{"osaka", func(c *params.ChainConfig) *big.Int { return c.OsakaTime }},
 	{"bpo1", func(c *params.ChainConfig) *big.Int { return c.BPO1Time }},
 	{"bpo2", func(c *params.ChainConfig) *big.Int { return c.BPO2Time }},
+	{"amsterdam", func(c *params.ChainConfig) *big.Int { return c.GlamsterdamTime }},
 	{"bpo3", func(c *params.ChainConfig) *big.Int { return c.BPO3Time }},
 	{"bpo4", func(c *params.ChainConfig) *big.Int { return c.BPO4Time }},
 	{"bpo5", func(c *params.ChainConfig) *big.Int { return c.BPO5Time }},
@@ -214,6 +214,11 @@ func ethForkConfigAt(cfg *params.ChainConfig, genesisHash types.Hash, genesisTim
 		system["DEPOSIT_CONTRACT_ADDRESS"] = hexutil.Encode(deposit[:])
 		system["HISTORY_STORAGE_ADDRESS"] = hexutil.Encode(vm.HistoryStorageAddress[:])
 		system["WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS"] = hexutil.Encode(vm.WithdrawalRequestsAddress[:])
+	}
+
+	if cfg.IsGlamsterdam(t) {
+		system["BUILDER_DEPOSIT_CONTRACT_ADDRESS"] = hexutil.Encode(vm.BuilderDepositRequestsAddress[:])
+		system["BUILDER_EXIT_CONTRACT_ADDRESS"] = hexutil.Encode(vm.BuilderExitRequestsAddress[:])
 	}
 
 	var blobs *ethConfigBlobSchedule

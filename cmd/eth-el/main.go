@@ -148,6 +148,7 @@ func flags() []cli.Flag {
 		&cli.IntFlag{Name: "publicrpc.port", Value: 20015, Usage: "Public JSON-RPC listen port"},
 		&cli.StringFlag{Name: "publicrpc.mode", Value: "archive", Usage: "Data-availability mode for RPC capability gating: archive|full|m1|m0"},
 		&cli.BoolFlag{Name: "publicrpc.admin", Usage: "Serve admin_addPeer on the public JSON-RPC endpoint; anyone who can reach it can then add devp2p peers"},
+		&cli.BoolFlag{Name: "publicrpc.testing", Usage: "Serve testing_buildBlockV1 and testing_commitBlockV1 on the public JSON-RPC endpoint; anyone who can reach it can then change the chain. Refused on public networks"},
 		&cli.StringFlag{Name: "publicrpc.datc", Usage: "DATC archive directory (archive-plus tier): serve eth_getProof at any height below its head from it"},
 		&cli.StringFlag{Name: "publicrpc.datc.headers", Usage: "headerc freezer directory with the stateRoots to verify DATC proofs against where this node holds no header (a snapshot-bootstrapped node has none of the old ones)"},
 		&cli.StringFlag{Name: "publicrpc.datc.verify", Value: "header", Usage: "Check DATC proofs against this node's header stateRoot before serving: header (when the node has the header) | strict (refuse without one) | off"},
@@ -502,7 +503,21 @@ func run(c *cli.Context) error {
 
 	// After devp2p, whose peers it reports.
 	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
+		var testing interface{}
+		if c.Bool("publicrpc.testing") {
+			if engineService == nil {
+				log.Error("eth-el: --publicrpc.testing needs --engine.enabled")
+				return publicrpc.Disabled()
+			}
+			t, err := engineService.Testing()
+			if err != nil {
+				log.Error("eth-el: --publicrpc.testing refused", "err", err)
+				return publicrpc.Disabled()
+			}
+			testing = t
+		}
 		svc, err := publicrpc.New(publicrpc.Config{
+			Testing:         testing,
 			Enabled:         c.Bool("publicrpc.enabled"),
 			Host:            c.String("publicrpc.host"),
 			Port:            c.Int("publicrpc.port"),
@@ -556,6 +571,9 @@ func loadCustomGenesis(path string) (*conf.Genesis, error) {
 	conf.ApplyHiveGenesisEnv(genesis, os.LookupEnv)
 	if genesis.Config == nil {
 		return nil, fmt.Errorf("custom genesis %q has no chain config", path)
+	}
+	if err := params.AdoptAmsterdamTime(genesis.Config); err != nil {
+		return nil, fmt.Errorf("custom genesis %q: %w", path, err)
 	}
 	genesis.Config = params.NormalizeConsensus(genesis.Config)
 	return genesis, nil

@@ -225,7 +225,7 @@ func (s *BlockChainAPI) GetHeaderByNumber(ctx context.Context, number jsonrpc.Bl
 	if err != nil || hdr == nil {
 		return nil, err
 	}
-	return RPCMarshalHeader(hdr, s.api.GetChainConfig()), nil
+	return s.marshalHeaderOnly(hdr), nil
 }
 
 // GetHeaderByHash implements eth_getHeaderByHash; an unknown hash, including
@@ -235,7 +235,18 @@ func (s *BlockChainAPI) GetHeaderByHash(ctx context.Context, hash types.Hash) ma
 	if hdr == nil {
 		return nil
 	}
-	return RPCMarshalHeader(hdr, s.api.GetChainConfig())
+	return s.marshalHeaderOnly(hdr)
+}
+
+// marshalHeaderOnly is the answer of the eth_getHeader* methods. On Ethereum it
+// has nothing of the body: no size and no withdrawals.
+func (s *BlockChainAPI) marshalHeaderOnly(hdr block.IHeader) map[string]interface{} {
+	fields := RPCMarshalHeader(hdr, s.api.GetChainConfig())
+	if isEthereumChain(s.api.GetChainConfig()) {
+		delete(fields, "size")
+		delete(fields, "withdrawals")
+	}
+	return fields
 }
 
 // GetRawHeader implements debug_getRawHeader: the RLP of a header by number

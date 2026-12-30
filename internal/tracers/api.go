@@ -30,6 +30,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/holiman/uint256"
+
 	common2 "github.com/n42blockchain/N42/common"
 	types "github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
@@ -343,11 +345,16 @@ func (api *API) TraceCall(ctx context.Context, args api.TransactionArgs, blockNr
 		if err := config.StateOverrides.Apply(statedb); err != nil {
 			return nil, err
 		}
-		config.BlockOverrides.Apply(&vmctx)
+		if err := config.BlockOverrides.Apply(&vmctx); err != nil {
+			return nil, err
+		}
 	}
 	msg, err := args.ToMessage(api.backend.RPCGasCap(), blockBaseFeeBig(block))
 	if err != nil {
 		return nil, err
+	}
+	if api.backend.ChainConfig().Consensus == params.EtHashConsensus && msg.GasPrice().IsZero() {
+		vmctx.BaseFee = new(uint256.Int) // a call without a gas price sees no base fee, as in eth_call
 	}
 
 	var traceConfig *TraceConfig

@@ -70,6 +70,11 @@ func (evm *EVM) precompile(addr types.Address) (PrecompiledContract, bool) {
 	return evm.precompileLegacy(addr)
 }
 
+// Precompile returns the precompiled contract that is active at addr.
+func (evm *EVM) Precompile(addr types.Address) (PrecompiledContract, bool) {
+	return evm.precompile(addr)
+}
+
 // precompileLegacy provides backward compatibility with global precompile maps.
 // This will be removed once migration to Registry is complete.
 func (evm *EVM) precompileLegacy(addr types.Address) (PrecompiledContract, bool) {
@@ -345,6 +350,8 @@ func (evm *EVM) call(typ OpCode, caller ContractRef, addr types.Address, input [
 		v := value
 		if typ == STATICCALL {
 			v = nil
+		} else if parent, ok := caller.(*Contract); ok && typ == DELEGATECALL {
+			v = parent.value // the callee sees the value of the calling frame
 		}
 		if depth == 0 {
 			evm.config.Tracer.CaptureStart(evm, caller.Address(), addr, false /* create */, input, gas, v)

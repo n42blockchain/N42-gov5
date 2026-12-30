@@ -106,7 +106,7 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 				}
 				prewarmRPCSenders(txs)
 				for i, tx := range txs {
-					transactions[i] = newRPCTransaction(tx, bh, num, uint64(i), baseFee)
+					transactions[i] = newRPCTransaction(tx, bh, num, block.Time(), uint64(i), baseFee).forChain(cfg)
 				}
 			} else {
 				var err error
@@ -118,7 +118,8 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 			}
 		}
 		fields["transactions"] = transactions
-
+	}
+	if inclTx && !isEthereumChain(cfg) {
 		// verifiers
 		body := block.Body()
 		var verifiers []interface{}
@@ -151,11 +152,13 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 		}
 	}
 
-	td := chain.GetTd(block.Hash(), block.Number64())
-	if td == nil {
-		td = new(uint256.Int)
+	if !isEthereumChain(cfg) {
+		td := chain.GetTd(block.Hash(), block.Number64())
+		if td == nil {
+			td = new(uint256.Int)
+		}
+		fields["totalDifficulty"] = (*hexutil.Big)(td.ToBig())
 	}
-	fields["totalDifficulty"] = (*hexutil.Big)(td.ToBig())
 	// POA
 	uncleHashes := make([]types.Hash, 0)
 	fields["uncles"] = uncleHashes
@@ -210,7 +213,24 @@ func newRPCTransactionFromBlockIndex(b block.IBlock, index uint64, cfg *params.C
 	if bf := b.Header().BaseFee64(); bf != nil {
 		baseFee = bf.ToBig()
 	}
-	return newRPCTransaction(txs[index], blockHash, uint256ToUint64OrZero(b.Number64()), index, baseFee)
+	return newRPCTransaction(txs[index], blockHash, uint256ToUint64OrZero(b.Number64()), b.Time(), index, baseFee).forChain(cfg)
+}
+
+// headerTime returns the header's timestamp.
+func headerTime(h block.IHeader) uint64 {
+	if header, ok := h.(*block.Header); ok && header != nil {
+		return header.Time
+	}
+	return 0
+}
+
+// rpcLogs returns the RPC form of the logs of a block with the given timestamp.
+func rpcLogs(logs []*block.Log, blockTime uint64) []*avmtypes.Log {
+	out := avmtypes.FromastLogs(logs)
+	for _, l := range out {
+		l.BlockTimestamp = blockTime
+	}
+	return out
 }
 
 // rpcUncleHash returns the uncles hash RPC shows: on HotStuff chains the header's
@@ -219,6 +239,9 @@ func newRPCTransactionFromBlockIndex(b block.IBlock, index uint64, cfg *params.C
 func rpcUncleHash(header *block.Header, cfg *params.ChainConfig) types.Hash {
 	if cfg != nil && cfg.Consensus == params.HotStuffConsensus {
 		return header.UncleHash
+	}
+	if isEthereumChain(cfg) {
+		return ethereumHeader(header, cfg).UncleHash
 	}
 	return hash.EmptyUncleHash
 }

@@ -128,6 +128,10 @@ func (e *EngineAPIv4) GetPayloadV6(ctx context.Context, payloadID PayloadID) (*G
 		!builtPayloadForkIn(e.v1.chainConfig(), built, engineForkAmsterdam) {
 		return nil, &engineUnsupportedForkError{msg: "getPayloadV6 called for a payload outside Amsterdam"}
 	}
+	return payloadResponseV6(built)
+}
+
+func payloadResponseV6(built *engineBuiltPayload) (*GetPayloadResponseV6, error) {
 	bundle, err := blobsBundleV2(built.blobsBundle)
 	if err != nil {
 		return nil, err

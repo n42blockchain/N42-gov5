@@ -38,8 +38,10 @@ import (
 	"github.com/n42blockchain/N42/common/math"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
+	"github.com/n42blockchain/N42/params"
 )
 
 // TransactionArgs represents
@@ -63,6 +65,33 @@ type TransactionArgs struct {
 	// Introduced by SetCodeTxType (EIP-7702) transaction. A non-nil list,
 	// even an empty one, makes the call a set-code call.
 	AuthorizationList []RPCAuthorization `json:"authorizationList,omitempty"`
+
+	// Introduced by BlobTxType transaction. Read on Ethereum chains only (see
+	// checkEthereumCall): a call with them has the hashes at hand in BLOBHASH.
+	BlobFeeCap *hexutil.Big `json:"maxFeePerBlobGas,omitempty"`
+	BlobHashes []types.Hash `json:"blobVersionedHashes,omitempty"`
+}
+
+// isEthereumChain reports whether cfg is a chain of the Ethereum part, whose
+// answers have Ethereum's fields only.
+func isEthereumChain(cfg *params.ChainConfig) bool {
+	return cfg != nil && cfg.Consensus == params.EtHashConsensus
+}
+
+// checkEthereumCall refuses a call on an Ethereum chain whose fields the block's
+// fork does not know.
+func (args *TransactionArgs) checkEthereumCall(cfg *params.ChainConfig, header block.IHeader) error {
+	number := uint64FromUint256OrZero(header.Number64())
+	if args.BlobFeeCap != nil && len(args.BlobHashes) == 0 {
+		return errors.New("maxFeePerBlobGas specified without blobVersionedHashes")
+	}
+	if !cfg.IsLondon(number) && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil) {
+		return errors.New("maxFeePerGas and maxPriorityFeePerGas are not valid before London is active")
+	}
+	if !cfg.IsBerlin(number) && args.AccessList != nil {
+		return fmt.Errorf("%w: access list tx (sender %v)", internal.ErrTxTypeNotSupported, args.from().Hex())
+	}
+	return nil
 }
 
 // RPCAuthorization represents an EIP-7702 authorization for RPC serialization
@@ -70,7 +99,7 @@ type RPCAuthorization struct {
 	ChainID *hexutil.Big      `json:"chainId"`
 	Address avmcommon.Address `json:"address"`
 	Nonce   hexutil.Uint64    `json:"nonce"`
-	V       *hexutil.Big      `json:"v"`
+	V       *hexutil.Big      `json:"v,omitempty"`
 	R       *hexutil.Big      `json:"r"`
 	S       *hexutil.Big      `json:"s"`
 	YParity *hexutil.Uint64   `json:"yParity,omitempty"`
@@ -133,6 +162,7 @@ func (args *TransactionArgs) toAuthorizationList() (transaction.AuthorizationLis
 type RPCTransaction struct {
 	BlockHash        *avmcommon.Hash      `json:"blockHash"`
 	BlockNumber      *hexutil.Big         `json:"blockNumber"`
+	BlockTimestamp   *hexutil.Uint64      `json:"blockTimestamp"`
 	From             avmcommon.Address    `json:"from"`
 	Gas              hexutil.Uint64       `json:"gas"`
 	GasPrice         *hexutil.Big         `json:"gasPrice"`
@@ -221,6 +251,8 @@ func (args *TransactionArgs) setDefaults(ctx context.Context, api *API) error {
 			Data:                 (*hexutil.Bytes)(&data),
 			AccessList:           args.AccessList,
 			AuthorizationList:    args.AuthorizationList,
+			BlobFeeCap:           args.BlobFeeCap,
+			BlobHashes:           args.BlobHashes,
 		}
 		pendingBlockNr := jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.PendingBlockNumber)
 		estimated, err := DoEstimateGas(ctx, api, callArgs, pendingBlockNr, rpcGasCap)
@@ -308,7 +340,14 @@ func (args *TransactionArgs) ToMessage(globalGasCap uint64, baseFee *big.Int) (t
 	if is1 || is2 || is3 || is4 {
 		return transaction.Message{}, errors.New("args.Value higher than 2^256-1")
 	}
-	msg := transaction.NewMessage(addr, avmtypes.ToastAddress(args.To), 0, val, gas, gp, gfc, gtc, nil, nil, data, accessList, false, true)
+	var blobFeeCap *uint256.Int
+	if args.BlobFeeCap != nil && args.BlobFeeCap.ToInt().Sign() != 0 {
+		var overflow bool
+		if blobFeeCap, overflow = uint256.FromBig(args.BlobFeeCap.ToInt()); overflow {
+			return transaction.Message{}, errors.New("maxFeePerBlobGas higher than 2^256-1")
+		}
+	}
+	msg := transaction.NewMessage(addr, avmtypes.ToastAddress(args.To), 0, val, gas, gp, gfc, gtc, blobFeeCap, args.BlobHashes, data, accessList, false, true)
 	if args.AuthorizationList != nil {
 		if args.To == nil {
 			return transaction.Message{}, errors.New(`authorizationList requires a "to" address`)
@@ -435,9 +474,19 @@ func (args *TransactionArgs) toTransaction() (*transaction.Transaction, error) {
 	return transaction.NewTx(data), nil
 }
 
+// forChain leaves out what Ethereum's answers do not have.
+func (tx *RPCTransaction) forChain(cfg *params.ChainConfig) *RPCTransaction {
+	if tx != nil && isEthereumChain(cfg) {
+		for i := range tx.AuthorizationList {
+			tx.AuthorizationList[i].V = nil // yParity says it
+		}
+	}
+	return tx
+}
+
 // newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation.
 func newRPCPendingTransaction(tx *transaction.Transaction, current block.IHeader) *RPCTransaction {
-	return newRPCTransaction(tx, types.Hash{}, 0, 0, big.NewInt(baseFee))
+	return newRPCTransaction(tx, types.Hash{}, 0, 0, 0, big.NewInt(baseFee))
 }
 
 // yparity converts a V signature value to a YParity value for EIP-2718+ typed transactions.
@@ -503,7 +552,7 @@ func rpcTransactionFrom(tx *transaction.Transaction) avmcommon.Address {
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
 // representation, with the given location metadata set (if available).
-func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockNumber uint64, index uint64, baseFee *big.Int) *RPCTransaction {
+func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockNumber, blockTime, index uint64, baseFee *big.Int) *RPCTransaction {
 
 	v, r, s := tx.RawSignatureValues()
 	hash := tx.Hash()
@@ -525,6 +574,7 @@ func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockN
 		hash := avmtypes.FromastHash(blockHash)
 		result.BlockHash = &hash
 		result.BlockNumber = (*hexutil.Big)(new(big.Int).SetUint64(blockNumber))
+		result.BlockTimestamp = (*hexutil.Uint64)(&blockTime)
 		result.TransactionIndex = (*hexutil.Uint64)(&index)
 	}
 	switch tx.Type() {

@@ -23,6 +23,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/hexutil"
 	common "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
@@ -230,5 +231,89 @@ func TestNewMarkdownLoggerDefaultsConfig(t *testing.T) {
 	ml := NewMarkdownLogger(nil, &buf)
 	if ml.cfg == nil {
 		t.Fatalf("expected default config to be set")
+	}
+}
+
+func TestStructLoggerFaultStep(t *testing.T) {
+	l := NewStructLogger(&Config{Limit: 2})
+	l.env = newLoggerEVM(t)
+	scope := newLoggerScope(t, common.Address{}, nil, nil)
+	l.CaptureState(0, vm.INVALID, 100, 0, scope, nil, 1, nil)
+	fault := &vm.ErrInvalidOpCode{}
+	l.CaptureFault(0, vm.INVALID, 100, 0, scope, 1, fault)
+	l.CaptureState(1, vm.REVERT, 100, 3, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.REVERT, 100, 3, scope, 1, vm.ErrExecutionReverted)
+	// A later iteration at the same PC is outside the recording limit.
+	l.CaptureState(1, vm.REVERT, 100, 3, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.REVERT, 100, 3, scope, 1, vm.ErrOutOfGas)
+	logs := l.formatLogs()
+	if len(logs) != 2 || logs[0].Error != fault.Error() || logs[1].Error != "" {
+		t.Fatalf("unexpected fault entries: %+v", logs)
+	}
+}
+
+func TestStructLoggerExceptionalCost(t *testing.T) {
+	l := NewStructLogger(nil)
+	l.env = newLoggerEVM(t)
+	scope := newLoggerScope(t, common.Address{}, nil, nil)
+	l.CaptureState(0, vm.ADD, 1, 3, scope, nil, 1, vm.ErrOutOfGas)
+	l.CaptureState(1, vm.JUMP, 100, 8, scope, nil, 1, nil)
+	l.CaptureFault(1, vm.JUMP, 100, 8, scope, 1, vm.ErrInvalidJump)
+	l.CaptureState(2, vm.REVERT, 100, 6, scope, nil, 1, nil)
+	l.CaptureFault(2, vm.REVERT, 100, 6, scope, 1, vm.ErrExecutionReverted)
+	for i, want := range []uint64{0, 0, 6} {
+		if got := l.StructLogs()[i].GasCost; got != want {
+			t.Errorf("step %d cost %d, want %d", i, got, want)
+		}
+	}
+}
+
+func TestStructLoggerForkOpcodeName(t *testing.T) {
+	invalid := &vm.ErrInvalidOpCode{}
+	l := NewStructLogger(nil)
+	l.logs = []StructLog{
+		{Op: vm.PUSH0, Err: invalid},
+		{Op: vm.PUSH0},
+		{Op: vm.INVALID, Err: invalid},
+		{Op: vm.OpCode(0x0c), Err: invalid},
+	}
+	logs := l.formatLogs()
+	for i, want := range []string{"opcode 0x5f not defined", "PUSH0", "INVALID", "opcode 0xc not defined"} {
+		if logs[i].Op != want || l.logs[i].OpName() != want {
+			t.Errorf("step %d RPC %q, JSON %q, want %q", i, logs[i].Op, l.logs[i].OpName(), want)
+		}
+	}
+}
+
+func TestStructLoggerMemoryWords(t *testing.T) {
+	l := NewStructLogger(nil)
+	mem := make([]byte, 64)
+	mem[31], mem[32] = 1, 0xab
+	l.logs = []StructLog{{Memory: mem}}
+	words := *l.formatLogs()[0].Memory
+	if len(words) != 2 || words[0] != hexutil.Encode(mem[:32]) || words[1] != hexutil.Encode(mem[32:]) {
+		t.Fatalf("unexpected memory words: %v", words)
+	}
+}
+
+func TestStructLoggerFailedStorage(t *testing.T) {
+	l := NewStructLogger(nil)
+	l.env = newLoggerEVM(t)
+	scope := func(key, value uint64) *vm.ScopeContext {
+		return newLoggerScope(t, common.Address{}, []uint256.Int{*uint256.NewInt(value), *uint256.NewInt(key)}, nil)
+	}
+	l.CaptureState(0, vm.SSTORE, 50000, 20000, scope(1, 7), nil, 1, nil)
+	l.CaptureState(1, vm.SSTORE, 10, 0, scope(2, 8), nil, 1, vm.ErrOutOfGas)
+	failed := scope(1, 9)
+	l.CaptureState(2, vm.SSTORE, 30000, 5000, failed, nil, 1, nil)
+	l.CaptureFault(2, vm.SSTORE, 30000, 5000, failed, 1, vm.ErrWriteProtection)
+	l.CaptureState(3, vm.SSTORE, 30000, 20000, scope(3, 10), nil, 1, nil)
+	logs := l.StructLogs()
+	if logs[1].Storage != nil || logs[2].Storage != nil {
+		t.Error("failed writes emitted storage")
+	}
+	key := uint256.NewInt(1).Bytes32()
+	if len(logs[0].Storage) != 1 || len(logs[3].Storage) != 2 || logs[3].Storage[key] != uint256.NewInt(7).Bytes32() {
+		t.Error("failed writes changed the snapshot")
 	}
 }

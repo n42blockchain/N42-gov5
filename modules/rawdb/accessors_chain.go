@@ -711,9 +711,36 @@ func ReadEngineWithdrawalsRLP(db kv.Getter, hash types.Hash, number uint64) ([]b
 	return append([]byte(nil), encoded...), nil
 }
 
-// DeleteEngineWithdrawalsRLP removes the optional devp2p body sidecar.
+// DeleteEngineWithdrawalsRLP removes the optional devp2p body sidecars:
+// withdrawals and uncles.
 func DeleteEngineWithdrawalsRLP(db kv.Deleter, hash types.Hash, number uint64) error {
+	if err := db.Delete(modules.BlockBody, engineUnclesKey(number, hash)); err != nil {
+		return err
+	}
 	return db.Delete(modules.BlockBody, engineWithdrawalsKey(number, hash))
+}
+
+// engineUnclesKey stores the uncles of an Ethereum proof-of-work block beside
+// its body, like engineWithdrawalsKey.
+func engineUnclesKey(number uint64, hash types.Hash) []byte {
+	key := engineWithdrawalsKey(number, hash)
+	key[len(key)-1] = 0x75
+	return key
+}
+
+// WriteEngineUnclesRLP persists the RLP list of a block's uncles.
+func WriteEngineUnclesRLP(db kv.RwTx, hash types.Hash, number uint64, encoded []byte) error {
+	return db.Put(modules.BlockBody, engineUnclesKey(number, hash), encoded)
+}
+
+// ReadEngineUnclesRLP returns a copy of the stored RLP list of uncles, nil when
+// the block has none stored.
+func ReadEngineUnclesRLP(db kv.Getter, hash types.Hash, number uint64) ([]byte, error) {
+	encoded, err := db.GetOne(modules.BlockBody, engineUnclesKey(number, hash))
+	if err != nil || encoded == nil {
+		return nil, err
+	}
+	return append([]byte(nil), encoded...), nil
 }
 
 func WriteBody(db kv.RwTx, hash types.Hash, number uint64, body *block.Body) error {

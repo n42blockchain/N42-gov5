@@ -187,6 +187,7 @@ type ExecutionResult struct {
 	// execution and state gas (Amsterdam only).
 	TxExecGas  uint64
 	TxStateGas uint64
+	MaxUsedGas uint64 // Gas used before refunds
 	Err        error  // Any error encountered during execution
 	ReturnData []byte // Returned data from evm
 }
@@ -584,7 +585,8 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 	if err := st.checkSetCodeTxShape(); err != nil {
 		return err
 	}
-	if len(blobHashes) > 0 {
+	// A call that names no blob fee (NoBaseFee is set for RPC calls only) pays none.
+	if len(blobHashes) > 0 && !(st.evm.Config().NoBaseFee && st.msg.BlobFeeCap() == nil) {
 		blobFeeCap := st.msg.BlobFeeCap()
 		currentBlobFee := st.currentBlobBaseFee()
 		if blobFeeCap == nil || currentBlobFee == nil || blobFeeCap.Lt(currentBlobFee) {
@@ -721,6 +723,7 @@ func (st *StateTransition) TransitionDb(refunds bool, gasBailout bool) (*Executi
 		ret, st.gas, vmerr = st.evm.Call(sender, st.to(), st.data, st.gas, st.value, bailout)
 	}
 
+	maxUsedGas := max(st.gasUsed(), floorDataGas)
 	if refunds {
 		// Dump refund state when DBG_SSTORE targets this block.
 		if dbgRefundBlock > 0 && st.evm.Context().BlockNumber == dbgRefundBlock {
@@ -764,6 +767,7 @@ func (st *StateTransition) TransitionDb(refunds bool, gasBailout bool) (*Executi
 	return &ExecutionResult{
 		UsedGas:      st.gasUsed(),
 		BlockGasUsed: st.gasUsed(),
+		MaxUsedGas:   maxUsedGas,
 		Err:          vmerr,
 		ReturnData:   ret,
 	}, nil
@@ -797,7 +801,7 @@ func (st *StateTransition) currentBlobBaseFee() *uint256.Int {
 	if len(st.msg.BlobHashes()) == 0 {
 		return nil
 	}
-	if cfg := st.evm.ChainConfig(); cfg != nil {
+	if cfg := st.evm.ChainConfig(); cfg != nil && !st.evm.Context().BlobFeeGiven {
 		return cfg.CalcBlobFee(st.evm.Context().ExcessBlobGas, st.evm.Context().Time)
 	}
 	if st.evm.Context().BlobBaseFee == nil {

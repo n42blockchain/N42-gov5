@@ -21,6 +21,8 @@ type Log struct {
 	// but not secured by consensus.
 	// block in which the transaction was included
 	BlockNumber uint64 `json:"blockNumber"`
+	// timestamp of the block; left out of the JSON form when not known (0)
+	BlockTimestamp uint64 `json:"blockTimestamp,omitempty"`
 	// hash of the transaction
 	TxHash avmutil.Hash `json:"transactionHash" gencodec:"required"`
 	// index of the transaction in the block
@@ -38,15 +40,16 @@ type Log struct {
 // MarshalJSON marshals as JSON.
 func (l Log) MarshalJSON() ([]byte, error) {
 	type Log struct {
-		Address     avmutil.Address `json:"address" gencodec:"required"`
-		Topics      []avmutil.Hash  `json:"topics" gencodec:"required"`
-		Data        hexutil.Bytes  `json:"data" gencodec:"required"`
-		BlockNumber hexutil.Uint64 `json:"blockNumber"`
-		TxHash      avmutil.Hash    `json:"transactionHash" gencodec:"required"`
-		TxIndex     hexutil.Uint   `json:"transactionIndex"`
-		BlockHash   avmutil.Hash    `json:"blockHash"`
-		Index       hexutil.Uint   `json:"logIndex"`
-		Removed     bool           `json:"removed"`
+		Address        avmutil.Address `json:"address" gencodec:"required"`
+		Topics         []avmutil.Hash  `json:"topics" gencodec:"required"`
+		Data           hexutil.Bytes   `json:"data" gencodec:"required"`
+		BlockNumber    hexutil.Uint64  `json:"blockNumber"`
+		BlockTimestamp hexutil.Uint64  `json:"blockTimestamp,omitempty"`
+		TxHash         avmutil.Hash    `json:"transactionHash" gencodec:"required"`
+		TxIndex        hexutil.Uint    `json:"transactionIndex"`
+		BlockHash      avmutil.Hash    `json:"blockHash"`
+		Index          hexutil.Uint    `json:"logIndex"`
+		Removed        bool            `json:"removed"`
 	}
 	var enc Log
 	enc.Address = l.Address
@@ -56,6 +59,7 @@ func (l Log) MarshalJSON() ([]byte, error) {
 	}
 	enc.Data = l.Data
 	enc.BlockNumber = hexutil.Uint64(l.BlockNumber)
+	enc.BlockTimestamp = hexutil.Uint64(l.BlockTimestamp)
 	enc.TxHash = l.TxHash
 	enc.TxIndex = hexutil.Uint(l.TxIndex)
 	enc.BlockHash = l.BlockHash
@@ -69,13 +73,13 @@ func (l *Log) UnmarshalJSON(input []byte) error {
 	type Log struct {
 		Address     *avmutil.Address `json:"address" gencodec:"required"`
 		Topics      []avmutil.Hash   `json:"topics" gencodec:"required"`
-		Data        *hexutil.Bytes  `json:"data" gencodec:"required"`
-		BlockNumber *hexutil.Uint64 `json:"blockNumber"`
+		Data        *hexutil.Bytes   `json:"data" gencodec:"required"`
+		BlockNumber *hexutil.Uint64  `json:"blockNumber"`
 		TxHash      *avmutil.Hash    `json:"transactionHash" gencodec:"required"`
-		TxIndex     *hexutil.Uint   `json:"transactionIndex"`
+		TxIndex     *hexutil.Uint    `json:"transactionIndex"`
 		BlockHash   *avmutil.Hash    `json:"blockHash"`
-		Index       *hexutil.Uint   `json:"logIndex"`
-		Removed     *bool           `json:"removed"`
+		Index       *hexutil.Uint    `json:"logIndex"`
+		Removed     *bool            `json:"removed"`
 	}
 	var dec Log
 	if err := json.Unmarshal(input, &dec); err != nil {

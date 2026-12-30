@@ -185,7 +185,7 @@ func TestStatefulPayloadBuildAmsterdamGasUsed(t *testing.T) {
 	require.ErrorContains(t, err, "block access list hash mismatch")
 
 	slot := uint64(9)
-	result = engine.buildExecutionPayloadStatefulWithSlot(genesisBlock, headHash, attrs, []*Withdrawal{}, &beaconRoot, &slot, nil)
+	result = engine.buildExecutionPayloadStatefulWithSlot(genesisBlock, headHash, attrs, []*Withdrawal{}, &beaconRoot, &slot, nil, nil)
 	require.NotNil(t, result)
 	require.Equal(t, slot, *result.block.Header().(*block.Header).SlotNumber)
 }
