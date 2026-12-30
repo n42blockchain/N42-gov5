@@ -211,7 +211,9 @@ func (c vector) run() (status, reason string) {
 				return "fail", "Merkle branch"
 			}
 		}
-	case "networking", "light_client", "fast_confirmation":
+	case "networking":
+		return c.networking()
+	case "light_client", "fast_confirmation":
 		return "not-run", "outside CL0"
 	default:
 		return c.stateCase()

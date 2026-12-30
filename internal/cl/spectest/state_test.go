@@ -45,29 +45,7 @@ func (c vector) stateCase() (string, string) {
 	if c.has("meta.yaml") {
 		c.yaml("meta", &meta)
 	}
-	cfg := c.cfg
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
-	cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, math.MaxUint64
-	if c.v == clparams.GloasVersion {
-		cfg.GloasForkEpoch = 0
-	}
-	if cfg.PresetBase == "minimal" {
-		cfg.ShardCommitteePeriod = 64
-		cfg.MinPerEpochChurnLimit = 2
-		cfg.ChurnLimitQuotient = 32
-		cfg.MinPerEpochChurnLimitElectra = 64_000_000_000
-		cfg.MaxPerEpochActivationExitChurnLimit = 128_000_000_000
-		cfg.ChurnLimitQuotientGloas = 16
-		cfg.ConsolidationChurnLimitQuotient = 32
-		cfg.MaxPerEpochActivationChurnLimitGloas = 128_000_000_000
-		cfg.GenesisForkVersion = 1
-		cfg.AltairForkVersion, cfg.BellatrixForkVersion, cfg.CapellaForkVersion = 0x01000001, 0x02000001, 0x03000001
-		cfg.DenebForkVersion, cfg.ElectraForkVersion, cfg.FuluForkVersion, cfg.GloasForkVersion = 0x04000001, 0x05000001, 0x06000001, 0x07000001
-	}
-	cfg.BlobSchedule = nil
-	if c.has("config.yaml") {
-		c.yaml("config", cfg)
-	}
+	cfg := c.configure()
 	pre := c
 	if c.runner == "transition" || c.runner == "fork" {
 		pre.v--
@@ -294,4 +272,31 @@ func (c vector) rewards(s *state.CachingBeaconState) (string, string) {
 		}
 	}
 	return "pass", "net balances only"
+}
+
+func (c vector) configure() *clparams.BeaconChainConfig {
+	cfg := c.cfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, math.MaxUint64
+	if c.v == clparams.GloasVersion {
+		cfg.GloasForkEpoch = 0
+	}
+	if cfg.PresetBase == "minimal" {
+		cfg.ShardCommitteePeriod = 64
+		cfg.MinPerEpochChurnLimit = 2
+		cfg.ChurnLimitQuotient = 32
+		cfg.MinPerEpochChurnLimitElectra = 64_000_000_000
+		cfg.MaxPerEpochActivationExitChurnLimit = 128_000_000_000
+		cfg.ChurnLimitQuotientGloas = 16
+		cfg.ConsolidationChurnLimitQuotient = 32
+		cfg.MaxPerEpochActivationChurnLimitGloas = 128_000_000_000
+		cfg.GenesisForkVersion = 1
+		cfg.AltairForkVersion, cfg.BellatrixForkVersion, cfg.CapellaForkVersion = 0x01000001, 0x02000001, 0x03000001
+		cfg.DenebForkVersion, cfg.ElectraForkVersion, cfg.FuluForkVersion, cfg.GloasForkVersion = 0x04000001, 0x05000001, 0x06000001, 0x07000001
+	}
+	cfg.BlobSchedule = nil
+	if c.has("config.yaml") {
+		c.yaml("config", cfg)
+	}
+	return cfg
 }
