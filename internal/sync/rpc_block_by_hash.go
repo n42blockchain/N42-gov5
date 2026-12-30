@@ -188,6 +188,13 @@ func (s *Service) blockApplied(hash types.Hash, number uint64) bool {
 	return s.cfg.chain.HasBlock(hash, number)
 }
 
+// blockHeld reports whether the chain holds hash without having stored it
+// (the lag pipeline's available blocks); false for chains without that query.
+func (s *Service) blockHeld(hash types.Hash) bool {
+	h, ok := s.cfg.chain.(interface{ HasAvailableBlock(types.Hash) bool })
+	return ok && h.HasAvailableBlock(hash)
+}
+
 // BlockApplied exposes the applied-state probe to the consensus layer
 // (hotstuff asserts for it on its BlockFetcher): the import-gated vote must
 // be certified by executed state, not stored bytes.
@@ -257,6 +264,13 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 			return
 		}
 		p, _ := s.cfg.chain.GetBlockByHash(cur.ParentHash())
+		if p == nil && s.blockHeld(cur.ParentHash()) {
+			// Held here, not stored yet (an available block queued for the
+			// lag executor): it imports on its own and the current blocks
+			// stay queued behind it, as after a fetch. Fetching it again
+			// would only decode a second copy.
+			return
+		}
 		if p == nil {
 			// Genuinely missing ancestor: fetch it remotely; the current
 			// blocks stay future-queued until it arrives and aligns.
