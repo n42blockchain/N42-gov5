@@ -92,7 +92,39 @@ func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot uint
 }
 
 func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
-	f.mu.Lock()
+	blockEpoch := f.computeEpochAtSlot(block.Block.Slot)
+	blockVersion := f.beaconCfg.GetCurrentStateVersion(blockEpoch)
+	var dependentSlot uint64
+	if blockVersion == clparams.FuluVersion && blockEpoch > f.beaconCfg.MinSeedLookahead {
+		dependentSlot = f.computeStartSlotAtEpoch(blockEpoch-f.beaconCfg.MinSeedLookahead) - 1
+	}
+
+	// Loading the justified state can hit disk. Retry if the checkpoint changed
+	// while loading, before making any changes to the store.
+	var cs *checkpointState
+	var justified solid.Checkpoint
+	for {
+		if f.Slot() < block.Block.Slot {
+			return errors.New("block is too early compared to current_slot")
+		}
+		justified = f.JustifiedCheckpoint()
+		cs = nil
+		if dependentSlot > f.computeStartSlotAtEpoch(f.FinalizedCheckpoint().Epoch) &&
+			block.Block.Slot == f.Slot() && f.shouldApplyProposerBoost() && f.ProposerBoostRoot() == (common.Hash{}) {
+			if _, ok := f.forkGraph.GetHeader(justified.Root); ok {
+				var err error
+				cs, err = f.getCheckpointState(justified)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		f.mu.Lock()
+		if justified == f.JustifiedCheckpoint() {
+			break
+		}
+		f.mu.Unlock()
+	}
 	unlocked := false
 	defer func() {
 		if !unlocked {
@@ -106,12 +138,6 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	if err != nil {
 		return err
 	}
-	// Use the store's current slot (set via OnTick) to validate the block is not from the future.
-	// The spec says: assert get_current_slot(store) >= block.slot
-	if f.Slot() < block.Block.Slot {
-		return errors.New("block is too early compared to current_slot")
-	}
-
 	// Check that block is later than the finalized epoch slot (optimization to reduce calls to get_ancestor)
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
@@ -131,8 +157,6 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 
 	// Validate parent payload status path early (before expensive operations)
-	blockEpoch := f.computeEpochAtSlot(block.Block.Slot)
-	blockVersion := f.beaconCfg.GetCurrentStateVersion(blockEpoch)
 	if blockVersion >= clparams.FuluVersion && blockEpoch >= f.beaconCfg.AttesterSlashingsDisabledEpoch && block.Block.Body.AttesterSlashings.Len() != 0 {
 		return errors.New("attester slashings disabled at block epoch")
 	}
@@ -268,25 +292,16 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	// A timely Fulu block must share the pre-import head's shuffling dependency.
 	sameShuffling := true
-	if blockVersion == clparams.FuluVersion && blockEpoch > f.beaconCfg.MinSeedLookahead &&
-		block.Block.Slot == f.Slot() && f.shouldApplyProposerBoost() && f.ProposerBoostRoot() == (common.Hash{}) {
-		dependentSlot := f.computeStartSlotAtEpoch(blockEpoch-f.beaconCfg.MinSeedLookahead) - 1
-		if dependentSlot > finalizedSlot {
-			justified := f.JustifiedCheckpoint()
-			head := f.forkGraph.AnchorRoot()
-			if _, ok := f.forkGraph.GetHeader(justified.Root); ok {
-				cs, err := f.getCheckpointState(justified)
-				if err != nil {
-					return err
-				}
-				head, _, err = f.getHeadLocked(justified, cs, nil)
-				f.headHash = common.Hash{}
-				if err != nil {
-					return err
-				}
+	if dependentSlot > finalizedSlot && block.Block.Slot == f.Slot() && f.shouldApplyProposerBoost() && f.ProposerBoostRoot() == (common.Hash{}) {
+		head := f.forkGraph.AnchorRoot()
+		if cs != nil {
+			head, _, err = f.getHeadLocked(justified, cs, nil)
+			f.headHash = common.Hash{}
+			if err != nil {
+				return err
 			}
-			sameShuffling = f.Ancestor(head, dependentSlot).Root == f.Ancestor(block.Block.ParentRoot, dependentSlot).Root
 		}
+		sameShuffling = f.Ancestor(head, dependentSlot).Root == f.Ancestor(block.Block.ParentRoot, dependentSlot).Root
 	}
 	startStateProcess := time.Now()
 
