@@ -61,6 +61,9 @@ var noReadCacheLogOnce sync.Once
 
 // EngineStateAdapter bridges Engine API with persistent state execution.
 type EngineStateAdapter struct {
+	// Shared by all Engine API versions using this canonical state.
+	forkchoiceMu sync.Mutex
+
 	db       kv.RwDB
 	freezer  *freezer.Freezer
 	chainCfg *params.ChainConfig

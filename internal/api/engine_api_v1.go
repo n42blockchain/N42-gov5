@@ -742,6 +742,12 @@ func (e *EngineAPIV1) validateForkchoiceState(state *ForkchoiceStateV1) error {
 }
 
 func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IBlock, types.Hash, *ForkchoiceUpdatedResponseV3, error) {
+	// Serialize the head read and adoption. Concurrent updates for the same
+	// staged block must not both execute it against canonical state.
+	if e.stateAdapter != nil {
+		e.stateAdapter.forkchoiceMu.Lock()
+		defer e.stateAdapter.forkchoiceMu.Unlock()
+	}
 	head := e.currentHead()
 	if head == nil {
 		return nil, types.Hash{}, syncingForkchoiceResponse(), nil

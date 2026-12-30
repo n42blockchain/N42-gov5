@@ -161,8 +161,8 @@ func verdictSetup(t *testing.T) (*params.ChainConfig, conf.GenesisAlloc, types.A
 	}
 	return cfg, conf.GenesisAlloc{from: {Balance: "0xde0b6b3a7640000"}}, from, func(nonce uint64, to types.Address) *transaction.Transaction {
 		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
-			ChainID: uint256.NewInt(1), Nonce: nonce, GasTipCap: uint256.NewInt(0), GasFeeCap: uint256.NewInt(7), Gas: 100_000, To: &to, Value: uint256.NewInt(5),
-		}), transaction.NewLondonSigner(big.NewInt(1)), key)
+			ChainID: uint256.MustFromBig(cfg.ChainID), Nonce: nonce, GasTipCap: uint256.NewInt(0), GasFeeCap: uint256.NewInt(7), Gas: 100_000, To: &to, Value: uint256.NewInt(5),
+		}), transaction.NewLondonSigner(cfg.ChainID), key)
 		require.NoError(t, err)
 		return tx
 	}
@@ -358,4 +358,30 @@ func TestForkchoicePersistFailedReadLeavesTheStagedBlock(t *testing.T) {
 	r, err = n.engine.ForkchoiceUpdatedV2(ctx, &ForkchoiceStateV1{HeadBlockHash: p.BlockHash}, nil)
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, r.PayloadStatus.Status)
+}
+
+func TestConcurrentForkchoiceSameHead(t *testing.T) {
+	cfg, alloc, from, sign := verdictSetup(t)
+	cfg.ChainID = big.NewInt(7743)
+	other := newBranchNode(t, cfg, alloc, true)
+	b := other.build(t, other.genesis, 10, 1, map[types.Address][]*transaction.Transaction{from: {sign(0, types.Address{0x77})}})
+	n := newBranchNode(t, cfg, alloc, true)
+	n.requireValid(t, b)
+	start := make(chan struct{})
+	done := make(chan string, 2)
+	for range 2 {
+		go func() {
+			<-start
+			r, err := n.engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{HeadBlockHash: b.BlockHash}, nil)
+			if err != nil {
+				done <- err.Error()
+				return
+			}
+			done <- r.PayloadStatus.Status
+		}()
+	}
+	close(start)
+	first, second := <-done, <-done
+	require.Equal(t, PayloadStatusValid, first)
+	require.Equal(t, PayloadStatusValid, second)
 }
