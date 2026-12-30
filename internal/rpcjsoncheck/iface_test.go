@@ -40,6 +40,8 @@ func init() {
 		"api.DebugAPI.GetBadBlocks[][].Block{}",
 		"api.OtterscanAPI.GetBlockDetails[].Block{}", "api.OtterscanAPI.GetBlockTransactions[].FullBlock{}",
 		"api.OtterscanAPI.SearchTransactionsAfter[].Txs[]{}", "api.OtterscanAPI.SearchTransactionsBefore[].Txs[]{}")
+	allowedInterfaceResults["api.EthereumSimulateAPI.SimulateV1[]{}"] = "reviewed 2026-12-30: the RPCMarshalBlock map, " +
+		"plus hash lists, Withdrawal (hexutil fields), a hexutil size, and calls with hexutil quantities and avmtypes.Log (hex MarshalJSON)"
 	allowedInterfaceResults["api.PQAPI.GetPQCapabilities{}"] = "strings, one int and one bool"
 	group("eth_syncing: false or a map of uint64/hexutil quantities",
 		"api.BlockChainAPI.Syncing", "engineapi.EthAPIMinimal.Syncing")
@@ -123,7 +125,7 @@ var otherRegistrationForms = map[string]map[string]int{
 		"cmd/clef/main.go":                    1,
 		"cmd/rpcdaemon/main.go":               2,
 		"internal/ethel/engineapi/service.go": 4,
-		"internal/ethel/publicrpc/service.go": 4,
+		"internal/ethel/publicrpc/service.go": 8,
 		"internal/node/node.go":               1,
 		"internal/node/rpcstack.go":           1,
 		"modules/rpc/jsonrpc/endpoints.go":    1,
