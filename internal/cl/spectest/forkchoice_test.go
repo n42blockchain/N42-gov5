@@ -9,6 +9,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
 	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/spf13/afero"
 	"gopkg.in/yaml.v3"
@@ -130,6 +131,13 @@ func (p *checkpoint) matches(got solid.Checkpoint) bool {
 	return p == nil || p.Epoch == got.Epoch && common.HexToHash(p.Root) == got.Root
 }
 
+type vectorClock struct {
+	eth_clock.EthereumClock
+	slot atomic.Uint64
+}
+
+func (c *vectorClock) GetCurrentSlot() uint64 { return c.slot.Load() }
+
 func (c vector) forkChoice() (string, string) {
 	// Never silently ignore a step requiring a different store or a data provider.
 	var steps []step
@@ -146,7 +154,8 @@ func (c vector) forkChoice() (string, string) {
 	}
 	s := state.New(c.cfg)
 	c.decode(s, c.ssz("anchor_state"))
-	clock := eth_clock.NewEthereumClock(s.GenesisTime(), s.GenesisValidatorsRoot(), c.cfg)
+	clock := &vectorClock{EthereumClock: eth_clock.NewEthereumClock(s.GenesisTime(), s.GenesisValidatorsRoot(), c.cfg)}
+	clock.slot.Store(s.Slot())
 	events := beaconevents.NewEventEmitter()
 	data := synced_data.NewSyncedDataManager(c.cfg, true)
 	graph := fork_graph.NewForkGraphDisk(s, data, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, events)
@@ -170,6 +179,7 @@ func (c vector) forkChoice() (string, string) {
 			if *x.Tick < s.GenesisTime() {
 				return "fail", "tick before genesis"
 			}
+			clock.slot.Store((*x.Tick - s.GenesisTime()) / c.cfg.SecondsPerSlot)
 			fc.OnTick(*x.Tick)
 		case x.Checks != nil:
 			a := x.Checks

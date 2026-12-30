@@ -44,6 +44,11 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 
 	data := msg.Data
 	blockRoot := data.BeaconBlockRoot
+	// Judge wire votes at receipt. The store tick may still be on the previous slot.
+	var receivedSlot uint64
+	if !isFromBlock {
+		receivedSlot = f.ethClock.GetCurrentSlot()
+	}
 
 	// PTC attestation must be for a known block.
 	// Use alwaysCopy=true because this function is called from the gossip path
@@ -79,8 +84,11 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 		return fmt.Errorf("validator %d is not in PTC for slot %d", msg.ValidatorIndex, data.Slot)
 	}
 
-	// Verify the signature and check that it's for the current slot if coming from wire
+	// Verify the signature for wire votes.
 	if !isFromBlock {
+		if data.Slot != receivedSlot {
+			return fmt.Errorf("%w: attestation slot %d is not current slot %d", ErrIgnore, data.Slot, receivedSlot)
+		}
 		// [REJECT] Verify the signature
 		indexedAttestation := &cltypes.IndexedPayloadAttestation{
 			AttestingIndices: solid.NewRawUint64List(1, []uint64{msg.ValidatorIndex}),
@@ -98,9 +106,6 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !isFromBlock && data.Slot != f.Slot() {
-		return fmt.Errorf("%w: attestation slot %d is not current slot %d", ErrIgnore, data.Slot, f.Slot())
-	}
 	f.applyPayloadAttestationVotes(ptcIndices, data, blockRoot)
 	f.headHash = common.Hash{}
 	return nil
