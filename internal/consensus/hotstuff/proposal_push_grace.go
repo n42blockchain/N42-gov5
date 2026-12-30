@@ -26,7 +26,9 @@ func fetchOnMissGrace() time.Duration {
 }
 
 // scheduleFetchOnMiss fetches hash after d unless, by then, the block has
-// arrived (held available or imported) or the view moved on.
+// arrived (held available or imported) or the view moved on. A block whose
+// push is still in the push handler (its availability check and body sync
+// under way) is looked at again after another d instead of fetched.
 func (s *Service) scheduleFetchOnMiss(hash types.Hash, d time.Duration) {
 	time.AfterFunc(d, func() {
 		if (s.ctx != nil && s.ctx.Err() != nil) || s.blockFetcher == nil || s.availableHere(hash) {
@@ -36,6 +38,10 @@ func (s *Service) scheduleFetchOnMiss(hash types.Hash, d time.Duration) {
 		_, pending := s.pendingExecutions[hash]
 		s.pendingMu.Unlock()
 		if !pending {
+			return
+		}
+		if s.blockArriving(hash) {
+			s.scheduleFetchOnMiss(hash, d)
 			return
 		}
 		s.blockFetcher.FetchBlockByHash(hash)

@@ -129,3 +129,47 @@ func TestScheduleFetchOnMiss(t *testing.T) {
 		t.Fatalf("fetches = %d, want 1 (only the block still missing)", got)
 	}
 }
+
+// arrivingCountingFetcher is a countingFetcher whose push handler holds a
+// block while arriving is set.
+type arrivingCountingFetcher struct {
+	countingFetcher
+	arriving atomic.Bool
+}
+
+func (f *arrivingCountingFetcher) BlockArriving(types.Hash) bool { return f.arriving.Load() }
+
+// TestScheduleFetchOnMissWaitsForArrivingPush: a block whose push arrived and
+// is still in its availability check (U1 body sync included) when the grace
+// runs out is not fetched; once the push handler is done it is fetched only
+// if the block is still not here.
+func TestScheduleFetchOnMissWaitsForArrivingPush(t *testing.T) {
+	for _, passes := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		f := &arrivingCountingFetcher{}
+		f.arriving.Store(true)
+		hash := types.Hash{0x04}
+		var available atomic.Bool
+		s := &Service{ctx: ctx, blockFetcher: f, pendingExecutions: map[types.Hash]struct{}{hash: {}}}
+		s.availableProbe = func(h types.Hash) bool { return h == hash && available.Load() }
+
+		s.scheduleFetchOnMiss(hash, 5*time.Millisecond)
+		time.Sleep(30 * time.Millisecond) // the grace ran out while the push was arriving
+		if got := f.fetches.Load(); got != 0 {
+			cancel()
+			t.Fatalf("passes=%v: fetched %d times while the push was arriving", passes, got)
+		}
+		available.Store(passes)
+		f.arriving.Store(false)
+		time.Sleep(30 * time.Millisecond)
+		want := int32(1)
+		if passes {
+			want = 0
+		}
+		got := f.fetches.Load()
+		cancel()
+		if got != want {
+			t.Fatalf("passes=%v: fetches = %d after the push, want %d", passes, got, want)
+		}
+	}
+}
