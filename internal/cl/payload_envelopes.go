@@ -15,6 +15,7 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
+	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/utils"
@@ -29,6 +30,8 @@ type envelopeMap map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 type importStore interface {
 	OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvailability bool) error
 	OnExecutionPayload(ctx context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error
+	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
+	OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test bool) error
 }
 
 // blockImporter feeds blocks and their envelopes into fork choice.
@@ -37,7 +40,7 @@ type blockImporter struct {
 	byRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error)
 }
 
-// importBlock takes in blk and, if envelopes has it, its payload. A block built
+// importBlock takes in blk, its votes and, if envelopes has it, its payload. A block built
 // on a payload that is not here yet waits for that one, asked for by root.
 func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeaconBlock, envelopes envelopeMap) error {
 	err := b.store.OnBlock(ctx, blk, true, true, false)
@@ -47,8 +50,12 @@ func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeac
 		}
 		err = b.store.OnBlock(ctx, blk, true, true, false)
 	}
-	if err != nil || len(envelopes) == 0 {
+	if err != nil {
 		return err
+	}
+	b.importVotes(blk)
+	if len(envelopes) == 0 {
+		return nil
 	}
 	root, err := blk.Block.HashSSZ()
 	if err != nil {
@@ -61,6 +68,23 @@ func (b *blockImporter) importBlock(ctx context.Context, blk *cltypes.SignedBeac
 		}
 	}
 	return nil
+}
+
+// importVotes hands the votes and attester slashings of a taken block to fork
+// choice. Without them the head would not follow the votes at all. A vote that
+// fork choice can't place, such as one for a block before the anchor, is left out.
+func (b *blockImporter) importVotes(blk *cltypes.SignedBeaconBlock) {
+	body := blk.Block.Body
+	for i := range body.Attestations.Len() {
+		if err := b.store.OnAttestation(body.Attestations.Get(i), true, true); err != nil {
+			log.Trace("Caplin independent fork choice: block vote left out", "slot", blk.Block.Slot, "err", err)
+		}
+	}
+	for i := range body.AttesterSlashings.Len() {
+		if err := b.store.OnAttesterSlashing(body.AttesterSlashings.Get(i), false); err != nil {
+			log.Debug("Caplin independent fork choice: block slashing left out", "slot", blk.Block.Slot, "err", err)
+		}
+	}
 }
 
 // fetchEnvelope asks a peer for the envelope of the block root and takes it in.

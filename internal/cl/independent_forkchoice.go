@@ -35,8 +35,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/spf13/afero"
 
-	"github.com/n42blockchain/N42/internal/cl/gossip"
-	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/beacon/beacon_router_configuration"
 	"github.com/n42blockchain/N42/internal/cl/beacon/beaconevents"
 	"github.com/n42blockchain/N42/internal/cl/beacon/synced_data"
@@ -48,19 +46,23 @@ import (
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 	"github.com/n42blockchain/N42/internal/cl/depshim/nat"
+	"github.com/n42blockchain/N42/internal/cl/gossip"
+	clp2p "github.com/n42blockchain/N42/internal/cl/p2p"
 	"github.com/n42blockchain/N42/internal/cl/persistence/blob_storage"
-	state2 "github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/checkpoint_sync"
+	state2 "github.com/n42blockchain/N42/internal/cl/phase1/core/state"
+	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice/fork_graph"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/n42blockchain/N42/internal/cl/pool"
-	clp2p "github.com/n42blockchain/N42/internal/cl/p2p"
 	"github.com/n42blockchain/N42/internal/cl/rpc"
 	clsentinel "github.com/n42blockchain/N42/internal/cl/sentinel"
 	sentinelservice "github.com/n42blockchain/N42/internal/cl/sentinel/service"
+	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
+	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -94,31 +96,15 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 
 	ethClock := eth_clock.NewEthereumClock(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), beaconCfg)
 
-	// 2. Fork-choice store deps (all in-memory / noop for the block-only path).
-	emitters := beaconevents.NewEventEmitter()
-	syncedData := synced_data.NewSyncedDataManager(beaconCfg, true)
-	opPool := pool.NewOperationsPool(beaconCfg)
-	pksRegistry := public_keys_registry.NewInMemoryPublicKeysRegistry()
-	valParams := validator_params.NewValidatorParams()
-	blobStore := blob_storage.NoopBlobStore{}
-	colStore := blob_storage.NoopColumnStore{}
-	forkGraph := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, emitters)
-
-	doLMD := len(anchorState.GetActiveValidatorsIndices(anchorState.Slot()/beaconCfg.SlotsPerEpoch)) >= lmdSamplingThreshold
-	fc, err := forkchoice.NewForkChoiceStore(
-		ethClock, anchorState, s.engine, opPool, forkGraph, emitters, syncedData,
-		blobStore, pksRegistry, valParams, doLMD, s.db)
+	// 2. Fork-choice store.
+	fc, err := newForkChoice(anchorState, beaconCfg, ethClock, s.engine, s.db)
 	if err != nil {
 		log.Error("Caplin independent fork choice: NewForkChoiceStore failed", "err", err)
 		return
 	}
-	// PeerDAS is not used by block-only fork choice; a noop satisfies the
-	// metadata/status reads sentinel.Identity makes via GetPeerDas().
-	peerDasState := peerdasstate.NoopPeerDasState{}
-	fc.InitPeerDas(das.NewNoopPeerDas(peerDasState))
 
 	log.Info("Caplin independent fork choice: anchor loaded",
-		"beaconSlot", anchorState.Slot(), "anchorRoot", fc.AnchorRoot(), "lmdSampling", doLMD)
+		"beaconSlot", anchorState.Slot(), "anchorRoot", fc.AnchorRoot())
 
 	// 3. Beacon P2P: libp2p host + discv5, then the sentinel (req/resp server +
 	//    peer mgmt) consumed in-process via the direct SentinelClient.
@@ -181,13 +167,13 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 			EnableBlocks: true,
 		},
 		freezeblocks.NoopBeaconSnapshotReader{},
-		blobStore,
+		blob_storage.NoopBlobStore{},
 		s.db,
 		&sentinelservice.ServerConfig{InitialStatus: initialStatus},
 		ethClock,
 		fc,
-		colStore,
-		peerDasState,
+		blob_storage.NoopColumnStore{},
+		peerdasstate.NoopPeerDasState{},
 		p2pManager,
 		logger,
 	)
@@ -214,6 +200,28 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg)
 	}
 	s.headDriveLoop(fc, beaconCfg) // blocks until ctx done
+}
+
+// newForkChoice opens a fork choice store at the anchor. All it keeps is in
+// memory, or left out for the block-only path.
+func newForkChoice(anchorState *state2.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig, ethClock eth_clock.EthereumClock, engine execution_client.ExecutionEngine, db kv.RwDB) (*forkchoice.ForkChoiceStore, error) {
+	emitters := beaconevents.NewEventEmitter()
+	syncedData := synced_data.NewSyncedDataManager(beaconCfg, true)
+	forkGraph := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{}, emitters)
+	doLMD := len(anchorState.GetActiveValidatorsIndices(anchorState.Slot()/beaconCfg.SlotsPerEpoch)) >= lmdSamplingThreshold
+	fc, err := forkchoice.NewForkChoiceStore(
+		ethClock, anchorState, engine, pool.NewOperationsPool(beaconCfg), forkGraph, emitters, syncedData,
+		blob_storage.NoopBlobStore{}, public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), doLMD, db)
+	if err != nil {
+		return nil, err
+	}
+	// Votes count from the first block after the anchor on, also while catching up:
+	// the head has to follow them as soon as the tip is reached.
+	fc.SetSynced(true)
+	// PeerDAS is not used by block-only fork choice; a noop satisfies the
+	// metadata/status reads sentinel.Identity makes via GetPeerDas().
+	fc.InitPeerDas(das.NewNoopPeerDas(peerdasstate.NoopPeerDasState{}))
+	return fc, nil
 }
 
 // forkChoiceTickLoop advances the fork-choice clock (slot boundaries, proposer

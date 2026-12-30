@@ -22,6 +22,7 @@ import (
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
+	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
@@ -56,6 +57,10 @@ func (f *fakeImportStore) OnExecutionPayload(_ context.Context, e *cltypes.Signe
 	f.payloads[e.Message.BeaconBlockRoot] = true
 	return nil
 }
+
+func (f *fakeImportStore) OnAttestation(*solid.Attestation, bool, bool) error { return nil }
+
+func (f *fakeImportStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool) error { return nil }
 
 func testGloasBlock(t *testing.T, version clparams.StateVersion, slot uint64, parent common.Hash) (*cltypes.SignedBeaconBlock, common.Hash) {
 	t.Helper()
