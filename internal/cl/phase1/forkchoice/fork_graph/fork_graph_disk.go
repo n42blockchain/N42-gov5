@@ -91,6 +91,7 @@ func convertHashSliceToHashList(in [][32]byte) solid.HashVectorSSZ {
 // ForkGraph is our graph for ETH 2.0 consensus forkchoice. Each node is a (block root, changes) pair and
 // each edge is the path described as (prevBlockRoot, currBlockRoot). if we want to go forward we use blocks.
 type forkGraphDisk struct {
+	envelopeSigners sync.Map // block root -> post-state signer, pruned with the block
 	// Alternate beacon states
 	fs               afero.Fs
 	blocks           sync.Map // set of blocks (block root -> block)
@@ -404,6 +405,19 @@ func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, 
 		BodyRoot:      bodyRoot,
 	})
 
+	// Bind the key to this branch while the post-state is available. A builder
+	// index alone is insufficient across competing branches.
+	if bid := block.Body.GetSignedExecutionPayloadBid(); bid != nil && bid.Message != nil {
+		index := bid.Message.BuilderIndex
+		if index == clparams.BuilderIndexSelfBuild {
+			if key, err := newState.ValidatorPublicKey(int(block.ProposerIndex)); err == nil {
+				f.envelopeSigners.Store(common.Hash(blockRoot), key)
+			}
+		} else if builders := newState.GetBuilders(); builders != nil && index < uint64(builders.Len()) {
+			f.envelopeSigners.Store(common.Hash(blockRoot), common.Bytes48(builders.Get(int(index)).Pubkey))
+		}
+	}
+
 	// Lastly add checkpoints to caches as well.
 	f.currentJustifiedCheckpoints.Store(common.Hash(blockRoot), newState.CurrentJustifiedCheckpoint())
 	f.finalizedCheckpoints.Store(common.Hash(blockRoot), newState.FinalizedCheckpoint())
@@ -417,6 +431,14 @@ func (f *forkGraphDisk) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHe
 		return nil, false
 	}
 	return obj.(*cltypes.BeaconBlockHeader), true
+}
+
+func (f *forkGraphDisk) EnvelopeSigner(root common.Hash) (common.Bytes48, bool) {
+	v, ok := f.envelopeSigners.Load(root)
+	if !ok {
+		return common.Bytes48{}, false
+	}
+	return v.(common.Bytes48), true
 }
 
 func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool) {
@@ -624,6 +646,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 		f.invalidExecution.Delete(root)
 		f.badBlocks.Delete(root)
 		f.blocks.Delete(root)
+		f.envelopeSigners.Delete(root)
 		f.lightclientBootstraps.Delete(root)
 		f.currentJustifiedCheckpoints.Delete(root)
 		f.finalizedCheckpoints.Delete(root)

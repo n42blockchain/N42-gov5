@@ -5,6 +5,8 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"testing"
 
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
@@ -25,5 +27,39 @@ func TestUnknownEnvelopeIgnoredBeforeStateLookup(t *testing.T) {
 	env := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{1}}}
 	if err := fc.OnExecutionPayload(context.Background(), env, false, true); !errors.Is(err, ErrIgnore) {
 		t.Fatalf("unknown block: %v", err)
+	}
+}
+
+type knownEnvelopeBlock struct {
+	missingEnvelopeBlock
+	block *cltypes.SignedBeaconBlock
+	t     *testing.T
+}
+
+func (g knownEnvelopeBlock) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	return g.block, true
+}
+func (g knownEnvelopeBlock) EnvelopeSigner(common.Hash) (common.Bytes48, bool) {
+	return common.Bytes48{1}, true
+}
+func (g knownEnvelopeBlock) GetState(common.Hash, bool) (*state.CachingBeaconState, error) {
+	g.t.Fatal("state lookup before signature verification")
+	return nil, nil
+}
+
+func TestBadEnvelopeSignatureBeforeStateLookup(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	env := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}
+	bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
+	root, err := env.Message.ExecutionRequests.HashSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bid.ExecutionRequestsRoot = root
+	env.Message.BuilderIndex = bid.BuilderIndex
+	fc := &ForkChoiceStore{forkGraph: knownEnvelopeBlock{block: block, t: t}, beaconCfg: &cfg}
+	if err := fc.OnExecutionPayload(context.Background(), env, false, true); err == nil || errors.Is(err, ErrIgnore) {
+		t.Fatalf("expected rejection, got %v", err)
 	}
 }

@@ -24,8 +24,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/n42blockchain/N42/internal/cl/abstract"
-	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
@@ -33,7 +31,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/fork"
 	"github.com/n42blockchain/N42/internal/cl/monitor"
 	"github.com/n42blockchain/N42/internal/cl/persistence/beacon_indicies"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"github.com/n42blockchain/N42/internal/cl/transition"
 	"github.com/n42blockchain/N42/internal/cl/utils"
@@ -48,14 +45,9 @@ import (
 // and queues the execution block for later EL insertion.
 var errELBehind = errors.New("EL behind: payload not processable yet")
 
-// validateEnvelopeAgainstBlock validates the envelope against the block and state.
-// This includes:
-//   - bid matching (slot, builder_index, block_hash)
-//   - builder signature verification
 func (f *ForkChoiceStore) validateEnvelopeAgainstBlock(
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
-	blockState abstract.BeaconState,
 ) error {
 	if signedEnvelope.Message == nil {
 		log.Warn("[validateEnvelopeAgainstBlock] received signed envelope with nil message")
@@ -90,6 +82,17 @@ func (f *ForkChoiceStore) validateEnvelopeAgainstBlock(
 			envelope.Payload.BlockHash, bid.Message.BlockHash)
 	}
 
+	if envelope.ParentBeaconBlockRoot != block.Block.ParentRoot {
+		return errors.New("envelope parent does not match block parent")
+	}
+	pk, ok := f.forkGraph.EnvelopeSigner(envelope.BeaconBlockRoot)
+	if !ok {
+		return fmt.Errorf("%w: envelope signer unavailable", ErrIgnore)
+	}
+	if envelope.Payload.ParentHash != bid.Message.ParentBlockHash || envelope.Payload.PrevRandao != bid.Message.PrevRandao || envelope.Payload.GasLimit != bid.Message.GasLimit {
+		return errors.New("envelope payload does not match bid")
+	}
+
 	// Validate hash_tree_root(envelope.execution_requests) == bid.execution_requests_root
 	if envelope.ExecutionRequests == nil {
 		return errors.New("envelope missing execution_requests")
@@ -103,63 +106,10 @@ func (f *ForkChoiceStore) validateEnvelopeAgainstBlock(
 			requestsRoot, bid.Message.ExecutionRequestsRoot)
 	}
 
-	// Validate envelope.parent_beacon_block_root == state.latest_block_header.parent_root
-	if blockState != nil {
-		latestBlockHeader := blockState.LatestBlockHeader()
-		if envelope.ParentBeaconBlockRoot != latestBlockHeader.ParentRoot {
-			return fmt.Errorf("envelope parent_beacon_block_root %v != latest_block_header parent_root %v",
-				envelope.ParentBeaconBlockRoot, latestBlockHeader.ParentRoot)
-		}
-	}
-
-	// Verify builder signature
-	if err := f.verifyEnvelopeBuilderSignature(signedEnvelope, blockState, block.Block.Slot); err != nil {
-		return fmt.Errorf("invalid builder signature: %w", err)
-	}
-
-	return nil
-}
-
-// verifyEnvelopeBuilderSignature verifies the builder's signature on the execution payload envelope.
-// If builder_index is BUILDER_INDEX_SELF_BUILD, the proposer's pubkey is used; otherwise the builder's pubkey.
-func (f *ForkChoiceStore) verifyEnvelopeBuilderSignature(
-	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
-	blockState abstract.BeaconState,
-	blockSlot uint64,
-) error {
-	envelope := signedEnvelope.Message
-	builderIndex := envelope.BuilderIndex
-
-	var pk [48]byte
-	if builderIndex == clparams.BuilderIndexSelfBuild {
-		// Self-build: use the proposer's pubkey
-		proposerIndex := blockState.LatestBlockHeader().ProposerIndex
-		validator, err := blockState.ValidatorForValidatorIndex(int(proposerIndex))
-		if err != nil {
-			return fmt.Errorf("failed to get proposer validator: %w", err)
-		}
-		pk = validator.PublicKey()
-	} else {
-		// Builder: use the builder's pubkey
-		builders := blockState.GetBuilders()
-		if builders == nil {
-			return errors.New("builders not found in state")
-		}
-		if builderIndex >= uint64(builders.Len()) {
-			return fmt.Errorf("builder index %d out of range (max: %d)", builderIndex, builders.Len())
-		}
-		builder := builders.Get(int(builderIndex))
-		if builder == nil {
-			return errors.New("builder not found")
-		}
-		pk = builder.Pubkey
-	}
-
-	// Get domain for builder signature
-	epoch := state.GetEpochAtSlot(f.beaconCfg, blockSlot)
-	domain, err := blockState.GetDomain(f.beaconCfg.DomainBeaconBuilder, epoch)
+	version := utils.Uint32ToBytes4(f.beaconCfg.GetForkVersionByVersion(block.Version()))
+	domain, err := fork.ComputeDomain(f.beaconCfg.DomainBeaconBuilder[:], version, f.genesisValidatorsRoot)
 	if err != nil {
-		return fmt.Errorf("failed to get domain: %w", err)
+		return err
 	}
 
 	// Compute signing root
@@ -360,6 +310,13 @@ func (f *ForkChoiceStore) applyEnvelopeLocked(ctx context.Context, signedEnvelop
 	if !ok || block == nil {
 		return false, fmt.Errorf("%w: block not found for %v", ErrIgnore, beaconBlockRoot)
 	}
+	// Validate envelope against block (bid matching + signature verification)
+	if validatePayload {
+		if err := f.validateEnvelopeAgainstBlock(signedEnvelope, block); err != nil {
+			return false, fmt.Errorf("OnExecutionPayload: envelope validation failed: %w", err)
+		}
+	}
+
 	// Get block state for verification.
 	// ProcessExecutionPayloadEnvelope backfills the header root as part of verification,
 	// but we don't want that to affect the canonical block state.
@@ -369,13 +326,6 @@ func (f *ForkChoiceStore) applyEnvelopeLocked(ctx context.Context, signedEnvelop
 	}
 	if blockState == nil {
 		return false, fmt.Errorf("%w: block state not found for %v", ErrIgnore, beaconBlockRoot)
-	}
-
-	// Validate envelope against block (bid matching + signature verification)
-	if validatePayload {
-		if err := f.validateEnvelopeAgainstBlock(signedEnvelope, block, blockState); err != nil {
-			return false, fmt.Errorf("OnExecutionPayload: envelope validation failed: %w", err)
-		}
 	}
 
 	// Check blob data availability
