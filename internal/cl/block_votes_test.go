@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -125,6 +126,78 @@ func TestImportedBlocksMoveTheHead(t *testing.T) {
 			}
 			if kept, _ := filepath.Glob(filepath.Join(dir, "*.snappy_ssz")); len(kept) != len(epochs) {
 				t.Fatalf("%d states on disk, want one for each of %d epochs", len(kept), len(epochs))
+			}
+		})
+	}
+}
+
+// lowFinal is a store whose final block lies at a later epoch than it does.
+type lowFinal struct {
+	*forkchoice.ForkChoiceStore
+	epoch uint64
+}
+
+func (l lowFinal) FinalizedCheckpoint() solid.Checkpoint { return solid.Checkpoint{Epoch: l.epoch} }
+
+// A block whose parents were never seen is taken once they are fetched by root.
+func TestImportBranchWalksBackToAKnownParent(t *testing.T) {
+	c, _, steps := openVectorCase(t, "votes", t.TempDir())
+	var blocks []*cltypes.SignedBeaconBlock // slots 9 to 36, one chain
+	var roots []common.Hash
+	for _, s := range steps {
+		if s.Block != "" && len(blocks) < 28 {
+			blk := c.block(s.Block)
+			root, err := blk.Block.HashSSZ()
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocks, roots = append(blocks, blk), append(roots, root)
+		}
+	}
+	const taken = 12 // blocks known before the walk, up to slot 20
+	for name, tc := range map[string]struct {
+		give   int // index of the block given
+		epoch  uint64
+		answer func(i int) []*cltypes.SignedBeaconBlock
+		asked  int
+		ok     bool
+	}{
+		"walks back":      {give: 19, asked: 7, ok: true},
+		"parent known":    {give: 12, ok: true},
+		"far above":       {give: 21},
+		"below the final": {give: 19, epoch: 3, asked: 4},
+		"wrong block":     {give: 19, answer: func(int) []*cltypes.SignedBeaconBlock { return []*cltypes.SignedBeaconBlock{nil, blocks[0]} }, asked: 3},
+		"no answer":       {give: 19, answer: func(int) []*cltypes.SignedBeaconBlock { return nil }, asked: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, fc, _ := openVectorCase(t, "votes", t.TempDir())
+			fc.OnTick(blocks[len(blocks)-1].Block.Slot * c.cfg.SecondsPerSlot)
+			asked := 0
+			b := &blockImporter{slotsPerEpoch: c.cfg.SlotsPerEpoch, store: lowFinal{fc, tc.epoch}, blocksByRoot: func(_ context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
+				asked++
+				i := slices.Index(roots, root)
+				if tc.answer != nil {
+					return tc.answer(i), nil
+				}
+				return blocks[i : i+1], nil
+			}}
+			for _, blk := range blocks[:taken] {
+				if err := b.importBranch(context.Background(), blk, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := b.importBranch(context.Background(), blocks[tc.give], nil)
+			if (err == nil) != tc.ok || asked != tc.asked {
+				t.Fatalf("asked %d times, want %d: %v", asked, tc.asked, err)
+			}
+			if head, _, err := fc.GetHead(nil); tc.ok && (err != nil || head != roots[tc.give]) {
+				t.Fatalf("head %v, want %v: %v", head, roots[tc.give], err)
+			}
+			if tc.asked > 0 && !tc.ok {
+				// No new walk right after one that failed.
+				if err := b.importBranch(context.Background(), blocks[tc.give], nil); err == nil || asked != tc.asked {
+					t.Fatalf("asked %d times, want %d: %v", asked, tc.asked, err)
+				}
 			}
 		})
 	}

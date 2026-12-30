@@ -69,6 +69,12 @@ func (f *fakeImportStore) GetStateAtBlockRoot(common.Hash, bool) (*state.Caching
 
 func (f *fakeImportStore) DumpBeaconStateOnDisk(*state.CachingBeaconState) error { return nil }
 
+func (f *fakeImportStore) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) { return nil, true }
+
+func (f *fakeImportStore) HighestSeen() uint64 { return 0 }
+
+func (f *fakeImportStore) FinalizedCheckpoint() solid.Checkpoint { return solid.Checkpoint{} }
+
 func testGloasBlock(t *testing.T, version clparams.StateVersion, slot uint64, parent common.Hash) (*cltypes.SignedBeaconBlock, common.Hash) {
 	t.Helper()
 	blk := cltypes.NewSignedBeaconBlock(testBeaconConfig(t), version)

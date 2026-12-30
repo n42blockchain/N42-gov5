@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -36,17 +37,112 @@ type importStore interface {
 	OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test bool) error
 	GetStateAtBlockRoot(root common.Hash, alwaysCopy bool) (*state.CachingBeaconState, error)
 	DumpBeaconStateOnDisk(state *state.CachingBeaconState) error
+	GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool)
+	HighestSeen() uint64
+	FinalizedCheckpoint() solid.Checkpoint
 }
+
+const (
+	// maxWalkBack bounds the blocks held while walking back to a known parent.
+	maxWalkBack = 256
+	// walkBackTries is how often one block is asked for, each time from any peer.
+	walkBackTries = 3
+	// walkBackPause is the time between a walk that failed and the next one.
+	walkBackPause = blockSyncInterval
+)
 
 // blockImporter feeds blocks and their envelopes into fork choice.
 type blockImporter struct {
 	store  importStore
 	byRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error)
 
+	// blocksByRoot asks a peer for the block of the root.
+	blocksByRoot func(ctx context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error)
+
 	slotsPerEpoch uint64
 
 	mu        sync.Mutex // one block at a time, as keepState needs the state of the block just taken
 	keptEpoch uint64     // the last epoch with a state on disk
+
+	walkMu   sync.Mutex // one walk back at a time
+	nextWalk time.Time  // not before this, after a walk that failed
+}
+
+// importBranch takes in blk and before it, if its parent is unknown, the blocks
+// that lead there from a known one. Range sync only goes forward, so a branch that
+// begins below its next slot is reached in this way only.
+func (b *blockImporter) importBranch(ctx context.Context, blk *cltypes.SignedBeaconBlock, envelopes envelopeMap) error {
+	missing, err := b.missingParents(ctx, blk)
+	if err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := b.importBlock(ctx, missing[i], envelopes); err != nil {
+			return fmt.Errorf("walk back, slot %d: %w", missing[i].Block.Slot, err)
+		}
+	}
+	return b.importBlock(ctx, blk, envelopes)
+}
+
+// missingParents returns the unknown blocks below blk, the highest first. It goes
+// no lower than the final block and doesn't start for a block far above all that
+// was seen: then range sync is still on its way.
+func (b *blockImporter) missingParents(ctx context.Context, blk *cltypes.SignedBeaconBlock) (missing []*cltypes.SignedBeaconBlock, err error) {
+	known := func(root common.Hash) bool { _, ok := b.store.GetHeader(root); return ok }
+	if known(blk.Block.ParentRoot) {
+		return nil, nil
+	}
+	if blk.Block.Slot > b.store.HighestSeen()+b.slotsPerEpoch {
+		return nil, errors.New("parent unknown, far above the blocks seen")
+	}
+	if !b.walkMu.TryLock() {
+		return nil, errors.New("parent unknown, another walk back runs")
+	}
+	defer b.walkMu.Unlock()
+	if time.Now().Before(b.nextWalk) {
+		return nil, errors.New("parent unknown, the last walk back failed just now")
+	}
+	defer func() {
+		if err != nil {
+			b.nextWalk = time.Now().Add(walkBackPause)
+		}
+	}()
+	final := b.store.FinalizedCheckpoint().Epoch * b.slotsPerEpoch
+	for child := blk; !known(child.Block.ParentRoot); {
+		if len(missing) == maxWalkBack {
+			return nil, errors.New("walk back: too deep")
+		}
+		parent, err := b.fetchBlock(ctx, child.Block.ParentRoot)
+		if err != nil {
+			return nil, err
+		}
+		if parent.Block.Slot >= child.Block.Slot || parent.Block.Slot <= final {
+			return nil, fmt.Errorf("walk back: slot %d below slot %d, final %d", parent.Block.Slot, child.Block.Slot, final)
+		}
+		missing = append(missing, parent)
+		child = parent
+	}
+	return missing, nil
+}
+
+// fetchBlock asks peers for the block of the root.
+func (b *blockImporter) fetchBlock(ctx context.Context, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	last := errors.New("no peer has it")
+	for range walkBackTries {
+		blocks, err := b.blocksByRoot(ctx, root)
+		if err != nil {
+			last = err
+		}
+		for _, blk := range blocks {
+			if blk == nil {
+				continue
+			}
+			if got, err := blk.Block.HashSSZ(); err == nil && got == root {
+				return blk, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("walk back, block %x: %w", root, last)
 }
 
 // importBlock takes in blk, its votes and, if envelopes has it, its payload. A block built

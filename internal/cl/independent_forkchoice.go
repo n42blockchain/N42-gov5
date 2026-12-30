@@ -196,6 +196,9 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	importer := &blockImporter{store: fc, slotsPerEpoch: beaconCfg.SlotsPerEpoch, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
 		return envs, err
+	}, blocksByRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedBeaconBlock, error) {
+		blocks, _, err := beaconRpc.SendBeaconBlocksByRootReq(ctx, [][32]byte{root})
+		return blocks, err
 	}}
 	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
 	if ps := p2pManager.Pubsub(); ps != nil {
@@ -284,7 +287,7 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockI
 					return envs, err
 				})
 				next := applyBlockRange(nextSlot, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
-					return importer.importBlock(s.ctx, blk, envelopes)
+					return importer.importBranch(s.ctx, blk, envelopes)
 				})
 				if next == nextSlot {
 					break // retry the same range next tick
@@ -334,7 +337,7 @@ func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importe
 				if !ok {
 					return
 				}
-				if err := importer.importBlock(ctx, blk, nil); err != nil {
+				if err := importer.importBranch(ctx, blk, nil); err != nil {
 					log.Trace("Caplin independent fork choice: gossip OnBlock rejected", "slot", blk.Block.Slot, "err", err)
 				}
 			})
