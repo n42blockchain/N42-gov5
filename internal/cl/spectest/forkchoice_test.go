@@ -142,16 +142,23 @@ func (c vector) forkChoice() (string, string) {
 				proposerUnchecked = true
 			}
 			if a.Viable != nil {
-				if c.v != clparams.FuluVersion {
-					return "not-run", "non-Fulu leaf weights"
+				tips := make(map[forkchoice.ForkChoiceNode]uint64)
+				if c.v >= clparams.GloasVersion {
+					tips = fc.ViableNodeWeights()
+				} else {
+					for root, weight := range fc.ViableLeafWeights() {
+						tips[forkchoice.ForkChoiceNode{Root: root}] = weight
+					}
 				}
-				tips := fc.ViableLeafWeights()
 				for _, want := range a.Viable {
-					root := common.HexToHash(want.Root)
-					if got, ok := tips[root]; !ok || got != want.Weight {
+					node := forkchoice.ForkChoiceNode{Root: common.HexToHash(want.Root)}
+					if want.PayloadStatus != nil {
+						node.PayloadStatus = *want.PayloadStatus
+					}
+					if got, ok := tips[node]; !ok || got != want.Weight {
 						return "fail", fmt.Sprintf("leaf %s at step %d: present=%t weight=%d want=%d", want.Root, i, ok, got, want.Weight)
 					}
-					delete(tips, root)
+					delete(tips, node)
 				}
 				if len(tips) != 0 {
 					return "fail", fmt.Sprintf("unexpected viable leaves at step %d", i)

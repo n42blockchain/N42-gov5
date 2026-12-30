@@ -28,8 +28,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -148,8 +148,7 @@ func (f *ForkChoiceStore) getHeadGloas() (common.Hash, uint64, error) {
 
 	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
 
-	// Get filtered block tree
-	blocks := f.getFilteredBlockTree(justifiedCheckpoint.Root)
+	nodes := f.getFilteredNodeTree(justifiedCheckpoint.Root)
 
 	// Start from justified checkpoint with PENDING status
 	head := ForkChoiceNode{
@@ -161,9 +160,12 @@ func (f *ForkChoiceStore) getHeadGloas() (common.Hash, uint64, error) {
 	ws := f.GetWeightStore()
 
 	for {
-		children := f.getNodeChildren(head, blocks)
+		children := nodes[head]
 		if len(children) == 0 {
-			// No children, head is the result
+			// An empty filtered tree falls back to the justified EMPTY node.
+			if head.PayloadStatus == cltypes.PayloadStatusPending {
+				head.PayloadStatus = cltypes.PayloadStatusEmpty
+			}
 			header, hasHeader := f.forkGraph.GetHeader(head.Root)
 			if !hasHeader {
 				return common.Hash{}, 0, errors.New("no slot for head is stored")
@@ -301,8 +303,6 @@ func (f *ForkChoiceStore) getFilterBlockTree(blockRoot common.Hash, blocks map[c
 	if !has {
 		return false
 	}
-	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
-	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
 	children := f.children(blockRoot)
 	// If there are children iterate down recursively and see which branches are viable.
 	if len(children) > 0 {
@@ -317,8 +317,46 @@ func (f *ForkChoiceStore) getFilterBlockTree(blockRoot common.Hash, blocks map[c
 		}
 		return isAnyViable
 	}
-	// Leaf node — viability per spec filter_block_tree.
+	if !f.isViableLeaf(blockRoot, header, currentEpoch) {
+		return false
+	}
+	blocks[blockRoot] = header
+	return true
+}
 
+// Gloas filters EMPTY and FULL independently, even when they share a block root.
+func (f *ForkChoiceStore) getFilteredNodeTree(root common.Hash) map[ForkChoiceNode][]ForkChoiceNode {
+	nodes := make(map[ForkChoiceNode][]ForkChoiceNode)
+	epoch := f.computeEpochAtSlot(f.Slot())
+	var visit func(ForkChoiceNode) bool
+	visit = func(node ForkChoiceNode) bool {
+		header, ok := f.forkGraph.GetHeader(node.Root)
+		if !ok {
+			return false
+		}
+		children := f.getNodeChildren(node)
+		if len(children) == 0 {
+			if !f.isViableLeaf(node.Root, header, epoch) {
+				return false
+			}
+			nodes[node] = nil
+			return true
+		}
+		for _, child := range children {
+			if visit(child) {
+				nodes[node] = append(nodes[node], child)
+			}
+		}
+		return len(nodes[node]) > 0
+	}
+	visit(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
+	return nodes
+}
+
+func (f *ForkChoiceStore) isViableLeaf(blockRoot common.Hash, header *cltypes.BeaconBlockHeader, currentEpoch uint64) bool {
+	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
+	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
+	var has bool
 	// Spec get_voting_source: pick unrealized only for prior-epoch blocks
 	// (pull-up justification view); current/future-epoch blocks use the
 	// block's realized state checkpoint.
@@ -352,11 +390,21 @@ func (f *ForkChoiceStore) getFilterBlockTree(blockRoot common.Hash, blocks map[c
 		finalizedOk = finalizedCheckpoint.Root == f.Ancestor(blockRoot, finalizedSlot).Root
 	}
 
-	if justifiedOk && finalizedOk {
-		blocks[blockRoot] = header
-		return true
+	return justifiedOk && finalizedOk
+}
+
+// ViableNodeWeights returns the weights of all viable Gloas leaf variants.
+func (f *ForkChoiceStore) ViableNodeWeights() map[ForkChoiceNode]uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	leaves := make(map[ForkChoiceNode]uint64)
+	ws := NewWeightStore(f)
+	for node, children := range f.getFilteredNodeTree(f.JustifiedCheckpoint().Root) {
+		if len(children) == 0 {
+			leaves[node] = ws.GetWeight(node)
+		}
 	}
-	return false
+	return leaves
 }
 
 // ViableLeafWeights returns the pre-Gloas filtered tips and their fork choice weights.
