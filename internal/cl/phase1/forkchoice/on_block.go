@@ -123,7 +123,7 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 		finalizedSlot = anchorSlot
 	}
 	if block.Block.Slot <= finalizedSlot {
-		return nil
+		return ErrNotFinalizedDescendant
 	}
 	// Check block is a descendant of the finalized block at the checkpoint finalized slot
 	if ancestorNode := f.Ancestor(block.Block.ParentRoot, finalizedSlot); ancestorNode.Root != finalizedCheckpoint.Root {
