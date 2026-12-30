@@ -201,7 +201,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	if ps := p2pManager.Pubsub(); ps != nil {
 		go s.gossipLoop(ps, fc, importer, ethClock, beaconCfg)
 	}
-	s.headDriveLoop(fc, beaconCfg) // blocks until ctx done
+	s.headDriveLoop(fc, beaconCfg, &statusTeller{set: beaconRpc.SetStatus}) // blocks until ctx done
 }
 
 // newForkChoice opens a fork choice store at the anchor. States and payload
@@ -470,10 +470,34 @@ func resolveHeadExec(r headResolver, beaconCfg *clparams.BeaconChainConfig) (fin
 	return finalizedExec, headExec, version, true, nil
 }
 
+// statusTeller tells peers our head and finality as they move. Peers drop a node
+// whose status stays far behind.
+type statusTeller struct {
+	set       func(finalizedRoot common.Hash, finalizedEpoch uint64, headRoot common.Hash, headSlot uint64) error
+	finalized solid.Checkpoint
+	head      common.Hash
+}
+
+func (s *statusTeller) tell(r headResolver) error {
+	head, slot, err := r.GetHead(nil)
+	if err != nil {
+		return err
+	}
+	finalized := r.FinalizedCheckpoint()
+	if head == s.head && finalized == s.finalized {
+		return nil
+	}
+	if err := s.set(finalized.Root, finalized.Epoch, head, slot); err != nil {
+		return err // told again at the next round
+	}
+	s.head, s.finalized = head, finalized
+	return nil
+}
+
 // headDriveLoop recomputes the fork-choice head and drives the EL's Engine API
 // forkChoiceUpdated to the INDEPENDENTLY chosen head (replacing follower.go's
 // blind EL-tip following). Blocks until the service context is cancelled.
-func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clparams.BeaconChainConfig) {
+func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clparams.BeaconChainConfig, status *statusTeller) {
 	ticker := time.NewTicker(headDriveInterval2)
 	defer ticker.Stop()
 	var last fcuPointers
@@ -482,6 +506,9 @@ func (s *Service) headDriveLoop(fc *forkchoice.ForkChoiceStore, beaconCfg *clpar
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+			if err := status.tell(fc); err != nil {
+				log.Trace("Caplin independent fork choice: status not told", "err", err)
+			}
 			finalizedExec, headExec, version, ok, err := resolveHeadExec(fc, beaconCfg)
 			if err != nil {
 				log.Trace("Caplin independent fork choice: GetHead failed", "err", err)
