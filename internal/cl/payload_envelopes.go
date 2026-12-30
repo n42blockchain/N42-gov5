@@ -10,10 +10,14 @@ import (
 	"errors"
 	"fmt"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/peer"
+
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
+	"github.com/n42blockchain/N42/internal/cl/utils"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -71,6 +75,36 @@ func (b *blockImporter) fetchEnvelope(ctx context.Context, root common.Hash) err
 		}
 	}
 	return errors.New("no peer answer with the envelope")
+}
+
+// envelopeStore is the part of ForkChoiceStore the gossip validator needs.
+type envelopeStore interface {
+	HasEnvelope(root common.Hash) bool
+	OnExecutionPayload(ctx context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error
+}
+
+// envelopeValidator takes an envelope into fork choice and lets it be passed on
+// only if that took it. One whose block is not here yet waits in fork choice.
+func envelopeValidator(store envelopeStore, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) pubsub.ValidatorEx {
+	return func(ctx context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		decoded, err := utils.DecompressSnappy(msg.Data, true)
+		if err != nil {
+			return pubsub.ValidationReject
+		}
+		env := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)}
+		if err := env.DecodeSSZStrict(decoded, int(version)); err != nil {
+			return pubsub.ValidationReject
+		}
+		// Known already: fork choice would not look at this one's signature again.
+		if store.HasEnvelope(env.Message.BeaconBlockRoot) {
+			return pubsub.ValidationIgnore
+		}
+		if err := store.OnExecutionPayload(ctx, env, false, true); err != nil {
+			log.Trace("Caplin independent fork choice: gossip envelope not taken", "root", env.Message.BeaconBlockRoot, "err", err)
+			return pubsub.ValidationIgnore
+		}
+		return pubsub.ValidationAccept
+	}
 }
 
 // rangeEnvelopes asks for the envelopes of the range the blocks came from. Before

@@ -8,13 +8,23 @@ package cl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
+	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 )
 
 // fakeImportStore refuses a block whose parent is in needs until that parent's
@@ -122,5 +132,140 @@ func TestRangeEnvelopesOnlyFromGloas(t *testing.T) {
 	}
 	if got := rangeEnvelopes([]*cltypes.SignedBeaconBlock{fulu, gloas}, request); asked != 1 || len(got) != 1 || got[root] == nil {
 		t.Fatalf("asked %d times, got %v", asked, got)
+	}
+}
+
+type fakeEnvelopeStore struct {
+	mu    sync.Mutex
+	known map[common.Hash]bool
+	err   error
+}
+
+func (f *fakeEnvelopeStore) HasEnvelope(root common.Hash) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.known[root]
+}
+
+func (f *fakeEnvelopeStore) OnExecutionPayload(_ context.Context, e *cltypes.SignedExecutionPayloadEnvelope, _, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err == nil {
+		f.known[e.Message.BeaconBlockRoot] = true
+	}
+	return f.err
+}
+
+func gossipEnvelope(t *testing.T, cfg *clparams.BeaconChainConfig, root common.Hash) []byte {
+	t.Helper()
+	env := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	env.Message.BeaconBlockRoot = root
+	raw, err := env.EncodeSSZ(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snappy.Encode(nil, raw)
+}
+
+func TestEnvelopeValidatorPassesOnOnlyWhatForkChoiceTook(t *testing.T) {
+	cfg := testBeaconConfig(t)
+	good := gossipEnvelope(t, cfg, common.Hash{1})
+	for name, c := range map[string]struct {
+		data []byte
+		err  error
+		seen bool
+		want pubsub.ValidationResult
+	}{
+		"taken":           {data: good, want: pubsub.ValidationAccept},
+		"known already":   {data: good, seen: true, want: pubsub.ValidationIgnore},
+		"block missing":   {data: good, err: forkchoice.ErrIgnore, want: pubsub.ValidationIgnore},
+		"refused":         {data: good, err: errors.New("invalid builder signature"), want: pubsub.ValidationIgnore},
+		"not snappy":      {data: []byte{0xff, 0xff, 0xff}, want: pubsub.ValidationReject},
+		"not an envelope": {data: snappy.Encode(nil, []byte{1, 2, 3}), want: pubsub.ValidationReject},
+	} {
+		store := &fakeEnvelopeStore{known: map[common.Hash]bool{{1}: c.seen}, err: c.err}
+		got := envelopeValidator(store, cfg, clparams.GloasVersion)(context.Background(), "", &pubsub.Message{Message: &pb.Message{Data: c.data}})
+		if got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// TestGossipLoopFollowsTheForkChange sends to a follower over loopback: blocks
+// under the digest of Fulu, then block and envelope under that of Gloas.
+func TestGossipLoopFollowsTheForkChange(t *testing.T) {
+	cfg := *testBeaconConfig(t)
+	cfg.SecondsPerSlot, cfg.SlotsPerEpoch = 1, 6
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	cfg.GloasForkEpoch = 1
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{9}, &cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	node := func() (*pubsub.PubSub, peer.AddrInfo, func(peer.AddrInfo) error) {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		ps, err := pubsub.NewGossipSub(ctx, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ps, peer.AddrInfo{ID: h.ID(), Addrs: h.Addrs()}, func(to peer.AddrInfo) error { return h.Connect(ctx, to) }
+	}
+	follower, addr, _ := node()
+	sender, _, connect := node()
+	if err := connect(addr); err != nil {
+		t.Fatal(err)
+	}
+
+	blocks := &fakeImportStore{payloads: map[common.Hash]bool{}}
+	envelopes := &fakeEnvelopeStore{known: map[common.Hash]bool{}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		(&Service{ctx: ctx}).gossipLoop(follower, envelopes, &blockImporter{store: blocks}, clock, &cfg)
+	}()
+
+	send := func(version clparams.StateVersion, epoch uint64, name string, data []byte) {
+		t.Helper()
+		digest, err := clock.ComputeForkDigest(epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		topic, err := sender.Join(fmt.Sprintf("/eth2/%x/%s/ssz_snappy", digest, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := topic.Subscribe(); err != nil { // a publisher is in the mesh only as a subscriber
+			t.Fatal(err)
+		}
+		wait, stop := context.WithTimeout(ctx, 20*time.Second)
+		defer stop()
+		if err := topic.Publish(wait, data, pubsub.WithReadiness(pubsub.MinTopicSize(1))); err != nil {
+			t.Fatalf("%s %s: %v", version, name, err)
+		}
+	}
+	for epoch, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		blk := cltypes.NewSignedBeaconBlock(&cfg, version)
+		raw, err := blk.EncodeSSZ(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(version, uint64(epoch), "beacon_block", snappy.Encode(nil, raw))
+	}
+	send(clparams.GloasVersion, 1, "execution_payload", gossipEnvelope(t, &cfg, common.Hash{5}))
+	for deadline := time.Now().Add(5 * time.Second); !envelopes.HasEnvelope(common.Hash{5}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the envelope did not arrive")
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	<-done
+	if want := []string{"block", "block"}; !reflect.DeepEqual(blocks.calls, want) {
+		t.Fatalf("calls %v, want %v", blocks.calls, want)
 	}
 }
