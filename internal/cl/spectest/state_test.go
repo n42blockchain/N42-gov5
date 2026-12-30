@@ -92,15 +92,6 @@ func (c vector) stateCase() (string, string) {
 	case "epoch_processing":
 		err = c.epoch(s)
 	case "operations":
-		if c.handler == "execution_payload" {
-			var execution struct {
-				Valid bool `yaml:"execution_valid"`
-			}
-			c.yaml("execution", &execution)
-			if !execution.Valid {
-				return "not-run", "requires EL rejection"
-			}
-		}
 		err = c.operation(s, m, meta.ParentSlot)
 	case "fork":
 		if c.v == clparams.FuluVersion {
@@ -194,7 +185,23 @@ func (c vector) operation(s *state.CachingBeaconState, m *eth2.Impl, parentSlot 
 		b := read("block", "BeaconBlock").(*cltypes.BeaconBlock)
 		return m.ProcessBlockHeader(s, b.Slot, b.ProposerIndex, b.ParentRoot, must(b.Body.HashSSZ()))
 	case "execution_payload":
-		return m.ProcessExecutionPayload(s, read("body", "BeaconBlockBody").(*cltypes.BeaconBody))
+		body := read("body", "BeaconBlockBody").(*cltypes.BeaconBody)
+		var engine struct {
+			Valid *bool `yaml:"execution_valid"`
+		}
+		c.yaml("execution", &engine)
+		if engine.Valid == nil {
+			panic("missing execution_valid")
+		}
+		if err := m.ProcessExecutionPayload(s, body); err != nil {
+			return err
+		}
+		// The client calls the execution engine outside the transition. Supply its
+		// fixture response independently of whether the case contains a post-state.
+		if !*engine.Valid {
+			return fmt.Errorf("execution engine rejected payload %v", body.ExecutionPayload.BlockHash)
+		}
+		return nil
 	case "parent_execution_payload":
 		return m.ProcessParentExecutionPayload(s, read("block", "BeaconBlock").(*cltypes.BeaconBlock))
 	case "execution_payload_bid":
