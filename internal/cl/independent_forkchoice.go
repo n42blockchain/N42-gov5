@@ -262,12 +262,18 @@ func (s *Service) forkChoiceTickLoop(tick func(uint64)) {
 	}
 }
 
+type rangeClient interface {
+	SendBeaconBlocksByRangeReq(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error)
+	SendExecutionPayloadEnvelopesByRangeReq(context.Context, uint64, uint64) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error)
+}
+
 // blockSyncLoop pulls beacon blocks by range from the peer set (req/resp) and
 // feeds them into fork choice with full validation. It handles both catchup
 // (anchor → tip) and live following (new slots) by always requesting up to the
 // current clock slot. Blocks arrive from many peers, not a single trusted source.
-func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockImporter, beaconRpc *rpc.BeaconRpcP2P, ethClock eth_clock.EthereumClock) {
+func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockImporter, beaconRpc rangeClient, ethClock eth_clock.EthereumClock) {
 	nextSlot := fc.AnchorSlot() + 1
+	var probe uint64
 	ticker := time.NewTicker(blockSyncInterval)
 	defer ticker.Stop()
 	for {
@@ -281,26 +287,36 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockI
 				nextSlot = max(nextSlot, finalized.Slot+1)
 			}
 			for nextSlot <= curSlot {
+				// Empty replies prove nothing. Probe one later range next tick,
+				// but retry from the last accepted block on failure or at the tip.
+				start := max(nextSlot, probe)
+				probe = 0
+				if start > curSlot {
+					start = nextSlot
+				}
 				count := uint64(blockSyncChunk)
-				if remaining := curSlot - nextSlot + 1; remaining < count {
+				if remaining := curSlot - start + 1; remaining < count {
 					count = remaining
 				}
-				blocks, _, err := beaconRpc.SendBeaconBlocksByRangeReq(s.ctx, nextSlot, count)
+				blocks, _, err := beaconRpc.SendBeaconBlocksByRangeReq(s.ctx, start, count)
 				if err != nil {
-					log.Trace("Caplin independent fork choice: block range req failed", "from", nextSlot, "err", err)
+					log.Trace("Caplin independent fork choice: block range req failed", "from", start, "err", err)
 					break // try again next tick (peers may not have them yet)
 				}
 				if len(blocks) == 0 {
+					if count <= curSlot-start {
+						probe = start + count
+					}
 					break
 				}
 				envelopes := rangeEnvelopes(blocks, func() ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
-					envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRangeReq(s.ctx, nextSlot, count)
+					envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRangeReq(s.ctx, start, count)
 					return envs, err
 				})
-				next := applyBlockRange(nextSlot, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
+				next := applyBlockRange(start, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
 					return importer.importBranch(s.ctx, blk, envelopes)
 				})
-				if next == nextSlot {
+				if next == start {
 					break // retry the same range next tick
 				}
 				nextSlot = next
