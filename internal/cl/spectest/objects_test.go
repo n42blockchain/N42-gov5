@@ -1,0 +1,182 @@
+//go:build n42el
+
+package spectest
+
+import (
+	"github.com/n42blockchain/N42/internal/cl/cltypes"
+	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/phase1/core/state/raw"
+)
+
+func (c vector) newObject(name string) object {
+	cfg, v := c.cfg, c.v
+	switch name {
+	case "AggregateAndProof":
+		return new(cltypes.AggregateAndProof)
+	case "AggregationBits":
+		return solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot)*2048)
+	case "Attestation":
+		return new(solid.Attestation)
+	case "AttestationData":
+		return new(solid.AttestationData)
+	case "Attestations":
+		return cltypes.NewBeaconBody(cfg, v).Attestations
+	case "AttesterSlashing":
+		return cltypes.NewAttesterSlashing(v)
+	case "AttesterSlashings":
+		return cltypes.NewBeaconBody(cfg, v).AttesterSlashings
+	case "AttestingIndices":
+		return solid.NewUint64ListSSZ(int(cfg.MaxCommitteesPerSlot) * 2048)
+	case "BLSToExecutionChange":
+		return new(cltypes.BLSToExecutionChange)
+	case "BLSToExecutionChanges":
+		return cltypes.NewBeaconBody(cfg, v).ExecutionChanges
+	case "BeaconBlock":
+		return cltypes.NewBeaconBlock(cfg, v)
+	case "BeaconBlockBody":
+		return cltypes.NewBeaconBody(cfg, v)
+	case "BeaconBlockHeader":
+		return new(cltypes.BeaconBlockHeader)
+	case "BeaconState":
+		return raw.New(cfg)
+	case "BlobKZGCommitments":
+		return solid.NewStaticListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+	case "Builder":
+		return new(cltypes.Builder)
+	case "BuilderPendingPayment":
+		return new(cltypes.BuilderPendingPayment)
+	case "BuilderPendingWithdrawal":
+		return new(cltypes.BuilderPendingWithdrawal)
+	case "CellsBitList":
+		return solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+	case "DataColumn":
+		return cltypes.NewDataColumnSidecarWithVersion(v).Column
+	case "KZGProofs":
+		return cltypes.NewDataColumnSidecarWithVersion(v).KzgProofs
+	case "Checkpoint":
+		return new(solid.Checkpoint)
+	case "ConsolidationRequest":
+		return new(solid.ConsolidationRequest)
+	case "ConsolidationRequests":
+		return cltypes.NewExecutionRequests(cfg).Consolidations
+	case "ContributionAndProof":
+		return new(cltypes.ContributionAndProof)
+	case "DataColumnSidecar":
+		return cltypes.NewDataColumnSidecarWithVersion(v)
+	case "DataColumnsByRootIdentifier":
+		return cltypes.NewDataColumnsByRootIdentifier()
+	case "Deposit":
+		return new(cltypes.Deposit)
+	case "DepositData":
+		return new(cltypes.DepositData)
+	case "DepositRequest":
+		return new(solid.DepositRequest)
+	case "Deposits":
+		return cltypes.NewBeaconBody(cfg, v).Deposits
+	case "Eth1Data":
+		return new(cltypes.Eth1Data)
+	case "ExecutionPayload":
+		return cltypes.NewEth1Block(v, cfg)
+	case "ExecutionPayloadBid":
+		return new(cltypes.ExecutionPayloadBid)
+	case "ExecutionPayloadEnvelope":
+		return cltypes.NewExecutionPayloadEnvelope(cfg)
+	case "ExecutionPayloadHeader":
+		return cltypes.NewEth1Header(v)
+	case "ExecutionRequests":
+		return cltypes.NewExecutionRequests(cfg)
+	case "Fork":
+		return new(cltypes.Fork)
+	case "HistoricalSummary":
+		return new(cltypes.HistoricalSummary)
+	case "IndexedAttestation":
+		return cltypes.NewIndexedAttestationWithConfig(v, cfg)
+	case "IndexedPayloadAttestation":
+		return cltypes.NewIndexedPayloadAttestation()
+	case "LightClientBootstrap":
+		return cltypes.NewLightClientBootstrap(v, cfg)
+	case "LightClientFinalityUpdate":
+		return cltypes.NewLightClientFinalityUpdate(v, cfg)
+	case "LightClientHeader":
+		return cltypes.NewLightClientHeader(v)
+	case "LightClientOptimisticUpdate":
+		return cltypes.NewLightClientOptimisticUpdate(v, cfg)
+	case "LightClientUpdate":
+		return cltypes.NewLightClientUpdate(v, cfg)
+	case "MatrixEntry":
+		return new(cltypes.MatrixEntry)
+	case "PartialDataColumnHeader":
+		return new(cltypes.PartialDataColumnHeader)
+	case "PartialDataColumnPartsMetadata":
+		return new(cltypes.PartialDataColumnPartsMetadata)
+	case "PartialDataColumnSidecar":
+		return new(cltypes.PartialDataColumnSidecar)
+	case "PayloadAttestation":
+		return &cltypes.PayloadAttestation{AggregationBits: solid.NewBitVector(int(cfg.PtcSize))}
+	case "PayloadAttestationData":
+		return new(cltypes.PayloadAttestationData)
+	case "PayloadAttestationMessage":
+		return new(cltypes.PayloadAttestationMessage)
+	case "PayloadAttestations":
+		return cltypes.NewBeaconBody(cfg, v).PayloadAttestations
+	case "PendingConsolidation":
+		return new(solid.PendingConsolidation)
+	case "PendingDeposit":
+		return new(solid.PendingDeposit)
+	case "PendingPartialWithdrawal":
+		return new(solid.PendingPartialWithdrawal)
+	case "ProposerPreferences":
+		return new(cltypes.ProposerPreferences)
+	case "ProposerSlashing":
+		return new(cltypes.ProposerSlashing)
+	case "ProposerSlashings":
+		return cltypes.NewBeaconBody(cfg, v).ProposerSlashings
+	case "SignedAggregateAndProof":
+		return new(cltypes.SignedAggregateAndProof)
+	case "SignedBLSToExecutionChange":
+		return new(cltypes.SignedBLSToExecutionChange)
+	case "SignedBeaconBlock":
+		return cltypes.NewSignedBeaconBlock(cfg, v)
+	case "SignedBeaconBlockHeader":
+		return new(cltypes.SignedBeaconBlockHeader)
+	case "SignedContributionAndProof":
+		return new(cltypes.SignedContributionAndProof)
+	case "SignedExecutionPayloadBid":
+		return new(cltypes.SignedExecutionPayloadBid)
+	case "SignedExecutionPayloadEnvelope":
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	case "SignedProposerPreferences":
+		return new(cltypes.SignedProposerPreferences)
+	case "SignedVoluntaryExit":
+		return new(cltypes.SignedVoluntaryExit)
+	case "SingleAttestation":
+		return new(solid.SingleAttestation)
+	case "SyncAggregate":
+		return cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
+	case "SyncAggregatorSelectionData":
+		return new(cltypes.SyncAggregatorSelectionData)
+	case "SyncCommittee":
+		return solid.NewSyncCommitteeWithSize(int(cfg.SyncCommitteeSize))
+	case "SyncCommitteeContribution":
+		return new(cltypes.Contribution)
+	case "SyncCommitteeMessage":
+		return new(cltypes.SyncCommitteeMessage)
+	case "Transactions":
+		return new(solid.TransactionsSSZ)
+	case "Validator":
+		return solid.NewValidator()
+	case "VoluntaryExit":
+		return new(cltypes.VoluntaryExit)
+	case "VoluntaryExits":
+		return cltypes.NewBeaconBody(cfg, v).VoluntaryExits
+	case "Withdrawal":
+		return new(cltypes.Withdrawal)
+	case "WithdrawalRequest":
+		return new(solid.WithdrawalRequest)
+	case "WithdrawalRequests":
+		return cltypes.NewExecutionRequests(cfg).Withdrawals
+	case "Withdrawals":
+		return solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	}
+	return nil
+}
