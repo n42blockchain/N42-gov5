@@ -42,6 +42,11 @@ type blockLRU struct {
 }
 
 func newBlockLRU(maxBlocks, maxTxs, minBlocks int) *blockLRU {
+	// A minimum at or above the count limit would never let the transaction
+	// budget evict; keep it one below the limit (but at least the newest block).
+	if minBlocks >= maxBlocks {
+		minBlocks = max(maxBlocks-1, 1)
+	}
 	c := &blockLRU{maxTxs: maxTxs, minBlocks: minBlocks}
 	// lru.NewWithEvict calls the callback synchronously inside Add /
 	// RemoveOldest, both of which run under c.mu, so c.txs needs no atomics.

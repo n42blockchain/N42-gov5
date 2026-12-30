@@ -76,3 +76,20 @@ func TestBlockLRUAccounting(t *testing.T) {
 		t.Fatalf("Len=%d Txs=%d, want 3 / 12", c.Len(), c.Txs())
 	}
 }
+
+// TestBlockLRUMinAboveLimit: a minimum at or above the block-count limit
+// (blockCacheMinBlocks 8 against N42_BLOCK_CACHE_BLOCKS=4) must not switch
+// the transaction budget off; the cache keeps one block less than its limit.
+func TestBlockLRUMinAboveLimit(t *testing.T) {
+	c := newBlockLRU(4, 1000, 8)
+	for n := uint64(1); n <= 10; n++ {
+		b := budgetTestBlock(n, 2000)
+		c.Add(b.Hash(), b)
+		if _, ok := c.Get(b.Hash()); !ok {
+			t.Fatalf("block %d evicted by its own Add", n)
+		}
+	}
+	if c.Len() != 3 || c.Txs() != 6000 {
+		t.Fatalf("Len=%d Txs=%d, want 3 / 6000", c.Len(), c.Txs())
+	}
+}
