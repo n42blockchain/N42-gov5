@@ -332,7 +332,7 @@ func (s *Service) gossipLoop(ps *pubsub.PubSub, envelopes envelopeStore, importe
 		ctx, cancel := context.WithCancel(s.ctx)
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			s.gossipTopic(ctx, ps, digest, gossip.TopicNameBeaconBlock, blockValidator(ethClock, beaconCfg, version), func(msg *pubsub.Message) {
+			s.gossipTopic(ctx, ps, digest, gossip.TopicNameBeaconBlock, blockValidator(ethClock, beaconCfg, version, importer.store), func(msg *pubsub.Message) {
 				blk, ok := msg.ValidatorData.(*cltypes.SignedBeaconBlock)
 				if !ok {
 					return
@@ -370,10 +370,8 @@ func waitForkChange(ctx context.Context, ethClock eth_clock.EthereumClock, diges
 	}
 }
 
-// blockValidator does cheap gate-keeping (snappy + SSZ decode, drop far-future
-// slots) and stashes the decoded block in ValidatorData so the handler need not
-// decode twice. Full state-transition and signature checks still run in OnBlock.
-func blockValidator(ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion) pubsub.ValidatorEx {
+// Check the proposer before forwarding a block or fetching missing ancestors.
+func blockValidator(ethClock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion, store importStore) pubsub.ValidatorEx {
 	return func(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 		decoded, err := utils.DecompressSnappy(msg.Data, true)
 		if err != nil {
@@ -388,6 +386,11 @@ func blockValidator(ethClock eth_clock.EthereumClock, beaconCfg *clparams.Beacon
 		// valid once our clock catches up).
 		if blk.Block.Slot > ethClock.GetCurrentSlot()+1 {
 			return pubsub.ValidationIgnore
+		}
+		if valid, available := store.VerifyGossipProposer(blk); !available {
+			return pubsub.ValidationIgnore
+		} else if !valid {
+			return pubsub.ValidationReject
 		}
 		msg.ValidatorData = blk
 		return pubsub.ValidationAccept

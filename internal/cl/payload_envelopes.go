@@ -31,6 +31,7 @@ type envelopeMap map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 // importStore is the part of ForkChoiceStore that takes in blocks and, from
 // Gloas on, the payload envelopes that travel apart from them.
 type importStore interface {
+	VerifyGossipProposer(*cltypes.SignedBeaconBlock) (valid, available bool)
 	OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvailability bool) error
 	OnExecutionPayload(ctx context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error

@@ -38,6 +38,10 @@ type fakeImportStore struct {
 	refuse   error
 }
 
+func (f *fakeImportStore) VerifyGossipProposer(*cltypes.SignedBeaconBlock) (bool, bool) {
+	return true, true
+}
+
 func (f *fakeImportStore) OnBlock(_ context.Context, b *cltypes.SignedBeaconBlock, _, _, _ bool) error {
 	if f.needs[b.Block.ParentRoot] && !f.payloads[b.Block.ParentRoot] {
 		f.calls = append(f.calls, "pending")
@@ -286,4 +290,35 @@ func TestGossipLoopFollowsTheForkChange(t *testing.T) {
 	if want := []string{"block", "block"}; !reflect.DeepEqual(blocks.calls, want) {
 		t.Fatalf("calls %v, want %v", blocks.calls, want)
 	}
+}
+
+func TestGossipProposer(t *testing.T) {
+	c, fc, steps := openVectorCase(t, "votes", t.TempDir())
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, c.cfg)
+	for _, step := range steps {
+		if step.Block == "" {
+			continue
+		}
+		blk := c.block(step.Block)
+		validate := blockValidator(clock, c.cfg, clparams.FuluVersion, fc)
+		check := func(want pubsub.ValidationResult) {
+			t.Helper()
+			raw, err := blk.EncodeSSZ(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := &pubsub.Message{Message: &pb.Message{Data: snappy.Encode(nil, raw)}}
+			if got := validate(context.Background(), "", msg); got != want || (msg.ValidatorData != nil) != (want == pubsub.ValidationAccept) {
+				t.Errorf("slot %d: got %v, want %v", blk.Block.Slot, got, want)
+			}
+		}
+		blk.Signature[0] ^= 1
+		check(pubsub.ValidationReject)
+		blk.Signature[0] ^= 1
+		check(pubsub.ValidationAccept)
+		blk.Block.ProposerIndex++
+		check(pubsub.ValidationReject)
+		return
+	}
+	t.Fatal("missing block")
 }

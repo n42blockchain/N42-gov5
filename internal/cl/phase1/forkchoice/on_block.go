@@ -38,6 +38,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice/fork_graph"
+	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2/statechange"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
@@ -597,4 +598,42 @@ func (f *ForkChoiceStore) invalidateOptimisticBranch(block *cltypes.BeaconBlock,
 		f.forkGraph.MarkHeaderAsInvalid(root)
 	}
 	return nil
+}
+
+// VerifyGossipProposer checks the signed message without looking up its parent.
+// The second result is false if the head cannot yet tell us the proposer.
+func (f *ForkChoiceStore) VerifyGossipProposer(blk *cltypes.SignedBeaconBlock) (valid, available bool) {
+	root, _, err := f.GetHead(nil)
+	if err != nil {
+		return false, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	head, err := f.forkGraph.GetState(root, false)
+	if err != nil || head == nil {
+		return false, false
+	}
+	slot := blk.Block.Slot
+	if blk.Block.ProposerIndex >= uint64(head.ValidatorLength()) {
+		return false, true
+	}
+	var expected uint64
+	if head.Version() >= clparams.FuluVersion {
+		start := head.Slot() - head.Slot()%f.beaconCfg.SlotsPerEpoch
+		lookahead := head.GetProposerLookahead()
+		if slot < start || slot-start >= uint64(lookahead.Length()) {
+			return false, false
+		}
+		expected = lookahead.Get(int(slot - start))
+	} else {
+		expected, err = head.GetBeaconProposerIndexForSlot(slot)
+		if err != nil {
+			return false, false
+		}
+	}
+	if expected != blk.Block.ProposerIndex {
+		return false, true
+	}
+	ok, err := eth2.VerifyBlockSignature(head, blk)
+	return ok && err == nil, true
 }
