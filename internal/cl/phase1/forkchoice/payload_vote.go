@@ -24,15 +24,23 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
 func (f *ForkChoiceStore) calculateCommitteeFraction(s *state.CachingBeaconState, committeePercent uint64) uint64 {
 	committeeWeight := s.GetTotalActiveBalance() / f.beaconCfg.SlotsPerEpoch
 	return (committeeWeight * committeePercent) / 100
+}
+
+// true → 1, false → -1. Zero means unvoted.
+func boolToVote(b bool) int8 {
+	if b {
+		return 1
+	}
+	return -1
 }
 
 // notifyPtcMessages extracts a list of PayloadAttestationMessage from payload_attestations
@@ -53,7 +61,8 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 	// Pre-compute PTC per unique blockRoot to avoid redundant state lookups
 	// for every attesting validator (PtcSize can be 512).
 	type cachedPTC struct {
-		ptc []uint64
+		ptc       []uint64
+		positions map[uint64][]int
 	}
 	ptcCache := make(map[common.Hash]*cachedPTC)
 
@@ -67,18 +76,27 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 
 		cached, ok := ptcCache[blockRoot]
 		if !ok {
-			blockState, err := f.forkGraph.GetState(blockRoot, false)
-			if err != nil || blockState == nil {
+			header, ok := f.forkGraph.GetHeader(blockRoot)
+			if !ok || header == nil || data.Slot != header.Slot {
 				continue
 			}
-			if data.Slot != blockState.Slot() {
-				continue
-			}
-			ptc, err := blockState.GetPTCFromWindow(data.Slot)
+			ptc, err := s.GetPTCFromWindow(data.Slot)
 			if err != nil {
 				continue
 			}
-			cached = &cachedPTC{ptc: ptc}
+			ptcSize := f.beaconCfg.PtcSize
+			if ptcSize == 0 {
+				ptcSize = clparams.MaxPtcSize
+			}
+			ptcSize = min(ptcSize, clparams.MaxPtcSize)
+			if uint64(len(ptc)) > ptcSize {
+				ptc = ptc[:int(ptcSize)]
+			}
+			positions := make(map[uint64][]int, len(ptc))
+			for position, validatorIndex := range ptc {
+				positions[validatorIndex] = append(positions[validatorIndex], position)
+			}
+			cached = &cachedPTC{ptc: ptc, positions: positions}
 			ptcCache[blockRoot] = cached
 		}
 
@@ -86,18 +104,25 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 			continue
 		}
 
-		for j := range cached.ptc {
-			if payloadAttestation.AggregationBits.GetBitAt(j) {
-				f.applyPayloadAttestationVote(j, data, blockRoot)
+		selectedValidators := make(map[uint64]struct{}, len(cached.ptc))
+		for position, validatorIndex := range cached.ptc {
+			if payloadAttestation.AggregationBits.GetBitAt(position) {
+				selectedValidators[validatorIndex] = struct{}{}
 			}
 		}
+		if len(selectedValidators) == 0 {
+			continue
+		}
+		ptcIndices := make([]int, 0, len(cached.ptc))
+		for validatorIndex := range selectedValidators {
+			ptcIndices = append(ptcIndices, cached.positions[validatorIndex]...)
+		}
+		f.applyPayloadAttestationVotes(ptcIndices, data, blockRoot)
 	}
 }
 
-// applyPayloadAttestationVote updates PTC vote tracking for a single PTC position.
-// ptcIndex is the position in the PTC (the aggregation bit index).
-func (f *ForkChoiceStore) applyPayloadAttestationVote(
-	ptcIndex int,
+func (f *ForkChoiceStore) applyPayloadAttestationVotes(
+	ptcIndices []int,
 	data *cltypes.PayloadAttestationData,
 	blockRoot common.Hash,
 ) {
@@ -105,21 +130,41 @@ func (f *ForkChoiceStore) applyPayloadAttestationVote(
 	// Load→modify→Store from losing votes. See also OnPayloadAttestationMessage.
 	f.ptcVoteMu.Lock()
 
-	var timelinessVotes [clparams.PtcSize]bool
+	var timelinessVotes [clparams.PtcSize]int8
 	if existing, ok := f.payloadTimelinessVote.Load(blockRoot); ok {
-		timelinessVotes = existing.([clparams.PtcSize]bool)
+		timelinessVotes = existing.([clparams.PtcSize]int8)
 	}
-	timelinessVotes[ptcIndex] = data.PayloadPresent
-	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
-
-	var dataAvailabilityVotes [clparams.PtcSize]bool
+	var dataAvailabilityVotes [clparams.PtcSize]int8
 	if existing, ok := f.payloadDataAvailabilityVote.Load(blockRoot); ok {
-		dataAvailabilityVotes = existing.([clparams.PtcSize]bool)
+		dataAvailabilityVotes = existing.([clparams.PtcSize]int8)
 	}
-	dataAvailabilityVotes[ptcIndex] = data.BlobDataAvailable
+	for _, ptcIndex := range ptcIndices {
+		timelinessVotes[ptcIndex] = boolToVote(data.PayloadPresent)
+		dataAvailabilityVotes[ptcIndex] = boolToVote(data.BlobDataAvailable)
+	}
+	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
 	f.payloadDataAvailabilityVote.Store(blockRoot, dataAvailabilityVotes)
 
 	f.ptcVoteMu.Unlock()
+}
+
+// PayloadAttestationVotes returns the PTC timeliness and data availability votes
+// for the block root (1=true, -1=false, 0=no vote), and whether each vote entry exists.
+func (f *ForkChoiceStore) PayloadAttestationVotes(root common.Hash) (
+	timeliness, dataAvailability [clparams.PtcSize]int8,
+	timelinessPresent, dataAvailabilityPresent bool,
+) {
+	f.ptcVoteMu.Lock()
+	defer f.ptcVoteMu.Unlock()
+	if votes, ok := f.payloadTimelinessVote.Load(root); ok {
+		timeliness = votes.([clparams.PtcSize]int8)
+		timelinessPresent = true
+	}
+	if votes, ok := f.payloadDataAvailabilityVote.Load(root); ok {
+		dataAvailability = votes.([clparams.PtcSize]int8)
+		dataAvailabilityPresent = true
+	}
+	return timeliness, dataAvailability, timelinessPresent, dataAvailabilityPresent
 }
 
 // isPayloadTimely returns whether the execution payload for the beacon block with root
@@ -139,10 +184,10 @@ func (f *ForkChoiceStore) isPayloadTimely(root common.Hash) bool {
 	}
 
 	// Count PTC votes for payload present
-	votes := voteRaw.([clparams.PtcSize]bool)
+	votes := voteRaw.([clparams.PtcSize]int8)
 	presentCount := uint64(0)
 	for i := range votes {
-		if votes[i] {
+		if votes[i] > 0 {
 			presentCount++
 		}
 	}
@@ -167,10 +212,10 @@ func (f *ForkChoiceStore) isPayloadDataAvailable(root common.Hash) bool {
 	}
 
 	// Count PTC votes for data available
-	votes := voteRaw.([clparams.PtcSize]bool)
+	votes := voteRaw.([clparams.PtcSize]int8)
 	availableCount := uint64(0)
 	for i := range votes {
-		if votes[i] {
+		if votes[i] > 0 {
 			availableCount++
 		}
 	}

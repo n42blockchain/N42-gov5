@@ -22,9 +22,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	"github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 )
 
@@ -38,7 +38,7 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 	msg *cltypes.PayloadAttestationMessage,
 	isFromBlock bool,
 ) error {
-	if msg.Data == nil {
+	if msg == nil || msg.Data == nil {
 		return errors.New("nil payload attestation data")
 	}
 
@@ -65,32 +65,22 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 
 	// PTC votes can only change the vote for their assigned beacon block
 	if data.Slot != blockState.Slot() {
-		return fmt.Errorf("%w: attestation slot %d does not match block slot %d", ErrIgnore, data.Slot, blockState.Slot())
+		return nil
 	}
 
 	// [REJECT] Check that the attester is from the PTC
-	ptcIndex := -1
+	var ptcIndices []int
 	for i, idx := range ptc {
 		if idx == msg.ValidatorIndex {
-			ptcIndex = i
-			break
+			ptcIndices = append(ptcIndices, i)
 		}
 	}
-	if ptcIndex == -1 {
+	if len(ptcIndices) == 0 {
 		return fmt.Errorf("validator %d is not in PTC for slot %d", msg.ValidatorIndex, data.Slot)
 	}
 
 	// Verify the signature and check that it's for the current slot if coming from wire
 	if !isFromBlock {
-		// [IGNORE] Check that the attestation is for the current slot.
-		// Use ethClock.GetCurrentSlot() (wall-clock based) instead of f.Slot()
-		// (forkchoice-store time based) because f.Slot() depends on f.time which
-		// is only updated by OnTick and can be stale or uninitialized, causing
-		// uint64 underflow and an absurdly large slot number.
-		currentSlot := f.ethClock.GetCurrentSlot()
-		if data.Slot != currentSlot {
-			return fmt.Errorf("%w: attestation slot %d is not current slot %d", ErrIgnore, data.Slot, currentSlot)
-		}
 		// [REJECT] Verify the signature
 		indexedAttestation := &cltypes.IndexedPayloadAttestation{
 			AttestingIndices: solid.NewRawUint64List(1, []uint64{msg.ValidatorIndex}),
@@ -106,27 +96,12 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 		}
 	}
 
-	// Atomically update PTC vote arrays under mutex to prevent concurrent
-	// Load→modify→Store from losing votes. See also applyPayloadAttestationVote.
-	f.ptcVoteMu.Lock()
-
-	// Get or initialize the payload timeliness vote array for this block root
-	var timelinessVotes [clparams.PtcSize]bool
-	if existing, ok := f.payloadTimelinessVote.Load(blockRoot); ok {
-		timelinessVotes = existing.([clparams.PtcSize]bool)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !isFromBlock && data.Slot != f.Slot() {
+		return fmt.Errorf("%w: attestation slot %d is not current slot %d", ErrIgnore, data.Slot, f.Slot())
 	}
-	timelinessVotes[ptcIndex] = data.PayloadPresent
-	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
-
-	// Get or initialize the data availability vote array for this block root
-	var dataAvailabilityVotes [clparams.PtcSize]bool
-	if existing, ok := f.payloadDataAvailabilityVote.Load(blockRoot); ok {
-		dataAvailabilityVotes = existing.([clparams.PtcSize]bool)
-	}
-	dataAvailabilityVotes[ptcIndex] = data.BlobDataAvailable
-	f.payloadDataAvailabilityVote.Store(blockRoot, dataAvailabilityVotes)
-
-	f.ptcVoteMu.Unlock()
-
+	f.applyPayloadAttestationVotes(ptcIndices, data, blockRoot)
+	f.headHash = common.Hash{}
 	return nil
 }

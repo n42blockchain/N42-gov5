@@ -29,6 +29,10 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
+	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/depshim/elmisc"
+	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
+	"github.com/n42blockchain/N42/internal/cl/depshim/types"
 	"github.com/n42blockchain/N42/internal/cl/monitor"
 	"github.com/n42blockchain/N42/internal/cl/persistence/beacon_indicies"
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
@@ -37,12 +41,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2/statechange"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
-	"github.com/n42blockchain/N42/internal/cl/depshim/hexutil"
-	"github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/kv"
-	"github.com/n42blockchain/N42/internal/cl/depshim/elmisc"
-	"github.com/n42blockchain/N42/internal/cl/depshim/types"
+	"github.com/n42blockchain/N42/lib/log/v3"
 )
 
 const foreseenProposers = 16
@@ -364,8 +364,8 @@ func (f *ForkChoiceStore) OnBlock(ctx context.Context, block *cltypes.SignedBeac
 	var appliedEnvelope *cltypes.ExecutionPayloadEnvelope
 	if blockVersion >= clparams.GloasVersion {
 		// Initialize payload timeliness and data availability votes for this block
-		f.payloadTimelinessVote.Store(common.Hash(blockRoot), [clparams.PtcSize]bool{})
-		f.payloadDataAvailabilityVote.Store(common.Hash(blockRoot), [clparams.PtcSize]bool{})
+		f.payloadTimelinessVote.Store(common.Hash(blockRoot), [clparams.PtcSize]int8{})
+		f.payloadDataAvailabilityVote.Store(common.Hash(blockRoot), [clparams.PtcSize]int8{})
 
 		// Notify PTC messages from payload attestations in the block.
 		// Skip during forward sync (newPayload=false) — PTC votes only matter

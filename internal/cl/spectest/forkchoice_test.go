@@ -30,7 +30,40 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
 )
 
+type ptcVotes struct {
+	BlockRoot string `yaml:"block_root"`
+	Votes     []*bool
+}
+
+func (v *ptcVotes) matches(fc *forkchoice.ForkChoiceStore, cfg *clparams.BeaconChainConfig, availability bool) bool {
+	if v == nil {
+		return true
+	}
+	timely, available, tok, aok := fc.PayloadAttestationVotes(common.HexToHash(v.BlockRoot))
+	if availability {
+		timely, tok = available, aok
+	}
+	if !tok || len(v.Votes) != int(cfg.PtcSize) || len(v.Votes) > len(timely) {
+		return false
+	}
+	for i, vote := range v.Votes {
+		var want int8
+		if vote != nil {
+			want = -1
+			if *vote {
+				want = 1
+			}
+		}
+		if timely[i] != want {
+			return false
+		}
+	}
+	return true
+}
+
 type step struct {
+	Envelope           string `yaml:"execution_payload"`
+	Message            string `yaml:"payload_attestation_message"`
 	Tick               *uint64
 	Block, Attestation string
 	Columns            []string
@@ -44,10 +77,13 @@ type step struct {
 			Root          string
 			PayloadStatus *cltypes.PayloadStatus `yaml:"payload_status"`
 		}
-		ProposerHead string `yaml:"get_proposer_head"`
+		ProposerHead string    `yaml:"get_proposer_head"`
+		Timeliness   *ptcVotes `yaml:"payload_timeliness_vote"`
+		Availability *ptcVotes `yaml:"payload_data_availability_vote"`
 		Viable       []struct {
-			Root   string
-			Weight uint64
+			PayloadStatus *cltypes.PayloadStatus `yaml:"payload_status"`
+			Root          string
+			Weight        uint64
 		} `yaml:"viable_for_head_roots_and_weights"`
 		Justified *checkpoint `yaml:"justified_checkpoint"`
 		Finalized *checkpoint `yaml:"finalized_checkpoint"`
@@ -99,6 +135,9 @@ func (c vector) forkChoice() (string, string) {
 			if a.Time != nil && *a.Time != fc.Time() || a.Genesis != nil && *a.Genesis != s.GenesisTime() || !a.Justified.matches(fc.JustifiedCheckpoint()) || !a.Finalized.matches(fc.FinalizedCheckpoint()) || a.Boost != "" && common.HexToHash(a.Boost) != fc.ProposerBoostRoot() {
 				return "fail", fmt.Sprintf("store check at step %d", i)
 			}
+			if !a.Timeliness.matches(fc, c.cfg, false) || !a.Availability.matches(fc, c.cfg, true) {
+				return "fail", fmt.Sprintf("payload votes at step %d", i)
+			}
 			if a.ProposerHead != "" {
 				proposerUnchecked = true
 			}
@@ -121,7 +160,7 @@ func (c vector) forkChoice() (string, string) {
 			if a.Head != nil {
 				root, slot, e := fc.GetHead(nil)
 				if e != nil || root != common.HexToHash(a.Head.Root) || slot != a.Head.Slot || a.Head.PayloadStatus != nil && *a.Head.PayloadStatus != fc.GetHeadPayloadStatus() {
-					return "fail", fmt.Sprintf("head at step %d: %v", i, e)
+					return "fail", fmt.Sprintf("head at step %d: got %v/%d status %d, want %s/%d: %v", i, root, slot, fc.GetHeadPayloadStatus(), a.Head.Root, a.Head.Slot, e)
 				}
 			}
 		case x.Block != "":
@@ -134,7 +173,7 @@ func (c vector) forkChoice() (string, string) {
 				err = c.checkColumns(b.Block, x.Columns)
 			}
 			if err == nil {
-				err = fc.OnBlock(context.Background(), b, false, true, false)
+				err = fc.OnBlock(context.Background(), b, c.v >= clparams.GloasVersion, true, false)
 			}
 			if err == nil && (x.Valid == nil || *x.Valid) {
 				// A valid block step also delivers its votes and slashings to the store.
@@ -149,6 +188,14 @@ func (c vector) forkChoice() (string, string) {
 					}
 				}
 			}
+		case x.Envelope != "":
+			envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(c.cfg)}
+			c.decode(envelope, c.ssz(filepath.Base(x.Envelope)))
+			err = fc.OnExecutionPayload(context.Background(), envelope, false, true)
+		case x.Message != "":
+			msg := new(cltypes.PayloadAttestationMessage)
+			c.decode(msg, c.ssz(filepath.Base(x.Message)))
+			err = fc.OnPayloadAttestationMessage(msg, false)
 		case x.Attestation != "":
 			a := new(solid.Attestation)
 			c.decode(a, c.ssz(filepath.Base(x.Attestation)))
