@@ -162,6 +162,7 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 - **耗时：** 在当前 head 上构建和导入只重算改动过的路径，几乎不随账户总数增长：每次调用 1,000 个账户约 5 ms，400 万个约 10 到 20 ms。
 - **第一次会慢，不是卡死：** Trie 表还不完整时（旧数据目录第一次启动、重组、`n42 rebuild-trie` 之后），要先全量建一次表，时间随账户总数增长：400,000 个账户每次调用约 1 s，400 万个约 20 s。下一个区块导入后恢复正常。
 - **仍要全量计算的情况：** 父区块还没有成为 head，或父区块在旧高度上。
+- **已知限制，Trie 表损坏：** 磁盘上某一行 Trie 数据损坏时，本节点构建出的 payload 可能带错误的状态根，自己导入时也查不出，因为构建和导入读的是同一行；别的节点会拒绝它。之后导入别的节点出的有效区块时，根对不上，Trie 表会全量重建并恢复正常。怀疑磁盘损坏时，先停节点，再运行 `n42 rebuild-trie`。
 - **构建失败：** `forkchoiceUpdated` 对 head 仍回 `VALID`，但不带 `payloadId`，原因写在日志里。
 - **不要同时使用：** `--hashed-canonical` 和 Engine API（或 `--caplin.enabled`）不能一起用，启动时会被拒绝。`--engine.enabled` 默认为开，所以要写 `--engine.enabled=false`，用 `--eldevp2p.enabled` 跟链。账户只在哈希表里的数据目录，即使漏写 `--hashed-canonical`，Engine API 也不会启动。
 
