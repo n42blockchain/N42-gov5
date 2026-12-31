@@ -9,9 +9,6 @@ import "fmt"
 // Visit slots in order so at most one evicted twig is hydrated at a time.
 // The caller must keep g pinned to the snapshot used by LoadFrom.
 func (t *Tree) VerifyPersistedValues(g Getter) error {
-	if t.LiveBits() != t.LiveCount() {
-		return fmt.Errorf("qmdb: live bits and indexed entries disagree")
-	}
 	for id, tw := range t.twigs {
 		if tw == nil || tw.live == 0 {
 			continue
@@ -19,6 +16,9 @@ func (t *Tree) VerifyPersistedValues(g Getter) error {
 		if err := t.verifyPersistedTwig(g, id); err != nil {
 			return err
 		}
+	}
+	if t.LiveBits() != t.LiveCount() {
+		return fmt.Errorf("qmdb: live bits and indexed entries disagree")
 	}
 	return nil
 }
