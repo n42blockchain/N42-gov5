@@ -24,6 +24,8 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/etl"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
@@ -142,7 +144,10 @@ func main() {
 		if err := tx.ClearBucket("TrieAccount"); err != nil {
 			return err
 		}
-		return tx.ClearBucket("TrieStorage")
+		if err := tx.ClearBucket("TrieStorage"); err != nil {
+			return err
+		}
+		return ethel.MarkTrieTables(tx, types.Hash{})
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "clear:", err)
 		os.Exit(1)

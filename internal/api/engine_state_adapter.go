@@ -1519,9 +1519,6 @@ func (a *EngineStateAdapter) reorgCanonicalTo(engineHash types.Hash) error {
 	if err := ethel.RebuildHashedState(tx); err != nil {
 		return fmt.Errorf("rebuild hashed state after reorg: %w", err)
 	}
-	if err := ethel.MarkTrieTables(tx, types.Hash{}); err != nil {
-		return fmt.Errorf("record the state of the trie tables: %w", err)
-	}
 	rawdb.WriteHeadBlockHash(tx, storedHash)
 	if err := rawdb.WriteHeadHeaderHash(tx, storedHash); err != nil {
 		return err

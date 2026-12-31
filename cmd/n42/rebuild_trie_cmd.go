@@ -22,6 +22,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -126,6 +127,9 @@ func runRebuildTrie(cliCtx *cli.Context) error {
 			return err
 		}
 		if err := tx.ClearBucket(modules.TrieOfStorage); err != nil {
+			return err
+		}
+		if err := ethel.MarkTrieTables(tx, types.Hash{}); err != nil {
 			return err
 		}
 

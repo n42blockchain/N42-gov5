@@ -62,7 +62,8 @@ func SetupStateRootComputer(tx kv.RwTx, ibs *state.IntraBlockState) *commitment.
 }
 
 // trieTablesKey holds the state root that TrieOfAccounts and TrieOfStorage are
-// complete for. It is written in the transaction that writes them.
+// complete for. It is written in the transaction that writes them, and every
+// writer that isn't an import forgets it.
 var trieTablesKey = []byte("ethel-trie-tables-root")
 
 // MarkTrieTables records that the trie tables are complete for root; the zero
@@ -81,6 +82,17 @@ func TrieTablesAt(tx kv.Tx, root types.Hash) (bool, error) {
 	return err == nil && bytes.Equal(v, root[:]), err
 }
 
+// clearStateTables empties hashed or trie tables that are written anew. Whoever
+// does so knows best what they hold afterwards, so the mark goes with them.
+func clearStateTables(tx kv.RwTx, tables ...string) error {
+	for _, table := range tables {
+		if err := tx.ClearBucket(table); err != nil {
+			return fmt.Errorf("clear %s: %w", table, err)
+		}
+	}
+	return MarkTrieTables(tx, types.Hash{})
+}
+
 // RebuildTrieTables writes the hashed state and the trie tables anew from the
 // plain state and returns the root they give.
 func RebuildTrieTables(tx kv.RwTx) (types.Hash, error) {
@@ -96,10 +108,7 @@ func RebuildTrieTables(tx kv.RwTx) (types.Hash, error) {
 // Assumes HashedAccounts/Storage are up-to-date (via HashOnlyComputer or InitHashState).
 func CalcStateRoot(tx kv.RwTx) (types.Hash, error) {
 	// Clear trie tables — CalcTrieRoot outputs fresh trie.
-	if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
-		return types.Hash{}, err
-	}
-	if err := tx.ClearBucket(kv.TrieOfStorage); err != nil {
+	if err := clearStateTables(tx, kv.TrieOfAccounts, kv.TrieOfStorage); err != nil {
 		return types.Hash{}, err
 	}
 
@@ -143,10 +152,8 @@ func CheckPlainState(db kv.RoDB) error {
 // plain Account/Storage tables. Call before TrieRootComputer on verify blocks
 // to eliminate any drift from HashOnlyComputer incremental updates.
 func RebuildHashedState(tx kv.RwTx) error {
-	for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage} {
-		if err := tx.ClearBucket(tbl); err != nil {
-			return fmt.Errorf("clear %s: %w", tbl, err)
-		}
+	if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage); err != nil {
+		return err
 	}
 	if err := hashAllAccounts(tx); err != nil {
 		return err
@@ -191,10 +198,8 @@ func RebuildHashedStateETL(ctx context.Context, tx kv.RwTx, tmpdir string, logge
 		defer os.RemoveAll(dir)
 		tmpdir = dir
 	}
-	for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage} {
-		if err := tx.ClearBucket(tbl); err != nil {
-			return fmt.Errorf("clear %s: %w", tbl, err)
-		}
+	if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage); err != nil {
+		return err
 	}
 
 	t0 := time.Now()
@@ -380,10 +385,8 @@ func RebuildHashedStateETLParallel(ctx context.Context, db kv.RoDB, tx kv.RwTx, 
 		defer os.RemoveAll(dir)
 		tmpdir = dir
 	}
-	for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage} {
-		if err := tx.ClearBucket(tbl); err != nil {
-			return fmt.Errorf("clear %s: %w", tbl, err)
-		}
+	if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage); err != nil {
+		return err
 	}
 
 	emptyCodeHash := crypto.Keccak256Hash(nil)
@@ -912,10 +915,8 @@ func StreamingFullStateRoot(ctx context.Context, db kv.RoDB, workers int, tmpdir
 func FullStateRootVerify(db kv.RoDB, tx kv.RwTx, workers int) (types.Hash, error) {
 	// Clear trie tables here; HashedAccounts/HashedStorage are cleared
 	// inside the re-hash.
-	for _, tbl := range []string{kv.TrieOfAccounts, kv.TrieOfStorage} {
-		if err := tx.ClearBucket(tbl); err != nil {
-			return types.Hash{}, fmt.Errorf("clear %s: %w", tbl, err)
-		}
+	if err := clearStateTables(tx, kv.TrieOfAccounts, kv.TrieOfStorage); err != nil {
+		return types.Hash{}, err
 	}
 
 	if err := RebuildHashedStateETLParallel(context.Background(), db, tx, workers, "", log2.New()); err != nil {
@@ -945,10 +946,8 @@ func FullStateRootVerify(db kv.RoDB, tx kv.RwTx, workers int) (types.Hash, error
 // (e.g. ethexec verify-incremental).
 func BootstrapHPH(tx kv.RwTx) (types.Hash, error) {
 	// Clear hashed/trie tables so result is reproducible.
-	for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage} {
-		if err := tx.ClearBucket(tbl); err != nil {
-			return types.Hash{}, fmt.Errorf("clear %s: %w", tbl, err)
-		}
+	if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage); err != nil {
+		return types.Hash{}, err
 	}
 
 	// Re-hash all accounts / storage from PlainState.
@@ -1056,11 +1055,9 @@ func BootstrapHPHBatched(ctx context.Context, db kv.RwDB, accountBatchN, storage
 		if err != nil {
 			return types.Hash{}, err
 		}
-		for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage} {
-			if err := tx.ClearBucket(tbl); err != nil {
-				tx.Rollback()
-				return types.Hash{}, fmt.Errorf("clear %s: %w", tbl, err)
-			}
+		if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage); err != nil {
+			tx.Rollback()
+			return types.Hash{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return types.Hash{}, fmt.Errorf("commit clear: %w", err)
@@ -1188,11 +1185,9 @@ func BootstrapHPHFastETL(ctx context.Context, db kv.RwDB, tmpdir string) (types.
 		if err != nil {
 			return types.Hash{}, err
 		}
-		for _, tbl := range []string{kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage} {
-			if err := tx.ClearBucket(tbl); err != nil {
-				tx.Rollback()
-				return types.Hash{}, fmt.Errorf("clear %s: %w", tbl, err)
-			}
+		if err := clearStateTables(tx, kv.HashedAccounts, kv.HashedStorage, kv.TrieOfAccounts, kv.TrieOfStorage); err != nil {
+			tx.Rollback()
+			return types.Hash{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return types.Hash{}, fmt.Errorf("commit clear: %w", err)
