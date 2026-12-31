@@ -118,18 +118,15 @@ func (s *Service) bodiesByRangeRPCHandler(ctx context.Context, msg interface{}, 
 			return p2ptypes.ErrInvalidRequest
 		}
 
+		// The sub-batch is charged once its first block is found, before it is sent.
+		blocks := new(uint256.Int).Div(
+			new(uint256.Int).Sub(endBlockNumber, startBlockNumber),
+			new(uint256.Int).SetUint64(m.Step),
+		)
+		reply.charge = func() { s.rateLimiter.add(stream, int64(1+blocks.Uint64())) }
 		err := s.writeBodiesRange(ctx, startBlockNumber, endBlockNumber, m.Step, reply, stream)
 		if err != nil && !errors.Is(err, p2ptypes.ErrInvalidParent) && !errors.Is(err, errRangeTruncated) {
 			return err
-		}
-
-		// Decrease allowed blocks capacity by the number of streamed blocks.
-		if startBlockNumber.Cmp(endBlockNumber) <= 0 {
-			blocksStreamed := new(uint256.Int).Div(
-				new(uint256.Int).Sub(endBlockNumber, startBlockNumber),
-				new(uint256.Int).SetUint64(m.Step),
-			)
-			s.rateLimiter.add(stream, int64(1+blocksStreamed.Uint64()))
 		}
 
 		// Exit if we have a disjoint chain to return, or the stored canonical
@@ -190,6 +187,7 @@ var rangeReplyCapLogOnce sync.Once
 type rangeReply struct {
 	blocks int
 	bytes  uint64
+	charge func() // run once, at the next block found
 }
 
 // writeBodiesRangeToStream streams the canonical blocks in [startSlot, endSlot].
@@ -202,7 +200,8 @@ func (s *Service) writeBodiesRangeToStream(ctx context.Context, startSlot, endSl
 	return s.writeBodiesRange(ctx, startSlot, endSlot, step, reply, stream)
 }
 
-// writeBodiesRange streams the canonical blocks in [startSlot, endSlot].
+// writeBodiesRange streams the canonical blocks in [startSlot, endSlot], one
+// block in memory at a time.
 // A missing block ends the response at the stored prefix: under deferred
 // execution a peer writes canonical rows only after it imports a committed
 // block, so a CommitQC-derived catch-up target routinely runs a few blocks
@@ -216,8 +215,13 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 	_, span := trace.StartSpan(ctx, "sync.WriteBodiesRangeToStream")
 	defer span.End()
 
-	blks := make([]types.IBlock, 0)
-	truncated := false
+	start := time.Now()
+	defer func() {
+		if reply.blocks > 0 {
+			rpcBlocksByRangeResponseLatency.Observe(float64(time.Since(start).Milliseconds()))
+		}
+	}()
+	var prev types.IBlock
 	// Profile 1: ranges are committed-only. A number above the committed head
 	// is answered as not stored (prefix served, or the usual miss error).
 	ceiling, capped := s.committedServeCeiling()
@@ -232,18 +236,16 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 		}
 		if err != nil {
 			log.Warn("Could not retrieve blocks", "err", err)
-			if len(blks) > 0 || reply.blocks > 0 {
-				truncated = true
-				break
+			if reply.blocks > 0 {
+				return errRangeTruncated
 			}
 			s.writeErrorResponseToStream(responseCodeServerError, p2ptypes.ErrGeneric.Error(), stream)
 			return err
 		}
-		if b == nil && (len(blks) > 0 || reply.blocks > 0) {
+		if b == nil && reply.blocks > 0 {
 			log.Debug("bodies-by-range: stored chain ends inside the range, serving the prefix",
-				"at", startSlot.Uint64(), "end", endSlot.Uint64(), "served", len(blks))
-			truncated = true
-			break
+				"at", startSlot.Uint64(), "end", endSlot.Uint64(), "served", reply.blocks)
+			return errRangeTruncated
 		}
 		if b == nil {
 			err := fmt.Errorf("block #%d not found", startSlot.Uint64())
@@ -258,17 +260,16 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 		// a laggard spinning on a span whose canonical rows were three
 		// different dead siblings). Truncate at the break; the linked prefix
 		// is still importable, and the local canonical repair heals the table.
-		if step == 1 && len(blks) > 0 && b.ParentHash() != blks[len(blks)-1].Hash() {
+		if step == 1 && prev != nil && b.ParentHash() != prev.Hash() {
 			log.Warn("bodies-by-range: canonical break, truncating response",
-				"at", startSlot.Uint64(), "parent", b.ParentHash(), "prev", blks[len(blks)-1].Hash())
-			truncated = true
-			break
+				"at", startSlot.Uint64(), "parent", b.ParentHash(), "prev", prev.Hash())
+			return errRangeTruncated
 		}
-		blks = append(blks, b)
-	}
-
-	start := time.Now()
-	for _, b := range blks {
+		prev = b
+		if reply.charge != nil {
+			reply.charge()
+			reply.charge = nil
+		}
 		data, encErr := encodeBlockChunkPayload(b)
 		if encErr != nil {
 			log.Debug("Could not encode a chunked response", "err", encErr)
@@ -300,11 +301,6 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 		}
 		reply.blocks++
 		reply.bytes += uint64(len(data))
-	}
-	rpcBlocksByRangeResponseLatency.Observe(float64(time.Since(start).Milliseconds()))
-
-	if truncated {
-		return errRangeTruncated
 	}
 	return nil
 }
