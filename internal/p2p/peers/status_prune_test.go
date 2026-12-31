@@ -235,3 +235,25 @@ func TestSameIP(t *testing.T) {
 		t.Fatal("expected nil multiaddr to report false")
 	}
 }
+
+// Disconnected peers of a crowded address are pruned like others; one with a bad
+// record of its own is kept.
+func TestStatus_PruneCrowdedAddress(t *testing.T) {
+	st := newTestStatus(t, 2)
+	var last peer.ID
+	for range 5 * ColocationLimit {
+		last = randPeerID(t)
+		st.Add(nil, last, addr(t, "/ip4/10.0.0.1/tcp/1"), network.DirInbound)
+	}
+	bad := st.Scorers().BadResponsesScorer()
+	for range bad.Params().Threshold {
+		bad.Increment(last)
+	}
+	st.Prune()
+	if n := len(st.All()); n != 2 {
+		t.Fatalf("%d peers are left, want 2", n)
+	}
+	if _, err := st.Address(last); err != nil {
+		t.Fatal("the peer with a bad record is gone")
+	}
+}

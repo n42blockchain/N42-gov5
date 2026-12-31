@@ -557,8 +557,9 @@ func (p *Status) Prune() {
 	if len(p.store.Peers()) <= p.store.Config().MaxPeers {
 		return
 	}
+	// A peer is kept for its own record, not for the many others of its address.
 	notBadPeer := func(pid peer.ID) bool {
-		return !p.isBad(pid)
+		return !p.scorers.IsBadPeerNoLock(pid)
 	}
 	type peerResp struct {
 		pid   peer.ID
