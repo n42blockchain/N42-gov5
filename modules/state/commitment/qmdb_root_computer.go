@@ -685,11 +685,13 @@ func (r *QMDBRootComputer) FlushTo(p qmdb.Putter) (int, error) {
 	if err != nil {
 		return n, err
 	}
+	if r.mdbxIdx != nil {
+		if err := r.mdbxIdx.persistCount(); err != nil { // index rows are already written through the tx
+			return n, err
+		}
+	}
 	r.stagedFlushed = next
 	r.stagedValid = true
-	if r.mdbxIdx != nil {
-		r.mdbxIdx.persistCount() // index rows are already written through the tx
-	}
 	return n, nil
 }
 
