@@ -12,11 +12,10 @@ go test ./internal/distributed/compute/inference/ -v    # Inference cache + exec
 go test ./internal/exex/extensions/ -v                  # AI data indexer (6 tests)
 go test ./internal/zkprover/ -run "TestZKML|TestExecution" -v  # ZKML prover + trace (9 tests)
 go test ./internal/zkverifier/ -run "TestZKML" -v       # ZKML verifier (5 tests)
-go test ./internal/mev/ -run "TestAI|TestGas" -v        # AI block optimizer (13 tests)
 go test ./internal/ai/governance/ -v                      # Data governance (19 tests)
 go test ./internal/ai/training/ -v                        # ZK training verification (17 tests)
 go test ./internal/ai/attestation/ -v                     # Inference attestation (15 tests)
-go test -race ./internal/ai/wallet/ ./internal/ai/coord/ ./internal/vm/ ./internal/distributed/compute/inference/ ./internal/exex/extensions/ ./internal/zkprover/ ./internal/zkverifier/ ./internal/mev/ ./internal/ai/... -count=1  # Race check
+go test -race ./internal/ai/wallet/ ./internal/ai/coord/ ./internal/vm/ ./internal/distributed/compute/inference/ ./internal/exex/extensions/ ./internal/zkprover/ ./internal/zkverifier/ ./internal/ai/... -count=1  # Race check
 ```
 
 ### AI Agent Infrastructure
@@ -48,13 +47,6 @@ go test -race ./internal/ai/wallet/ ./internal/ai/coord/ ./internal/vm/ ./intern
 - `ZKMLVerifier`: validates proof structure and public input consistency.
 - Coprocessor integration: `ZKMLVerifierAdapter` connects to `TieredVerifier` via `SetZKMLVerifier()`.
 
-**AI Block Building** (`mev/ai_optimizer.go`, `mev/gas_predictor.go`):
-- `AIBlockOptimizer`: scores transactions by effective tip × gas efficiency, stable-sorts preserving nonce order.
-- `FairnessGuard`: detects sandwich attack patterns when fairness mode enabled.
-- `DetectMEV`: identifies arbitrage (3+ same-contract txs) and liquidation (high-value) patterns.
-- `GasPredictor`: EWMA-based prediction (alpha=0.3, window=32 blocks) for base fee and gas usage.
-- Miner integration: `AIOptimizer` interface in `miner.go`, injected via `SetAIOptimizer()`.
-
 **Configuration** (`conf/ai_config.go` — `AICfg`):
 
 | Field | Default | Description |
@@ -65,9 +57,6 @@ go test -race ./internal/ai/wallet/ ./internal/ai/coord/ ./internal/vm/ ./intern
 | `AICfg.Coord.RegistryEnabled` | `false` | Enable agent discovery |
 | `AICfg.Coord.MinAgentStake` | `0.1 ETH` | Minimum stake for registration |
 | `AICfg.Coord.NegotiationTimeoutSec` | `300` | Task negotiation timeout |
-| `AICfg.MEV.Enabled` | `false` | Enable AI block optimization |
-| `AICfg.MEV.FairnessMode` | `true` | Enable sandwich detection |
-| `AICfg.MEV.FallbackOnError` | `true` | Fall back to standard ordering |
 
 ### AI Safety Infrastructure
 

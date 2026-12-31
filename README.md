@@ -79,14 +79,13 @@ This validates the listed N42 execution-layer matrices through Hive; it does **n
 - **5 Sync Modes**: Full, Snap, Checkpoint, Backfill, and Staged (7-stage pipeline with forward/unwind/prune)
 - **P2P Networking**: libp2p-based with Kademlia DHT, peer scoring, rate limiting, and NAT traversal
 - **ExEx Extensions**: Execution Extension framework for pluggable post-block processing
-- **Decentralized Messaging**: 6-layer P2P messaging platform (relay, E2E encryption, RLN anti-spam, persistent storage, MLS groups, DID identity)
+- **Decentralized Messaging**: relay of signed messages over GossipSub
 - **OtterSync (BitTorrent Sync)**: Export/import chain data as EraE segment files via BitTorrent, shifting ~98% of initial sync from CPU to network bandwidth
 - **Stateless Validation Mode**: Verify blocks using only JMT Merkle proof witnesses (~10GB disk), no full state DB required. Foundation for lightweight mobile and edge validators
 
 ### High-Performance Pipeline
 
 - **Deep Pipeline (5-Stage)**: Superscalar block processing — Prefetch ∥ Execute ∥ Commit ∥ Persist stages run on different blocks simultaneously. Channel-based backpressure with configurable depth, reorg recovery via Reset, halts on error to prevent state corruption
-- **Tile Architecture**: Lock-free SPSC ring buffer IPC between pipeline stages. Cache-line-padded Lamport queue (~50ns/op vs ~65ns channel). Optional CPU core pinning via `runtime.LockOSThread()` + Linux `SchedSetaffinity`. Crash recovery with configurable auto-restart
 - **Async I/O Prefetcher**: Request-generation goroutines parse transactions and dispatch to bounded I/O channel. Separate I/O worker pool performs MDBX reads concurrently with EVM execution
 - **Predictive Slot Prefetching**: SLOAD access recording feeds PrefetchPredictor — learns hot storage slots per contract from real execution. Top-N predicted slots prefetched before next block. Periodic decay adapts to workload changes. Batch prediction with single-lock acquisition
 
@@ -108,7 +107,6 @@ This validates the listed N42 execution-layer matrices through Hive; it does **n
 - **AI Data Governance**: On-chain training data provenance with human ethics committee voting (quorum/threshold, secp256k1-signed ballots). Datasets must pass fairness, privacy, content safety, and transparency review before use in training
 - **ZK Training Verification**: Cryptographic proofs binding trained models to approved datasets and training processes. Prevents model forgery and weight tampering
 - **ZK Inference Attestation**: Signed attestations for inference results with chain-of-custody validation. Multi-hop pipeline support (perception→planning→control) for autonomous driving and robotics safety
-- **AI Block Building**: AI-optimized transaction ordering with MEV detection, sandwich attack protection (fairness guard), and EWMA-based gas prediction
 - **Agent Discovery**: P2P agent registry with capability-based discovery, task negotiation protocol, and weighted reputation system
 
 ### Distributed Infrastructure
@@ -155,17 +153,15 @@ internal/
   zkprover/         ZK prover service (STARK/SNARK/SP1, ZKML)
   zkverifier/       ZK proof verifier (block proofs, ZKML)
   mcp/              Model Context Protocol server (16+ tools)
-  mev/              MEV relay + AI block optimizer
   bundler/          ERC-4337 account abstraction bundler
   deferred/         Deferred execution pipeline (3-stage + 5-stage deep pipeline)
-  tile/             Tile architecture (SPSC ring buffer, CPU affinity, crash recovery)
   parallel/         Block-STM parallel executor + dependency predictor
   stateless/        Stateless block validation (witness-based, code cache)
   peerdas/          PeerDAS data availability sampling (EIP-7594)
   distributed/      Distributed infrastructure
     coprocessor/      ZK coprocessor (tiered verification, marketplace, slashing)
     compute/          WASM engine, batch MapReduce, AI inference (opML)
-    messaging/        P2P relay, E2E encryption, RLN, MLS groups, DID, SSE streaming
+    messaging/        P2P relay
     storage/          IPFS bridge, BitTorrent, eDonkey2000
     notify/           Push notifications
   ai/               AI-native infrastructure

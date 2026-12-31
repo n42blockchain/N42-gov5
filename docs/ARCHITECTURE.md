@@ -224,7 +224,6 @@ State management uses incremental Keccak hashing (not Merkle Patricia Trie). Acc
 | 5052  | External CL HTTP (Lighthouse / Prysm — external process) |
 | 6060  | pprof metrics                                            |
 | 8553  | MCP Server (AI agents)                                   |
-| 8554  | Message Stream (SSE)                                     |
 | 9090  | gRPC KV (RPCDaemon)                                      |
 
 ## AI-Native Infrastructure
@@ -246,9 +245,6 @@ internal/
     attestation/         ZK inference attestation (signed results, chain-of-custody)
   vm/
     contracts_ai_inference.go  AI inference precompile (0x0301)
-  mev/
-    ai_optimizer.go      AI transaction ordering
-    gas_predictor.go     EWMA gas prediction
   zkprover/
     zkml.go              ZKML proof generation
     zkml_trace.go        Execution trace capture
@@ -352,18 +348,6 @@ Block N-2: [Execution]     Block-STM parallel EVM
 Block N-3: [Commitment]    JMT + LtHash state root
 Block N-4: [Persistence]   MDBX write transaction
 ```
-
-### Tile Architecture (`internal/tile/`)
-
-Each pipeline stage runs as a **Tile** — a long-lived goroutine with:
-- **SPSC ring buffer** (`RingBuffer`): Lamport queue with cache-line-padded
-  head/tail pointers. Power-of-2 capacity with bitwise masking. ~50ns/op.
-- **CPU affinity**: Optional core pinning via `runtime.LockOSThread()` +
-  `unix.SchedSetaffinity()` (Linux only, no-op on other platforms).
-- **Crash recovery**: Auto-restart on panic with configurable max restarts
-  and cancellable restart delay.
-- **TileManager**: Orchestrates tile creation, wiring, start/stop, and
-  reorg recovery (`Reset()`).
 
 ### LtHash State Digest (`lib/lthash/`)
 

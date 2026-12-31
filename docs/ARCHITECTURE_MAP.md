@@ -26,36 +26,14 @@ internal/         → Core business logic (private packages)
       slashing.go     → Verify-or-Slash: economic penalties for misbehavior
     compute/      → Distributed compute engines
       wasm/       → WASM execution engine (wazero-compatible, fuel-based gas, host functions)
-      batch/      → MapReduce batch compute (job splitting, scheduling, aggregation)
       inference/  → AI inference with opML verification (optimistic ML + fraud proofs)
         cache.go      → Verified inference result cache (LRU + TTL, precompile access)
         executor_wasm.go → WASM-based inference executor (fuel metering, model cache)
-    messaging/    → Decentralized messaging platform (P2P relay, E2E encryption, groups)
+    messaging/    → Message relay over libp2p GossipSub
       protocol.go   → Envelope wire format (sign/verify/encode/decode, Keccak256 IDs)
       relay.go      → GossipSub bridge (8-shard topics, ring-buffer dedup cache)
       peer_handler.go → Store query protocol (/n42/msg/store_query/1.0.0)
       service.go    → Core service (local store, rate limiter, relay integration)
-      crypto/       → E2E encryption
-        keys.go       → X25519 key pairs, wallet-derived keys (HKDF-SHA256), KeyBundle, KeyStore
-        envelope.go   → Ephemeral ECDH + XChaCha20-Poly1305 seal/open
-        session.go    → Bilateral session with chain key ratcheting (forward secrecy)
-      rln/          → Rate-Limiting Nullifier anti-spam (Waku RLN v2 pattern)
-        membership.go → Poseidon Merkle tree, identity commitments, Shamir share proofs
-        verifier.go   → Proof verification, Shamir secret recovery (spam → slash)
-        validator.go  → GossipSub validator (accept/reject/ignore), epoch management
-      store/        → Persistent CAS-backed message storage
-        persistent.go → CAS persistence with topic+timestamp indexing
-        query.go      → Structured queries with cursor-based pagination
-        sync.go       → Inter-node sync protocol (availability advertisement, gap detection)
-      group/        → MLS-inspired (RFC 9420) group encryption
-        session.go    → Group session (create/add/remove/encrypt/decrypt/commit)
-        tree.go       → Binary ratchet tree (O(log n) TreeKEM path updates)
-        keypackage.go → MLS KeyPackage creation and validation
-      stream/       → Real-time message streaming
-        server.go     → SSE server (/ws/messages, /health), topic subscriptions
-      identity/     → W3C DID v1.1 decentralized identity
-        did.go        → did:n42:<address> method, create/sign/verify
-        resolver.go   → DID resolver with LRU cache
     storage/      → Multi-protocol storage (IPFS bridge, CAS↔CID, universal resolver)
       torrent/    → BitTorrent bridge (anacrolix/torrent, CAS↔infohash, magnet, seeder)
       ed2k/       → eDonkey2000 (MD4 hash, ed2k link parse/format, hash bridge)
@@ -82,9 +60,6 @@ internal/         → Core business logic (private packages)
       types.go        → InferenceAttestation, SignedAttestation, AttestationChain, SafetyLevel
       service.go      → AttestationService (create/sign/verify/chain, TTL, prune)
   deferred/       → Deferred execution pipeline (consensus-execution separation)
-  mev/            → MEV-Boost relay integration
-    ai_optimizer.go → AI block building optimizer (scoring, MEV detection, fairness guard)
-    gas_predictor.go → Gas price prediction (EWMA, sliding window)
   mcp/            → MCP Server (AI agent data queries)
     data_tools.go   → AI data index tools (token transfers, address profiles, gas analytics)
     agent_tools.go  → Agent discovery tools (find agents, task delegation, reputation)
@@ -166,7 +141,6 @@ cmd/zkguest/      → ZK guest program (RISC-V64 target)
   - **Tiered verification** (Brevis coChain pattern): ZK proof (default) → Optimistic with bond+challenge window → TEE attestation. Tasks route through `TieredVerifier` based on `VerificationTier`.
   - **Provider network** (EigenLayer AVS + Akash model): providers register with stake+capabilities, claim tasks or bid in reverse-auction marketplace, get rewarded/slashed via Verify-or-Slash economic model.
   - **WASM engine**: sandboxed execution with fuel-based gas metering, host functions (CAS load/store, keccak256, logging), compilation cache. Runtime interface wraps wazero.
-  - **Batch compute**: MapReduce over CAS data — job splits into map tasks, parallel execution, ordered reduce with panic recovery.
   - **AI inference** (ORA opML): model registry, optimistic ML verification with fraud proof challenges. ResultCache for precompile access. WASM executor for deterministic model execution.
   - **State machine enforcement**: `validTransition()` in task.go enforces legal status transitions; atomic `TransitionToProving`/`TransitionToChallenged` prevent TOCTOU races.
 

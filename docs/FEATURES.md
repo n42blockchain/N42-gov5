@@ -89,17 +89,6 @@ Channel-based backpressure with configurable depth (default 4). Halts pipeline o
 - **Config**: `deep_pipeline: true` in deferred exec config
 - **Files**: `internal/deferred/deep_pipeline.go`
 
-### Tile Architecture
-Lock-free pipeline stage communication via SPSC (Single Producer Single Consumer) ring buffers. Each tile is a long-lived goroutine with:
-
-- **Lock-free ring buffer**: Lamport queue with cache-line-padded head/tail pointers (64-byte isolation). Power-of-2 capacity with bitwise masking. ~50ns/op vs ~65ns for Go channels.
-- **CPU core pinning**: Optional via `runtime.LockOSThread()` + Linux `SchedSetaffinity()`. No-op on non-Linux.
-- **Crash recovery**: Auto-restart on panic (configurable max restarts, default 3). Cancellable restart delay.
-- **TileManager**: Orchestrates 5-tile pipeline (Net → Consensus → Execute → Commit → Persist).
-
-- **Config**: `tile_enabled: true`, `tile_ring_size: 1024`, `tile_*_core: -1`
-- **Files**: `internal/tile/` (7 files)
-
 ### Async I/O Prefetcher
 Decouples state prefetch request generation from I/O execution. Request-generation goroutines parse transactions and submit `prefetchRequest` structs to a bounded channel. A separate I/O worker pool (NumCPU/2, min 2) drains the channel and performs actual MDBX reads, populating the shared CachedStateReader cache before EVM execution begins.
 
@@ -173,7 +162,7 @@ Standardized binary archive for blocks + receipts with random access via block n
 Full, Snap, Checkpoint, Backfill, and Staged (7-stage pipeline with forward/unwind/prune).
 
 ### Decentralized Messaging
-6-layer P2P messaging platform: relay (GossipSub sharding), E2E encryption (XChaCha20-Poly1305), RLN anti-spam, persistent CAS storage, MLS group encryption, DID identity.
+Relay of signed messages over GossipSub (8 shards), with a query protocol for stored messages.
 
 ---
 
@@ -203,9 +192,6 @@ Smart contracts call AI models on-chain. Gas-metered with tiered verification (Z
 
 ### AI Data Governance
 On-chain training data provenance with human ethics committee voting. Datasets must pass fairness, privacy, content safety, and transparency review.
-
-### AI Block Building
-AI-optimized transaction ordering with MEV detection, sandwich attack protection (fairness guard), and EWMA-based gas prediction.
 
 ### Agent Discovery
 P2P agent registry with capability-based discovery, task negotiation protocol, and weighted reputation system.

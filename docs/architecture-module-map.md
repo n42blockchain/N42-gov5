@@ -114,14 +114,10 @@ reuses an index (revoked keys cannot re-register).
   reverse auction), verify-or-slash with escrowed challenge bonds; optional
   resident provider (node opts in, serves WASM tasks with bytecode from the
   hash-verified program registry). RPC is JWT-only (`coprocessor_*`).
-- **compute** — WASM engine (fuel-metered wazero), MapReduce batch, AI
+- **compute** — WASM engine (fuel-metered wazero), AI
   inference with opML fraud proofs (deterministic request IDs + hash-sorted
   model listings).
-- **messaging** — 6-layer stack: gossip relay (8 shards, topic-scoped message
-  IDs) · X25519/XChaCha20 E2E · RLN anti-spam (BN254 Poseidon2,
-  verifier-recomputable nullifiers + message-bound Shamir shares) · CAS
-  persistence · MLS groups (Ed25519-authenticated commits/key packages) ·
-  SSE stream + DID identity.
+- **messaging** — gossip relay (8 shards, topic-scoped message IDs).
 - **storage** — IPFS bridge, BitTorrent bridge (also serves eth-el cold
   segments and mobileverify packet swarm), ed2k (deprecated).
 - **notify** — contract events → wallet push streams.
@@ -137,7 +133,6 @@ reuses an index (revoked keys cannot re-register).
   deterministic outputs, but the backend registry/results are node-local —
   do not activate `AIInferenceTime` on multi-validator networks until they
   live in consensus state).
-- `internal/mev` — AI block optimizer + gas predictor (miner-injected).
 - `internal/mcp` — MCP server for agent data/task/wallet tools.
 - `internal/exex` — execution extensions; AI data indexer.
 
@@ -159,7 +154,6 @@ prefetch not injected; storage reads / system calls not captured (phase 1).
 | public HTTP / WS | 20012 / 20013 | eth, web3, net, txpool, debug/trace, mobileverify, n42 |
 | authenticated (JWT) | 20014 | engine, coprocessor, hotstuff admin (+ everything) |
 | MCP (AI agents) | 8553 | data / agent / wallet tools |
-| SSE message stream | 8554 | /ws/messages |
 | gRPC KV | 9090 | remote KV for rpcdaemon |
 
 Public endpoints register **only** unauthenticated APIs; `Authenticated: true`
