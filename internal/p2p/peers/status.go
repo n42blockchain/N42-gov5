@@ -604,6 +604,7 @@ func (p *Status) BestPeers(wantPeers int, ourCurrentHeight *uint256.Int) (*uint2
 
 	pidHead := make(map[peer.ID]*uint256.Int, len(connected))
 	potentialPIDs := make([]peer.ID, 0, len(connected))
+	p.store.RLock() // Connected has given its lock back
 	for _, pid := range connected {
 		peerData, ok := p.store.PeerData(pid)
 		if !ok {
@@ -619,6 +620,7 @@ func (p *Status) BestPeers(wantPeers int, ourCurrentHeight *uint256.Int) (*uint2
 			potentialPIDs = append(potentialPIDs, pid)
 		}
 	}
+	p.store.RUnlock()
 
 	// Sort PIDs by CurrentHeight, in decreasing order.
 	sort.Slice(potentialPIDs, func(i, j int) bool {
