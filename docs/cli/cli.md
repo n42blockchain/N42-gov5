@@ -24,7 +24,6 @@ VERSION:
    1.0.0
 
 COMMANDS:
-   node     Start the N42 node
    db       Database commands
    p2p      P2P network commands
    debug    Debug utilities
@@ -79,31 +78,31 @@ DEBUG OPTIONS:
 ### Start a full node with HTTP RPC
 
 ```bash
-n42 node --http --http.api eth,net,web3,txpool
+n42 --http --http.api eth,net,web3,txpool
 ```
 
 ### Start with WebSocket support
 
 ```bash
-n42 node --http --ws --ws.api eth,net,web3
+n42 --http --ws --ws.api eth,net,web3
 ```
 
 ### Start with metrics enabled
 
 ```bash
-n42 node --metrics --metrics.addr 0.0.0.0
+n42 --metrics --metrics.addr 0.0.0.0
 ```
 
 ### Start with custom data directory
 
 ```bash
-n42 node --datadir /path/to/data
+n42 --datadir /path/to/data
 ```
 
 ### Start on testnet
 
 ```bash
-n42 node --chain testnet
+n42 --chain testnet
 ```
 
 ### Start an Ethereum EL private chain

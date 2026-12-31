@@ -7,7 +7,7 @@ Firstly, ensure that you have installed N42 by following the [installation instr
 Now, to start the archive node, run:
 
 ```bash
-n42 node
+n42
 ```
 
 At this point, our N42 node has begun discovery and has started syncing with the network.
@@ -19,7 +19,7 @@ At this point, our N42 node has begun discovery and has started syncing with the
 To connect to N42 mainnet (default):
 
 ```bash
-n42 node --chain mainnet
+n42 --chain mainnet
 ```
 
 ### Testnet
@@ -27,7 +27,7 @@ n42 node --chain mainnet
 To connect to N42 testnet:
 
 ```bash
-n42 node --chain testnet
+n42 --chain testnet
 ```
 
 ### Devnet
@@ -35,7 +35,7 @@ n42 node --chain testnet
 To run a local development network:
 
 ```bash
-n42 node --dev
+n42 --dev
 ```
 
 ## Node Modes
@@ -45,15 +45,15 @@ n42 node --dev
 A full node stores the current state and recent blocks:
 
 ```bash
-n42 node
+n42 --prune.mode full
 ```
 
 ### Archive Node
 
-An archive node stores the entire history:
+An archive node stores the entire history. This is the default:
 
 ```bash
-n42 node --archive
+n42
 ```
 
 ## Verify the chain is growing
@@ -68,14 +68,14 @@ In the meantime, consider:
 
 ```bash
 # Start with HTTP RPC enabled
-n42 node --http --http.api eth,net,web3
+n42 --http --http.api eth,net,web3
 
 # Start with WebSocket enabled
-n42 node --ws --ws.api eth,net,web3
+n42 --ws --ws.api eth,net,web3
 
 # Start with metrics enabled
-n42 node --metrics --metrics.addr 0.0.0.0
+n42 --metrics --metrics.addr 0.0.0.0
 
 # Start with custom data directory
-n42 node --datadir /path/to/data
+n42 --datadir /path/to/data
 ```

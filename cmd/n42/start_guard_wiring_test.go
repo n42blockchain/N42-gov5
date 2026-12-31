@@ -123,3 +123,19 @@ func TestAppRunRefusesConfigOverride(t *testing.T) {
 		t.Fatalf("appRun did not refuse the override:\n%s", out)
 	}
 }
+
+// TestAppRunRefusesUnknownWord: the flags behind a word that is no command are
+// not read, so the node would start with the defaults in the default datadir.
+func TestAppRunRefusesUnknownWord(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "d")
+	for _, args := range [][]string{
+		{"--data.dir", dir, "node", "--chain", "testnet"},
+		{"--data.dir", dir, "version"},
+	} {
+		// The refusal of the bogus profile comes later in the start.
+		out := runGuardChild(t, dir, nil, append([]string{"--profile", "bogus"}, args...)...)
+		if want := "unknown command \"" + args[2] + "\""; !strings.Contains(out, want) {
+			t.Fatalf("%v: no %s in:\n%s", args, want, out)
+		}
+	}
+}

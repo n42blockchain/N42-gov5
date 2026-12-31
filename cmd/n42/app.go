@@ -46,6 +46,11 @@ import (
 )
 
 func appRun(ctx *cli.Context) error {
+	// The parser stops at the first word that is no command: the flags after
+	// it would be ignored and the node would start on the default chain.
+	if word := ctx.Args().First(); word != "" {
+		return fmt.Errorf("unknown command %q: nothing was started; the node itself starts with flags alone, see n42 --help", word)
+	}
 	keepGivenPoolLimits(ctx, &DefaultConfig.TxPoolCfg)
 	if len(cfgFile) > 0 {
 		if err := loadConfigOverFlags(ctx, cfgFile, &DefaultConfig); err != nil {

@@ -27,7 +27,7 @@ To configure a bootstrap node, the IP address of the machine the bootstrap node 
 ### Starting the Bootstrap Node
 
 ```bash
-n42 node --datadir ./node1 --p2p.addr 0.0.0.0:30303
+n42 --datadir ./node1 --p2p.addr 0.0.0.0:30303
 ```
 
 This command will print an enode URL. Other nodes will use this URL to connect to the peer-to-peer network.
@@ -46,7 +46,7 @@ With the bootnode operational and externally reachable, more N42 nodes can be st
 ### Example: Starting a Second Node
 
 ```bash
-n42 node \
+n42 \
   --datadir ./node2 \
   --p2p.addr 0.0.0.0:30304 \
   --http.port 8546 \
@@ -76,7 +76,7 @@ For a PoA network, you need to configure validators in your genesis file:
 ## Running a Validator Node
 
 ```bash
-n42 node \
+n42 \
   --datadir ./validator \
   --validator \
   --validator.key /path/to/key

@@ -15,19 +15,19 @@ In this chapter we'll go through a few different topics you'll encounter when ru
 Start N42 with default settings:
 
 ```bash
-n42 node
+n42
 ```
 
 Start with HTTP RPC enabled:
 
 ```bash
-n42 node --http
+n42 --http
 ```
 
 Start with all standard APIs:
 
 ```bash
-n42 node --http --http.api eth,net,web3,txpool,debug,trace
+n42 --http --http.api eth,net,web3,txpool,debug,trace
 ```
 
 ## Common Options
