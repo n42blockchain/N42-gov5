@@ -1,21 +1,33 @@
 module github.com/n42blockchain/N42
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/RoaringBitmap/roaring v1.9.4
 	github.com/VictoriaMetrics/metrics v1.45.1
+	github.com/anacrolix/torrent v1.66.2
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
 	github.com/cespare/cp v1.1.1
+	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/consensys/gnark-crypto v0.22.0
+	github.com/containerd/cgroups/v3 v3.1.3
+	github.com/crate-crypto/go-eth-kzg v1.5.0
+	github.com/crate-crypto/go-ipa v0.0.0-20240724233137-53bbb0ceb27a
 	github.com/crate-crypto/go-kzg-4844 v1.1.0
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/deckarep/golang-set v1.8.0
 	github.com/deckarep/golang-set/v2 v2.9.0
+	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/dop251/goja v0.0.0-20261227120842-3189570005ad
+	github.com/edsrzf/mmap-go v1.2.0
+	github.com/erigontech/fastkeccak v1.2.0
+	github.com/erigontech/interfaces v0.0.0-20260309190044-b1ca32817912
 	github.com/erigontech/mdbx-go v0.44.1
+	github.com/erigontech/secp256k1 v1.4.1
+	github.com/erigontech/speedtest v0.0.2
 	github.com/ethereum/go-ethereum v1.17.11
+	github.com/ethereum/go-verkle v0.2.2
 	github.com/fjl/gencodec v0.1.2
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-kit/kit v0.13.0
@@ -26,90 +38,75 @@ require (
 	github.com/google/btree v1.1.3
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
 	github.com/hashicorp/go-bexpr v0.1.17
 	github.com/hashicorp/golang-lru v1.0.2
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/holiman/bloomfilter/v2 v2.0.3
 	github.com/holiman/uint256 v1.3.2
+	github.com/klauspost/compress v1.21.0
 	github.com/kr/pretty v0.3.1
 	github.com/libp2p/go-libp2p v0.55.0
 	github.com/libp2p/go-libp2p-pubsub v0.20.0
+	github.com/mattn/go-colorable v0.1.16
+	github.com/mattn/go-isatty v0.0.24
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d
 	github.com/multiformats/go-multiaddr v0.16.1
+	github.com/multiformats/go-multistream v0.6.1
 	github.com/onsi/ginkgo v1.16.5
 	github.com/onsi/gomega v1.47.5
 	github.com/paulbellamy/ratecounter v0.2.0
+	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/peterh/liner v1.2.3
+	github.com/pion/webrtc/v4 v4.2.31
 	github.com/pkg/errors v0.9.1
 	github.com/pornin/go-fn-dsa v0.1.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.75.0
 	github.com/prysmaticlabs/fastssz v0.0.0-20260421202104-7a6eb71e6e45
+	github.com/prysmaticlabs/gohashtree v0.0.5-beta
+	github.com/puzpuzpuz/xsync/v4 v4.5.2
+	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9
 	github.com/rs/cors v1.11.1
+	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/sirupsen/logrus v1.10.2
+	github.com/spaolacci/murmur3 v1.1.0
+	github.com/spf13/afero v1.16.1
 	github.com/stretchr/testify v1.12.1
 	github.com/supranational/blst v0.3.17
+	github.com/tetratelabs/wazero v1.12.0
+	github.com/thomaso-mirodin/intmath v0.0.0-20160323211736-5dc6d854e46e
+	github.com/tidwall/btree v1.8.2
 	github.com/trailofbits/go-mutexasserts v0.0.0-20250514102930-c1f3d2e37561
 	github.com/urfave/cli/v2 v2.27.7
 	go.opencensus.io v0.24.0
+	go.opentelemetry.io/otel v1.48.0
+	go.opentelemetry.io/otel/sdk v1.48.0
+	go.opentelemetry.io/otel/trace v1.48.0
+	go.uber.org/mock v0.6.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
+	golang.org/x/time v0.16.0
+	google.golang.org/grpc v1.86.0
+	google.golang.org/grpc/cmd/protoc-gen-go-grpc v1.6.2
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce
 	gopkg.in/yaml.v2 v2.4.0
-)
-
-require (
-	github.com/anacrolix/torrent v1.66.2
-	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/containerd/cgroups/v3 v3.1.3
-	github.com/crate-crypto/go-eth-kzg v1.5.0
-	github.com/crate-crypto/go-ipa v0.0.0-20240724233137-53bbb0ceb27a
-	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
-	github.com/edsrzf/mmap-go v1.2.0
-	github.com/erigontech/fastkeccak v1.2.0
-	github.com/erigontech/interfaces v0.0.0-20260309190044-b1ca32817912
-	github.com/erigontech/secp256k1 v1.4.1
-	github.com/erigontech/speedtest v0.0.2
-	github.com/ethereum/go-verkle v0.2.2
-	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
-	github.com/klauspost/compress v1.21.0
-	github.com/mattn/go-colorable v0.1.16
-	github.com/mattn/go-isatty v0.0.24
-	github.com/pbnjay/memory v0.0.0-20210728143218-7b4eea64cf58
-	github.com/pelletier/go-toml/v2 v2.4.3
-	github.com/pion/webrtc/v4 v4.2.31
-	github.com/prysmaticlabs/gohashtree v0.0.5-beta
-	github.com/puzpuzpuz/xsync/v4 v4.5.2
-	github.com/quasilyte/go-ruleguard/dsl v0.3.23
-	github.com/shirou/gopsutil/v4 v4.26.11
-	github.com/spaolacci/murmur3 v1.1.0
-	github.com/spf13/afero v1.16.1
-	github.com/tetratelabs/wazero v1.12.0
-	github.com/thomaso-mirodin/intmath v0.0.0-20160323211736-5dc6d854e46e
-	github.com/tidwall/btree v1.8.2
-	go.opentelemetry.io/otel v1.48.0
-	go.opentelemetry.io/otel/sdk v1.48.0
-	go.opentelemetry.io/otel/trace v1.48.0
-	go.uber.org/mock v0.6.0
-	golang.org/x/time v0.16.0
-	google.golang.org/grpc v1.86.0
-	google.golang.org/grpc/cmd/protoc-gen-go-grpc v1.6.2
 	gopkg.in/yaml.v3 v3.0.1
 	lukechampine.com/blake3 v1.5.3
 )
 
-require github.com/0xPolygonHermez/zisk/ziskasm/lang/go v0.0.0-20261221173718-0df6719f9911 // indirect
-
 require (
 	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/keygen v1.0.0 // indirect
+	github.com/0xPolygonHermez/zisk/ziskasm/lang/go v0.0.0-20261221173718-0df6719f9911 // indirect
 	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20261227130543-2beec36aa095 // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.37.0 // indirect
 	github.com/VictoriaMetrics/fastcache v1.13.3 // indirect
@@ -199,7 +196,6 @@ require (
 	github.com/multiformats/go-multibase v0.3.0 // indirect
 	github.com/multiformats/go-multicodec v0.10.0 // indirect
 	github.com/multiformats/go-multihash v0.3.0 // indirect
-	github.com/multiformats/go-multistream v0.6.1
 	github.com/multiformats/go-varint v0.1.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.2.2 // indirect

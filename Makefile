@@ -156,7 +156,7 @@ devtools:
 
 
 PACKAGE_NAME          := github.com/n42blockchain/N42
-GOLANG_CROSS_VERSION  ?= v1.26.1
+GOLANG_CROSS_VERSION  ?= v1.27.3
 
 .PHONY: release-docker
 release-docker:
