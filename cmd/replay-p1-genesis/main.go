@@ -43,6 +43,7 @@ func main() {
 	secretsFile := flag.String("validator-secrets-file", "", "JSON list of the validators' BLS secret keys (0x-hex, 32 B)")
 	source := flag.String("source", "", "source chain datadir (read-only)")
 	sourceTo := flag.Uint64("source-to", 0, "last source block to replay; the rewards are paid through it")
+	gasFrom := flag.String("gas-from", "", "datadir of a chain replayed from this source (read-only), for the gas used in blocks the source holds no receipts of")
 	preludeKey := flag.String("prelude-funder-key", "", "secret secp256k1 key file (64 hex) of the funder; only its address enters the genesis")
 	fundingOut := flag.String("funding-out", "", "write the funder's transfers here (public data; replay-v2 --p1-funding). The dev faucet's address and sum come from --std")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
@@ -121,7 +122,7 @@ func main() {
 	must(err)
 	g := new(conf.Genesis)
 	must(json.Unmarshal(enc, g))
-	alloc, err := writeLean(*fundingOut, *source, *sourceTo, *preludeKey, internal.GenesisByChainName("mainnet").Alloc, src.Alloc[hardForkGrant], sg, g.Config)
+	alloc, err := writeLean(*fundingOut, *source, *gasFrom, *sourceTo, *preludeKey, internal.GenesisByChainName("mainnet").Alloc, src.Alloc[hardForkGrant], sg, g.Config)
 	must(err)
 	am := map[string]map[string]any{}
 	for a, acc := range alloc {

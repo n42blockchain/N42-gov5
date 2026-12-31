@@ -49,7 +49,7 @@ func TestReadSourceRefusesUnreadRewards(t *testing.T) {
 	})
 	sum := uint64(0)
 	read := func() error {
-		return readSource(dir, 1, func(b *sourceBlock) error {
+		return readSource(dir, "", 1, func(b *sourceBlock) error {
 			for _, r := range b.rewards {
 				sum += r.Amount.Uint64()
 			}
