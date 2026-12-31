@@ -546,6 +546,9 @@ func (h *HotStuff) checkProfile1Gas(header, parent *block.Header) error {
 	if header.BaseFee == nil {
 		return fmt.Errorf("%w: absent", ErrProfile1BaseFee)
 	}
+	if err := misc.CheckBaseFeeParent(parent); err != nil {
+		return fmt.Errorf("%w: %w", ErrProfile1BaseFee, err)
+	}
 	if expected := misc.CalcBaseFee(h.chainConfig, parent); header.BaseFee.ToBig().Cmp(expected) != 0 {
 		return fmt.Errorf("%w: %s, want %s (parent baseFee %s, gasUsed %d, gasLimit %d)",
 			ErrProfile1BaseFee, header.BaseFee, expected, parent.BaseFee, parent.GasUsed, parent.GasLimit)

@@ -64,6 +64,9 @@ func VerifyEip1559Header(config *params.ChainConfig, parent, header *block.Heade
 	if header.BaseFee == nil {
 		return errors.New("header is missing baseFee")
 	}
+	if err := CheckBaseFeeParent(parent); err != nil {
+		return err
+	}
 	// Verify the baseFee is correct based on the parent header.
 	expectedBaseFee := CalcBaseFee(config, parent)
 	if header.BaseFee.ToBig().Cmp(expectedBaseFee) != 0 {
@@ -73,7 +76,17 @@ func VerifyEip1559Header(config *params.ChainConfig, parent, header *block.Heade
 	return nil
 }
 
-// CalcBaseFee calculates the basefee of the header.
+// CheckBaseFeeParent refuses a parent CalcBaseFee has no answer for: gas used
+// above a gas target of zero.
+func CheckBaseFeeParent(parent *block.Header) error {
+	if parent != nil && parent.BaseFee != nil && parent.GasLimit < params.ElasticityMultiplier && parent.GasUsed > 0 {
+		return fmt.Errorf("invalid parent: gasUsed %d with gasLimit %d", parent.GasUsed, parent.GasLimit)
+	}
+	return nil
+}
+
+// CalcBaseFee calculates the basefee of the header. The parent must pass
+// CheckBaseFeeParent.
 func CalcBaseFee(config *params.ChainConfig, parent *block.Header) *big.Int {
 	if parent == nil {
 		return new(big.Int).SetUint64(params.InitialBaseFee)

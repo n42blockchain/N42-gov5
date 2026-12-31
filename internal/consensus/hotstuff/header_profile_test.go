@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
@@ -521,4 +522,12 @@ func TestProfile1MsGridTime(t *testing.T) {
 			t.Fatalf("I=%d: stamp %d, want floor(%d/1000) >= parent %d", ms, h.Time, start, parent.Time)
 		}
 	}
+}
+
+// A header whose parent has no gas target is refused.
+func TestProfile1GasRefusesParentWithoutGasTarget(t *testing.T) {
+	f := newP1Fixture(t)
+	parent := &block.Header{Number: uint256.NewInt(1), GasLimit: 1, GasUsed: 21000, BaseFee: uint256.NewInt(7)}
+	h := &block.Header{Number: uint256.NewInt(2), GasLimit: f.hs.chainConfig.HotStuff.GasLimit, BaseFee: uint256.NewInt(7)}
+	require.ErrorIs(t, f.hs.checkProfile1Gas(h, parent), ErrProfile1BaseFee)
 }
