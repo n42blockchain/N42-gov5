@@ -614,7 +614,15 @@ func (h *EthHandler) handleGetPooledTransactions(rw gethp2p.MsgReadWriter, msg g
 	if h.txpool == nil {
 		return gethp2p.Send(rw, 10, &resp)
 	}
-	for _, hash := range req.Hashes {
+	size, served := 0, make(map[types.Hash]struct{})
+	for i, hash := range req.Hashes {
+		if i >= maxPooledTransactionsServe || size >= softResponseLimit {
+			break
+		}
+		if _, dup := served[hash]; dup {
+			continue
+		}
+		served[hash] = struct{}{}
 		tx := h.txpool.GetTx(hash)
 		if tx == nil {
 			continue
@@ -628,6 +636,7 @@ func (h *EthHandler) handleGetPooledTransactions(rw gethp2p.MsgReadWriter, msg g
 			continue
 		}
 		resp.Transactions = append(resp.Transactions, raw)
+		size += len(raw)
 	}
 	return gethp2p.Send(rw, 10, &resp)
 }
@@ -863,7 +872,15 @@ func (h *EthHandler) handleGetBlockBodies(rw gethp2p.MsgReadWriter, msg gethp2p.
 	if limit > 1024 {
 		limit = 1024
 	}
+	size, served := 0, make(map[types.Hash]struct{})
 	for _, hash := range req.Hashes[:limit] {
+		if size >= softResponseLimit {
+			break
+		}
+		if _, dup := served[hash]; dup {
+			continue
+		}
+		served[hash] = struct{}{}
 		body, err := provider.GetBlockBodyByHash(hash)
 		if err != nil {
 			return err
@@ -872,6 +889,11 @@ func (h *EthHandler) handleGetBlockBodies(rw gethp2p.MsgReadWriter, msg gethp2p.
 			break
 		}
 		resp.Bodies = append(resp.Bodies, *body)
+		for _, part := range [][]rlp.RawValue{body.Transactions, body.Uncles, body.Withdrawals} {
+			for _, item := range part {
+				size += len(item)
+			}
+		}
 	}
 	return gethp2p.Send(rw, 6, &resp)
 }
