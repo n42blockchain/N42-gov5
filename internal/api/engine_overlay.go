@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
@@ -71,6 +72,13 @@ type engineOverlay struct {
 	receiptsByHash      map[types.Hash]block.Receipts
 	txLookupByHash      map[types.Hash]*engineOverlayTxLookup
 	builtPayloads       map[PayloadID]*engineBuiltPayload
+
+	// Payload updates (engine_payload_update.go): openPayloads holds the round
+	// of each payload that is still built again, holds counts what they give
+	// way to.
+	openPayloads map[PayloadID]uint64
+	payloadRound uint64
+	holds        atomic.Int32
 }
 
 type ethereumRawTransactions [][]byte
@@ -87,6 +95,7 @@ func newEngineOverlay() *engineOverlay {
 		receiptsByHash:      make(map[types.Hash]block.Receipts),
 		txLookupByHash:      make(map[types.Hash]*engineOverlayTxLookup),
 		builtPayloads:       make(map[PayloadID]*engineBuiltPayload),
+		openPayloads:        make(map[PayloadID]uint64),
 	}
 }
 
@@ -848,22 +857,56 @@ func hexutilUint64Ptr(v uint64) *hexutil.Uint64 {
 	return &n
 }
 
+// builtPayload returns the payload for getPayload. It is final from then on.
 func (o *engineOverlay) builtPayload(id PayloadID) *engineBuiltPayload {
 	if o == nil {
 		return nil
 	}
-	o.mu.RLock()
-	defer o.mu.RUnlock()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.openPayloads, id)
 	return o.builtPayloads[id]
 }
 
-func (o *engineOverlay) storeBuiltPayload(id PayloadID, payload *engineBuiltPayload) {
+func (o *engineOverlay) payloadOpen(id PayloadID, round uint64) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.openPayloads[id] == round
+}
+
+func (o *engineOverlay) closePayload(id PayloadID, round uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.openPayloads[id] == round {
+		delete(o.openPayloads, id)
+	}
+}
+
+// improvePayload puts payload in the place of an open one that is worth less.
+// It returns false if the payload is final.
+func (o *engineOverlay) improvePayload(id PayloadID, round uint64, payload *engineBuiltPayload) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	old := o.builtPayloads[id]
+	if old == nil || o.openPayloads[id] != round {
+		return false
+	}
+	if payload.blockValue.Cmp(old.blockValue) > 0 {
+		o.builtPayloads[id] = payload
+	}
+	return true
+}
+
+// storeBuiltPayload stores the first build of a payload and returns its round.
+func (o *engineOverlay) storeBuiltPayload(id PayloadID, payload *engineBuiltPayload) uint64 {
 	if o == nil || payload == nil {
-		return
+		return 0
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.builtPayloads[id] = payload
+	o.payloadRound++
+	o.openPayloads[id] = o.payloadRound
 
 	// Evict oldest payloads if limit exceeded to prevent unbounded memory growth
 	if len(o.builtPayloads) > maxOverlayPayloads {
@@ -871,6 +914,7 @@ func (o *engineOverlay) storeBuiltPayload(id PayloadID, payload *engineBuiltPayl
 		for pid := range o.builtPayloads {
 			if pid != id {
 				delete(o.builtPayloads, pid)
+				delete(o.openPayloads, pid)
 				count++
 				if len(o.builtPayloads) <= maxOverlayPayloads/2 {
 					break
@@ -878,6 +922,7 @@ func (o *engineOverlay) storeBuiltPayload(id PayloadID, payload *engineBuiltPayl
 			}
 		}
 	}
+	return o.openPayloads[id]
 }
 
 func cloneReceipt(receipt *block.Receipt) *block.Receipt {

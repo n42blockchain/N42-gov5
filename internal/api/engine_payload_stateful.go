@@ -372,6 +372,9 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 	var result *statefulPayloadBuildResult
 	pending := e.api.api.txspool.Pending(false)
 	build := func(tx kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
+		if err := e.checkPayloadUpdate(); err != nil {
+			return err
+		}
 		header := buildStatefulPayloadHeader(parentHeader, parentHash, attrs, e.chainConfig())
 		prepareStatefulPayloadHeader(e.chainConfig(), parentHeader, header, withdrawals, parentBeaconRoot)
 		specBAL := e.chainConfig().UsesEIP7928AccessList(header.Time)
@@ -396,6 +399,9 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		}
 		txs, receipts, err := e.executePayloadTransactions(tx, parentHeader, header, ibs, pending, givenTxs)
 		if err != nil {
+			return err
+		}
+		if err := e.checkPayloadUpdate(); err != nil {
 			return err
 		}
 		setStatefulPayloadBlobGasUsed(header, txs)
@@ -465,7 +471,9 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		if given != nil {
 			given.err = err
 		}
-		log.Warn("stateful engine payload build failed", "err", err)
+		if !errors.Is(err, errPayloadUpdateStopped) {
+			log.Warn("stateful engine payload build failed", "err", err)
+		}
 		return nil
 	}
 	return result
@@ -636,6 +644,9 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 		}
 	}
 	for gasPool.Gas() >= params.TxGas {
+		if err := e.checkPayloadUpdate(); err != nil {
+			return nil, nil, err
+		}
 		txn := txSet.Peek()
 		if txn == nil {
 			break
