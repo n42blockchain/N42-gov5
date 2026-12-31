@@ -6,8 +6,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
@@ -297,6 +299,8 @@ func TestLookupSource_ConcurrentReadersDuringApply(t *testing.T) {
 			}
 		}(g)
 	}
+	// On a busy machine the blocks could be done before any reader ran.
+	require.Eventually(t, func() bool { return reads.Load() > 0 }, time.Minute, time.Millisecond)
 	for blk := 1; blk <= 30; blk++ {
 		dirty := map[types.Address]*account.StateAccount{}
 		for i := 0; i < 16; i++ {
