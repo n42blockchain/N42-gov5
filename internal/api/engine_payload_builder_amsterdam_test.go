@@ -393,7 +393,7 @@ func TestEthereumBlockEndRemovesEmptySystemAddress(t *testing.T) {
 		kept bool
 	}{{cfg, false}, {&native, true}} {
 		header := &block.Header{Number: uint256.NewInt(1), Time: 2, GasLimit: 60_000_000, BaseFee: uint256.NewInt(7), Difficulty: new(uint256.Int), ExcessBlobGas: new(uint64)}
-		require.NoError(t, withParentState(bt.api.db, 0, nil, func(_ kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
+		require.NoError(t, withParentState(bt.api.db, 0, nil, nil, func(_ kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
 			_, err := processEthereumBlockEnd(nil, tc.cfg, ibs, header, bt.api.engine)
 			require.Equal(t, tc.kept, ibs.Exist(state.SystemAddress))
 			return err

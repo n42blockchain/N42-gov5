@@ -33,6 +33,11 @@ import (
 // produces n canonical blocks, returning their hashes (index 0 = genesis).
 func buildReorgTestChain(t *testing.T, n int) (*EngineAPIV1, *EngineStateAdapter, kv.RwDB, []types.Hash) {
 	t.Helper()
+	return buildReorgBranch(t, n, 0)
+}
+
+func buildReorgBranch(t *testing.T, n int, branch byte) (*EngineAPIV1, *EngineStateAdapter, kv.RwDB, []types.Hash) {
+	t.Helper()
 	db, genesis, genesisBlock := newHiveEngineGenesisMDBXDB(t)
 	t.Cleanup(func() { db.Close() })
 
@@ -57,7 +62,7 @@ func buildReorgTestChain(t *testing.T, n int) (*EngineAPIV1, *EngineStateAdapter
 	for i := 1; i <= n; i++ {
 		resp, err := engine.ForkchoiceUpdatedV1(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[i-1]}, &PayloadAttributesV1{
 			Timestamp:             hexutil.Uint64(genesisBlock.Time() + uint64(i)*12),
-			PrevRandao:            types.Hash{byte(i)},
+			PrevRandao:            types.Hash{byte(i), branch},
 			SuggestedFeeRecipient: types.Address{0xfe},
 		})
 		require.NoError(t, err, "block %d", i)
@@ -189,11 +194,68 @@ func TestEngineOverlayRetainsOnlyBlockDeltas(t *testing.T) {
 		s.storage[addr] = map[types.Hash][]byte{{byte(n)}: {byte(n)}}
 	}
 	o.stateByHash[hashes[8]].storage[addr][types.Hash{4}] = nil
-	view := o.stateOverlayByHash(hashes[8])
+	view, err := o.stateOverlayByHash(hashes[8])
+	require.NoError(t, err)
 	require.Equal(t, uint64(2), view.baseBlockNumber)
 	require.Len(t, view.storage[addr], 6)
 	require.Contains(t, view.storage[addr], types.Hash{4})
 	require.Nil(t, view.storage[addr][types.Hash{4}])
 	view.storage[addr][types.Hash{3}][0] = 42
-	require.Equal(t, []byte{3}, o.stateOverlayByHash(hashes[4]).storage[addr][types.Hash{3}])
+	earlier, err := o.stateOverlayByHash(hashes[4])
+	require.NoError(t, err)
+	require.Equal(t, []byte{3}, earlier.storage[addr][types.Hash{3}])
+}
+
+func TestStagedBranchEvictedParent(t *testing.T) {
+	const n = 8
+	for _, tc := range []struct {
+		name         string
+		side, broken bool
+		want         string
+	}{
+		{"side", true, false, PayloadStatusSyncing},
+		{"canonical", false, false, PayloadStatusValid},
+		{"broken", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, _, _, hashes := buildReorgTestChain(t, n)
+			source := engine
+			if tc.side {
+				source, _, _, hashes = buildReorgBranch(t, n, 1)
+			}
+			head := hashes[n]
+			resp, err := source.ForkchoiceUpdatedV1(t.Context(), &ForkchoiceStateV1{HeadBlockHash: head}, &PayloadAttributesV1{
+				Timestamp:  hexutil.Uint64(source.currentHead().Time() + 12),
+				PrevRandao: types.Hash{9},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp.PayloadID)
+			child, err := source.GetPayloadV1(t.Context(), *resp.PayloadID)
+			require.NoError(t, err)
+			o := engine.overlay()
+			if tc.side {
+				other := source.overlay()
+				for _, h := range hashes[1:] {
+					o.stageBlock(other.blockByHash(h), h, other.stateByHash[h], nil, true)
+				}
+			}
+			// Advance the cutoff to simulate a three-block retention window.
+			o.evictOldBlocks(maxOverlayBlocks + n - 2)
+			require.Nil(t, o.stateByHash[hashes[n-3]])
+			require.NotNil(t, o.stateByHash[head])
+			if tc.broken {
+				o.stateByHash[hashes[n-1]].baseBlockNumber = o.stateByHash[head].baseBlockNumber
+			}
+			status, err := engine.NewPayloadV1(t.Context(), child)
+			if tc.broken {
+				require.Error(t, err)
+				require.Nil(t, status)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, status.Status)
+			}
+			_, rejected := o.rejectedLatestValidHash(child.BlockHash)
+			require.False(t, rejected)
+		})
+	}
 }

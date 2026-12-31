@@ -245,10 +245,13 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 	if db == nil {
 		return nil, nil, nil
 	}
-	parentState := e.parentStateOverlay(parentHash)
+	parentState, err := e.parentStateOverlay(parentHash)
+	if err != nil {
+		return nil, nil, err
+	}
 	var nextState *engineStateOverlay
 	var executedReceipts block.Receipts
-	err := withParentState(db, parentHeader.Number.Uint64(), parentState, func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) (retErr error) {
+	err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) (retErr error) {
 		defer func() { retErr = executionError(ibs, retErr) }()
 		ibs.BeginWriteCodes()
 		blockHashes := internalcore.NewBlockHashes(header, e.payloadAncestors(tx, parentHash, parentHeader))
@@ -442,15 +445,21 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		}
 		return nil
 	}
-	parentState := e.parentStateOverlay(parentHash)
-	err := withParentState(db, parentHeader.Number.Uint64(), parentState, build)
+	parentState, err := e.parentStateOverlay(parentHash)
+	if err != nil {
+		if given != nil {
+			given.err = err
+		}
+		return nil
+	}
+	err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), build)
 	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
 		// A pool transaction reads the hash of a block whose header this node
 		// lacks. That is no fault of the head, and a payload without pool
 		// transactions is still valid.
 		internalcore.ReportAncestorHashUnknown("build payload", err)
 		pending = nil
-		err = withParentState(db, parentHeader.Number.Uint64(), parentState, build)
+		err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), build)
 	}
 	if err != nil {
 		if given != nil {
@@ -677,11 +686,11 @@ func (e *EngineAPIV1) payloadAncestors(tx kv.Tx, parentHash types.Hash, parent *
 	}
 }
 
-func (e *EngineAPIV1) parentStateOverlay(parentHash types.Hash) *engineStateOverlay {
+func (e *EngineAPIV1) parentStateOverlay(parentHash types.Hash) (*engineStateOverlay, error) {
 	if overlay := e.overlay(); overlay != nil {
 		return overlay.stateOverlayByHash(parentHash)
 	}
-	return nil
+	return nil, nil
 }
 
 type overlaySnapshotStateReader struct {
@@ -833,13 +842,16 @@ func deleteAccountStorageFromTx(tx kv.RwTx, addr types.Address) error {
 	return nil
 }
 
-func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
+func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if err := overlayState.checkBase(tx, cfg); err != nil {
+		return err
+	}
 	baseNumber := parentNumber
 	if overlayState != nil && overlayState.hasBaseBlockNumber {
 		baseNumber = overlayState.baseBlockNumber
@@ -879,7 +891,7 @@ func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateO
 }
 
 func withCanonicalParentState(db kv.RwDB, parentNumber uint64, fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
-	return withParentState(db, parentNumber, nil, fn)
+	return withParentState(db, parentNumber, nil, nil, fn)
 }
 
 func mergeEngineStateOverlay(parent *engineStateOverlay, baseBlockNumber uint64, accounts map[types.Address][]byte, storage map[types.Address]map[types.Hash][]byte, codes map[types.Hash][]byte) *engineStateOverlay {

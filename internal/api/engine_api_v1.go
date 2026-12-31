@@ -1125,14 +1125,24 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 		if !ok {
 			return invalidPayloadResponse("unexpected block type"), nil
 		}
+		parentState, err := e.parentStateOverlay(parentHash)
+		if err != nil {
+			return nil, err
+		}
 		result, err := e.stateAdapter.validatePayloadDetailed(
 			concreteBlock,
 			parentHash,
 			parentBeaconRoot,
 			expectedRequests,
 			bodyWithdrawals(body),
-			e.parentStateOverlay(parentHash),
+			parentState,
 		)
+		if errors.Is(err, errOverlayBaseMissing) {
+			if e.missingAncestorObserver != nil {
+				e.missingAncestorObserver(parentState.parentHash)
+			}
+			return syncingPayloadResponse(), nil
+		}
 		if noPayloadVerdict(err) {
 			return nil, err
 		}

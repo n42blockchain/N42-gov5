@@ -487,6 +487,33 @@ func (a *EngineStateAdapter) executePayloadDetailedMode(blk *block.Block, parent
 	return a.executePayloadDetailedModeWithParent(blk, types.Hash{}, parentBeaconRoot, expectedRequests, withdrawals, allowMissingExpectedBloom, persist, parentState, false)
 }
 
+var errOverlayBaseMissing = errors.New("missing noncanonical overlay parent")
+
+// checkBase verifies the exact base height. Stored and Engine API header
+// hashes can differ, so accept either representation of the canonical block.
+func (s *engineStateOverlay) checkBase(tx kv.Tx, cfg *params.ChainConfig) error {
+	if s == nil || s.parentHash == (types.Hash{}) {
+		return nil
+	}
+	stored, err := rawdb.ReadCanonicalHash(tx, s.baseBlockNumber)
+	if err != nil {
+		return err
+	}
+	if stored == s.parentHash {
+		return nil
+	}
+	if stored != (types.Hash{}) {
+		hdr, err := rawdb.ReadHeaderByHash(tx, stored)
+		if err != nil {
+			return err
+		}
+		if hdr != nil && ethCompatibleHeaderHash(hdr, cfg) == s.parentHash {
+			return nil
+		}
+	}
+	return errOverlayBaseMissing
+}
+
 func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Block, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, withdrawals []*Withdrawal, allowMissingExpectedBloom, persist bool, parentState *engineStateOverlay, fastVerify bool) (res *enginePayloadExecutionResult, retErr error) {
 	var ibs *state.IntraBlockState
 	// validationError carries the payload's own faults, retErr everything that
@@ -571,6 +598,9 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			if storedParentHash != (types.Hash{}) {
 				parentState = nil
 			}
+		}
+		if err := parentState.checkBase(tx, a.chainCfg); err != nil {
+			return nil, err
 		}
 		if parentState != nil && parentState.hasBaseBlockNumber {
 			validationRewindBlockNum = parentState.baseBlockNumber + 1

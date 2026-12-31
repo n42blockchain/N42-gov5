@@ -1194,9 +1194,9 @@ func (o *engineOverlay) payloadBodyByNumber(number uint64) *ExecutionPayloadBody
 	return cloneExecutionPayloadBody(o.payloadBodiesByHash[hash])
 }
 
-func (o *engineOverlay) stateOverlayByHash(hash types.Hash) *engineStateOverlay {
+func (o *engineOverlay) stateOverlayByHash(hash types.Hash) (*engineStateOverlay, error) {
 	if o == nil || hash == (types.Hash{}) {
-		return nil
+		return nil, nil
 	}
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -1205,24 +1205,31 @@ func (o *engineOverlay) stateOverlayByHash(hash types.Hash) *engineStateOverlay 
 	// overlays are immutable, so apply writes only to the new view.
 	state := o.stateByHash[hash]
 	if state == nil {
-		return nil
+		return nil, nil
 	}
 	var deltas []*engineStateOverlay
 	for state.parentHash != (types.Hash{}) && state.parentHash != o.finalizedHash {
 		parent := o.stateByHash[state.parentHash]
-		if parent == nil || parent.baseBlockNumber >= state.baseBlockNumber {
+		if parent == nil {
 			break
+		}
+		if parent.baseBlockNumber >= state.baseBlockNumber {
+			return nil, fmt.Errorf("invalid overlay parent height %d for base %d", parent.baseBlockNumber, state.baseBlockNumber)
 		}
 		deltas = append(deltas, state)
 		state = parent
 	}
 	view := cloneEngineStateOverlay(state)
-	view.parentHash = types.Hash{}
+	// A missing parent must be checked against the same database
+	// snapshot used for execution. A finalized base needs no lookup.
+	if view.parentHash == o.finalizedHash {
+		view.parentHash = types.Hash{}
+	}
 	for i := len(deltas) - 1; i >= 0; i-- {
 		d := deltas[i]
 		view.applyWrites(d.accounts, d.storage, d.codes)
 	}
-	return view
+	return view, nil
 }
 
 func (o *engineOverlay) receiptsByBlockHash(hash types.Hash) block.Receipts {
