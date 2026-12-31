@@ -253,7 +253,9 @@ func CollectTrieUpdates(tx kv.Tx, rl *trie.RetainList) (types.Hash, *TrieUpdates
 func (u *TrieUpdates) Apply(tx kv.RwTx) error {
 	for _, n := range u.Acc {
 		if n.V == nil {
-			_ = tx.Delete(modules.TrieOfAccounts, n.K)
+			if err := tx.Delete(modules.TrieOfAccounts, n.K); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := tx.Put(modules.TrieOfAccounts, n.K, n.V); err != nil {
