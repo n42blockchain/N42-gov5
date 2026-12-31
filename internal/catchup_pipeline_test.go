@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
@@ -114,10 +115,61 @@ func hashProbeInitcode(depths []uint16) []byte {
 	return append([]byte{0x60, n, 0x60, 12, 0x60, 0, 0x39, 0x60, n, 0x60, 0, 0xf3}, run...)
 }
 
+// recreateFactoryInit deploys a factory: CREATE2(CALLVALUE, calldata,
+// salt NUMBER/5), so two blocks of one group of five create at one address.
+var recreateFactoryInit = []byte{
+	0x60, 18, 0x60, 12, 0x60, 0, 0x39, 0x60, 18, 0x60, 0, 0xf3, // CODECOPY(0, 12, 18) RETURN(0, 18)
+	0x36, 0x60, 0, 0x60, 0, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+	0x60, 5, 0x43, 0x04, 0x36, 0x60, 0, 0x34, 0xf5, // CREATE2(CALLVALUE, 0, CALLDATASIZE, NUMBER/5)
+	0x50, 0x00, // POP STOP
+}
+
+// recreateInit stores 0x11 in slot 1 and self-destructs when it is created
+// without value; with value it stores 0x22 in slot 2 and stays.
+var recreateInit = []byte{
+	0x34, 0x60, 0x0c, 0x57, // JUMPI(12, CALLVALUE)
+	0x60, 0x11, 0x60, 1, 0x55, // SSTORE(1, 0x11)
+	0x60, 0, 0xff, // SELFDESTRUCT(0)
+	0x5b,                      // 12: JUMPDEST
+	0x60, 0x22, 0x60, 2, 0x55, // SSTORE(2, 0x22)
+	0x60, 1, 0x60, 0, 0xf3, // RETURN(0, 1)
+}
+
+// requireRecreated checks the contract that blocks[i-1] created and destroyed
+// and blocks[i], the newest block, created again.
+func requireRecreated(t *testing.T, n *p1Node, factory types.Address, i int) {
+	t.Helper()
+	salt := types.Hash{31: byte((i + 1) / 5)}
+	a := crypto.CreateAddress2(factory, salt, crypto.Keccak256(recreateInit))
+	if err := n.db.View(context.Background(), func(tx kv.Tx) error {
+		rc := commitment.NewQMDBRootComputer()
+		rc.SetCold(tx)
+		if err := rc.LoadFrom(tx); err != nil {
+			return err
+		}
+		for slot, want := range map[byte]uint64{1: 0, 2: 0x22} {
+			key := types.Hash{31: slot}
+			v, err := tx.GetOne(modules.Storage, append(a.Bytes(), key.Bytes()...))
+			if err != nil {
+				return err
+			}
+			plain := new(uint256.Int).SetBytes(v).Uint64()
+			v, _ = rc.Tree().Get(qmdb.Hash(commitment.StorageKeyHash(a, key)))
+			leaf := new(uint256.Int).SetBytes(v).Uint64()
+			if plain != want || leaf != want {
+				return fmt.Errorf("slot %d is %#x in the state and %#x in the tree, want %#x", slot, plain, leaf, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("block %d, contract created again: %v", i+1, err)
+	}
+}
+
 // buildCupChain builds n blocks: contract storage written, overwritten and
 // cleared (a block reading the slot its parent wrote), new accounts, a
-// contract that self-destructs in its creation, a contract that stores the
-// hashes of recent ancestors, empty blocks, and the
+// contract that self-destructs in its creation, one that does and is created
+// again at its address by the next block, a contract that stores the hashes of recent ancestors, empty blocks, and the
 // profile-1 system calls every block makes on empty system accounts.
 func buildCupChain(t *testing.T, n int) *cupChain {
 	t.Helper()
@@ -164,6 +216,7 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 
 	contract := crypto.CreateAddress(sender, 0)
 	hashes := crypto.CreateAddress(sender, 1)
+	factory := crypto.CreateAddress(sender, 2)
 	fresh := func(i int) *types.Address { a := types.Address{0xcc, byte(i), byte(i >> 8)}; return &a }
 	parent := genesis.Header().(*block.Header)
 	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
@@ -172,12 +225,12 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 		slot := uint64(i % 7)
 		switch {
 		case i == 0:
-			txs = append(txs, b.sign(nil, 0, v3StoreInitcode), b.sign(nil, 0, hashProbeInitcode(cupHashDepths)))
+			txs = append(txs, b.sign(nil, 0, v3StoreInitcode), b.sign(nil, 0, hashProbeInitcode(cupHashDepths)), b.sign(nil, 0, recreateFactoryInit))
 		case i%5 == 1:
-			txs = append(txs, b.sign(&contract, 0, storeCall(slot, uint64(i))), b.sign(fresh(i), 7, nil))
+			txs = append(txs, b.sign(&contract, 0, storeCall(slot, uint64(i))), b.sign(fresh(i), 7, nil), b.sign(&factory, 0, recreateInit))
 		case i%5 == 2:
 			// Overwrites the slot the parent wrote, then clears another.
-			txs = append(txs, b.sign(&contract, 0, storeCall(uint64((i-1)%7), uint64(i)*3)), b.sign(&contract, 0, storeCall(slot, 0)))
+			txs = append(txs, b.sign(&contract, 0, storeCall(uint64((i-1)%7), uint64(i)*3)), b.sign(&contract, 0, storeCall(slot, 0)), b.sign(&factory, 1, recreateInit))
 		case i%5 == 3:
 			// CALLER SELFDESTRUCT in the initcode: created and destroyed
 			// in one transaction.
@@ -202,6 +255,9 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 		}
 		if i > 0 && i%5 != 4 {
 			requireAncestorHashes(t, src.db, c.genesis, c.blocks, hashes, i, cupHashDepths)
+		}
+		if i%5 == 2 {
+			requireRecreated(t, src, factory, i)
 		}
 	}
 	return c
