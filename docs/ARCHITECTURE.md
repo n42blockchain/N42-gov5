@@ -48,7 +48,7 @@ internal/           -> Core business logic (private, not importable)
   vm/               -> EVM execution (interpreter, opcodes, gas)
   avm/              -> N42 AVM (alternative VM)
   api/              -> JSON-RPC backend implementation
-  sync/             -> Chain synchronization (initial-sync, snap-sync, checkpoint)
+  sync/             -> Chain synchronization (initial-sync, snap-sync)
   p2p/              -> libp2p networking with Kademlia DHT
   exex/             -> Execution Extensions (post-block plugin system)
   parallel/         -> Block-STM parallel EVM execution + dependency predictor
@@ -131,10 +131,9 @@ sdk/                -> Public SDK re-exports for library consumers
 7. txspool.NewTxsPool   -> transaction pool (depends on blockchain + deposit)
 8. initialsync.NewService -> initial block sync
 9. snapsync.NewService    -> snap sync (state download)
-10. checkpoint.NewService -> checkpoint sync
-11. sync.NewService       -> sync orchestrator (P2P + blockchain + initial-sync)
-12. miner.NewMiner        -> block producer (blockchain + engine + txpool)
-13. api.NewAPI            -> JSON-RPC backend (blockchain + DB + engine + txpool)
+10. sync.NewService       -> sync orchestrator (P2P + blockchain + initial-sync)
+11. miner.NewMiner        -> block producer (blockchain + engine + txpool)
+12. api.NewAPI            -> JSON-RPC backend (blockchain + DB + engine + txpool)
 ```
 
 `Start()` activates services in order:
@@ -146,7 +145,7 @@ sdk/                -> Public SDK re-exports for library consumers
 6. Sync service
 7. Metrics
 8. Deposit contract
-9. Checkpoint sync -> Snap sync -> Initial sync (async pipeline)
+9. Snap sync -> Initial sync (async pipeline)
 10. Snapshot manager (if enabled)
 11. Pruner (if enabled)
 

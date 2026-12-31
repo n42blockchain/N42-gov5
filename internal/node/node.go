@@ -116,7 +116,6 @@ import (
 	"github.com/n42blockchain/N42/internal/stateless"
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/backfill"
-	"github.com/n42blockchain/N42/internal/sync/checkpoint"
 	initialsync "github.com/n42blockchain/N42/internal/sync/initialsync"
 	"github.com/n42blockchain/N42/internal/sync/snapsync"
 	"github.com/n42blockchain/N42/internal/sync/torrentsync"
@@ -194,7 +193,6 @@ type Node struct {
 	devp2pServer    *ethdevp2p.Server
 	sync            *n42sync.Service
 	is              *initialsync.Service
-	checkpointSync  *checkpoint.Service
 	snapSync        *snapsync.Service
 	accman          *accounts.Manager
 
@@ -1441,13 +1439,6 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		SnapSync: &cfg.SnapSyncCfg,
 	})
 
-	checkpointSvc := checkpoint.NewService(&checkpoint.Config{
-		Checkpoint: &cfg.CheckpointCfg,
-		P2P:        p2p,
-		Chain:      bc,
-		DB:         chainKv,
-	})
-
 	// Peers older than the RLP block wire format send protobuf. Reconstructing
 	// from protobuf drops any header field types_pb has no slot for, which
 	// changes the block hash, so it is only allowed on chains that never carry
@@ -1569,7 +1560,6 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		p2p:            p2p,
 		sync:           syncServer,
 		is:             is,
-		checkpointSync: checkpointSvc,
 		snapSync:       snapSyncSvc,
 	}
 
@@ -2515,19 +2505,10 @@ func (n *Node) Start() error {
 		}
 	}
 
-	// Start sync pipeline: checkpoint sync (optional) -> snap sync -> initial sync.
-	// Checkpoint sync validates a trusted block and sets it as the snap sync pivot.
+	// Start sync pipeline: snap sync -> initial sync.
 	// Snap sync downloads state at the pivot. Initial sync replays remaining blocks.
 	n.syncLaunched = true
 	utils.SafeGo("node/sync-startup", func() {
-		if n.checkpointSync != nil {
-			pivot, err := n.checkpointSync.Start(n.ctx)
-			if err != nil {
-				log.Error("Checkpoint sync failed", "err", err)
-			} else if pivot > 0 {
-				log.Info("Checkpoint sync completed, snap sync will use checkpoint pivot", "pivot", pivot)
-			}
-		}
 		n.snapSync.Start()
 		n.is.Start()
 
@@ -3893,13 +3874,7 @@ func (n *Node) stopServices() []error {
 			}
 			return nil
 		}},
-		// 5. Checkpoint sync + Snap sync + Initial sync
-		// Note: checkpointSync relies on node context cancellation (done above).
-		{"Checkpoint sync", func() error {
-			// Cancellation owns checkpoint shutdown; keep the pointer immutable
-			// while the sync-startup goroutine observes it.
-			return nil
-		}},
+		// 5. Snap sync + Initial sync
 		// Stop waits for the end of Start, which a failed node Start may never
 		// have called; the cancelled node context covers that case.
 		{"Snap sync", func() error {
