@@ -1111,7 +1111,8 @@ func (d *Downloader) probeForNewTip(ctx context.Context, floor uint64) bool {
 					continue
 				}
 				n := h.Number64().Uint64()
-				if n > floor {
+				// The buffer takes only the headers asked for.
+				if n > floor && n-floor <= headersPerBatch {
 					hs[n] = h
 					if n > maxN {
 						maxN = n

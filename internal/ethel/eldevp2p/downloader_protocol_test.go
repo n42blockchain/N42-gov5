@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	gethp2p "github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -146,5 +148,43 @@ func TestNewBlockHashesRefreshesPeerTip(t *testing.T) {
 	})
 	if got := d.peers["peer"]; got.head != 12 || got.headHash != announced {
 		t.Fatalf("peer tip = (%d, %s), want (12, %s)", got.head, got.headHash, announced)
+	}
+}
+
+// A probe asks for headersPerBatch headers after the head; the buffer takes
+// those and no other.
+func TestProbeBuffersOnlyRequestedHeaders(t *testing.T) {
+	rw, remote := gethp2p.MsgPipe()
+	defer rw.Close()
+	defer remote.Close()
+	d := &Downloader{
+		buffer:   newBlockBuffer(),
+		inflight: map[string]chan inflightResp{},
+		peers:    map[string]*peerState{"p": {rw: rw}},
+	}
+	go func() {
+		msg, err := remote.ReadMsg()
+		if err != nil {
+			return
+		}
+		var req eth69.GetBlockHeadersPacket
+		if msg.Decode(&req) != nil {
+			return
+		}
+		var raw [][]byte
+		for _, n := range []uint64{100, 101, 100 + headersPerBatch, 101 + headersPerBatch, 1 << 40} {
+			b, _ := rlp.EncodeToBytes(&block.Header{Number: uint256.NewInt(n), Difficulty: uint256.NewInt(0)})
+			raw = append(raw, b)
+		}
+		d.OnBlockHeaders("p", req.RequestID, raw)
+	}()
+	if !d.probeForNewTip(t.Context(), 100) {
+		t.Fatal("no new tip")
+	}
+	if len(d.buffer.headers) != 2 || !d.buffer.hasHeader(101) || !d.buffer.hasHeader(100+headersPerBatch) {
+		t.Fatalf("buffered %d headers", len(d.buffer.headers))
+	}
+	if d.peers["p"].head != 100+headersPerBatch {
+		t.Fatalf("peer head %d", d.peers["p"].head)
 	}
 }
