@@ -866,6 +866,10 @@ func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, t
 	}
 }
 
+// SetNoBlockBuilding leaves the builder's copy of the state forest out of the
+// start. Call it before Start, on a node that builds no blocks.
+func (bc *BlockChain) SetNoBlockBuilding() { bc.noBlockBuilding = true }
+
 // PrewarmMinerRootComputer performs the startup pre-warm reload AND the
 // cold-reader detach inside ONE minerRCMu critical section. The old
 // pattern (NewMinerRootComputer, then SetCold(nil) outside the lock)
@@ -1037,7 +1041,7 @@ func (bc *BlockChain) Start() error {
 	// storm, branch switches on every node, and the root divergence that
 	// aborted rounds 35z and 35z2. Consensus starts after this returns, so
 	// the first view finds a warm builder.
-	if bc.qmdbEnabled {
+	if bc.qmdbEnabled && !bc.noBlockBuilding {
 		t0 := time.Now()
 		commitment.PreloadQMDB(bc.ctx, bc.ChainDB)
 		err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {

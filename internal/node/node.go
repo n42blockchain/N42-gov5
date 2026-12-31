@@ -1249,6 +1249,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			}
 			qmdbRC.EnableUndoRecording()
 			realBC.SetQMDBRootComputer(qmdbRC)
+			if !cfg.NodeCfg.Miner {
+				realBC.SetNoBlockBuilding()
+			}
 			realBC.SetCatchUpPipeline(cfg.NodeCfg.CatchUpPipeline)
 			realBC.SetCatchUpPipelineBatch(cfg.NodeCfg.CatchUpPipelineBatch)
 			realBC.SetCatchUpCoalesceCommit(cfg.NodeCfg.CatchUpCoalesceCommit)
