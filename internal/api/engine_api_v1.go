@@ -413,14 +413,19 @@ func (e *EngineAPIV1) ForkchoiceUpdatedV1(ctx context.Context, state *Forkchoice
 		return nil, &engineInvalidPayloadAttributesError{msg: "payload timestamp must be greater than parent"}
 	}
 	payloadID := makePayloadID(headHash, uint64(attrs.Timestamp), attrs.SuggestedFeeRecipient, attrs.PrevRandao)
-	e.startPayload(payloadID, headHash, func(e *EngineAPIV1) *engineBuiltPayload {
+	if !e.startPayload(payloadID, headHash, func(e *EngineAPIV1) *engineBuiltPayload {
 		payload, blockValue := e.buildExecutionPayloadV1WithValue(head, headHash, attrs)
+		if payload == nil {
+			return nil
+		}
 		return &engineBuiltPayload{
 			v1:         payload,
 			v2:         &ExecutionPayloadV2{ExecutionPayloadV1: *payload},
 			blockValue: blockValue,
 		}
-	})
+	}) {
+		return e.noPayload(headHash), nil
+	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }
 
@@ -460,7 +465,7 @@ func (e *EngineAPIV1) ForkchoiceUpdatedV2(ctx context.Context, state *Forkchoice
 	payloadID := makePayloadIDWithExtras(headHash, uint64(attrs.Timestamp), attrs.SuggestedFeeRecipient, attrs.PrevRandao, withdrawalsRoot[:])
 	if !e.startPayload(payloadID, headHash, func(e *EngineAPIV1) *engineBuiltPayload {
 		payloadV2, blockValue := e.buildExecutionPayloadV2StatefulWithValue(head, headHash, attrs)
-		if payloadV2 == nil {
+		if payloadV2 == nil && e.emptyPayloadAllowed() {
 			payloadV2 = buildExecutionPayloadV2(head, headHash, attrs, e.chainConfig())
 			blockValue = new(big.Int)
 		}
@@ -473,7 +478,7 @@ func (e *EngineAPIV1) ForkchoiceUpdatedV2(ctx context.Context, state *Forkchoice
 			blockValue: blockValue,
 		}
 	}) {
-		return invalidForkchoiceResponse("failed to build payload"), nil
+		return e.noPayload(headHash), nil
 	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }
@@ -1026,6 +1031,9 @@ func (e *EngineAPIV1) buildExecutionPayloadV1WithValue(parent block.IBlock, pare
 		if payload := blockToExecutionPayloadV1(result.block, e.chainConfig()); payload != nil {
 			return payload, result.blockValue
 		}
+	}
+	if !e.emptyPayloadAllowed() {
+		return nil, nil
 	}
 	return buildExecutionPayloadV1(parent, parentHash, attrs, e.chainConfig()), new(big.Int)
 }

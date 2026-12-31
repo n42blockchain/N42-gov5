@@ -415,7 +415,7 @@ func (e *EngineAPIBlob) ForkchoiceUpdatedV3(ctx context.Context, state *Forkchoi
 	if !e.v1().startPayload(payloadID, headHash, func(v1 *EngineAPIV1) *engineBuiltPayload {
 		blob := &EngineAPIBlob{api: e.api, v1i: v1}
 		payload, blockValue, blobsBundle := blob.buildExecutionPayloadV3StatefulWithValue(head, headHash, attrs)
-		if payload == nil {
+		if payload == nil && v1.emptyPayloadAllowed() {
 			payload = buildExecutionPayloadV3(head, headHash, attrs, v1.chainConfig())
 			blockValue = new(big.Int)
 			blobsBundle = emptyBlobsBundle()
@@ -464,7 +464,7 @@ func (e *EngineAPIBlob) ForkchoiceUpdatedV3(ctx context.Context, state *Forkchoi
 			blobsBundle: blobsBundle,
 		}
 	}) {
-		return invalidForkchoiceResponse("failed to build payload"), nil
+		return e.v1().noPayload(headHash), nil
 	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }

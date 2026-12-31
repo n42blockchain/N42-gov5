@@ -530,7 +530,7 @@ func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.H
 			// builds; there is no stateless fallback.
 			return nil
 		}
-		if payload == nil {
+		if payload == nil && v1.emptyPayloadAllowed() {
 			payload = buildExecutionPayloadV4(head, headHash, attrs, e.v1.chainConfig())
 			executionRequests = []hexutil.Bytes{}
 			blockValue = new(big.Int)
@@ -551,7 +551,7 @@ func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.H
 			executionRequests: cloneHexutilBytesList(executionRequests),
 		}
 	}) {
-		return invalidForkchoiceResponse("failed to build payload")
+		return e.v1.noPayload(headHash)
 	}
 	return validForkchoiceResponse(headHash, &payloadID)
 }

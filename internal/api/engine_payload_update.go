@@ -64,6 +64,20 @@ func (e *EngineAPIV1) poolMark() (mark poolMark) {
 	return mark
 }
 
+// emptyPayloadAllowed reports whether a payload that could not be built on the
+// state may be replaced by an empty one with the parent's state root. ETH EL
+// refuses such a payload itself: system calls change the state of each block.
+func (e *EngineAPIV1) emptyPayloadAllowed() bool { return e.stateAdapter == nil }
+
+// noPayload answers a forkchoiceUpdated whose payload could not be built. The
+// head is valid all the same.
+func (e *EngineAPIV1) noPayload(head types.Hash) *ForkchoiceUpdatedResponseV3 {
+	if e.stateAdapter != nil {
+		return validForkchoiceResponse(head, nil)
+	}
+	return invalidForkchoiceResponse("failed to build payload")
+}
+
 // startPayload builds the payload id on head and stores it. With a state
 // adapter (ETH EL) it is then built again while the pool changes, until
 // getPayload fetches it, the head moves or its time is up. It returns false if

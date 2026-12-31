@@ -355,7 +355,10 @@ type givenPayload struct {
 // withdrawals and the post-execution system calls. Its gas limit moves from
 // the parent's towards targetGasLimit when the consensus client sets one.
 func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock, parentHash types.Hash, attrs *PayloadAttributesV1, withdrawals []*Withdrawal, parentBeaconRoot *types.Hash, slotNumber, targetGasLimit *uint64, given *givenPayload) *statefulPayloadBuildResult {
-	if e == nil || e.api == nil || e.api.api == nil || e.api.api.engine == nil || e.api.api.txspool == nil {
+	if e == nil || e.api == nil || e.api.api == nil || e.api.api.engine == nil {
+		return nil
+	}
+	if e.api.api.txspool == nil && e.stateAdapter == nil {
 		return nil
 	}
 	if parent == nil || attrs == nil {
@@ -370,7 +373,10 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		return nil
 	}
 	var result *statefulPayloadBuildResult
-	pending := e.api.api.txspool.Pending(false)
+	var pending map[types.Address][]*transaction.Transaction
+	if pool := e.api.api.txspool; pool != nil {
+		pending = pool.Pending(false)
+	}
 	build := func(tx kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
 		if err := e.checkPayloadUpdate(); err != nil {
 			return err
@@ -456,6 +462,7 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		if given != nil {
 			given.err = err
 		}
+		log.Warn("stateful engine payload build failed", "err", err)
 		return nil
 	}
 	err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), build)
