@@ -78,6 +78,12 @@ source; it is only read. Receipts must hash to the source header's receipts
 root (a replay's EIP-7623 floor and funder transfers are taken out first). If
 one transaction's gas is missing, the tool stops and writes nothing.
 
+A validator's address in the genesis receives the tips of the blocks it leads.
+By default it is the hash of the BLS public key, and no account key exists for
+it. `--payout-file` takes a JSON list of ordinary addresses instead, one for
+each validator, in the order of the secrets file. Zero, repeated and BLS-hash
+addresses are refused.
+
 The replay signs the entries as ordinary transfers of the funder (type 2, one
 wei tip, fee cap of the file) at the start of the replayed blocks. A block
 takes as many as fit within the gas target beside its own transactions, so
