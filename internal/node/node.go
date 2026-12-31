@@ -2336,6 +2336,7 @@ func (n *Node) Start() error {
 
 	n.rpcAPIs = append(n.rpcAPIs, n.engine.APIs(n.blockChain)...)
 	n.rpcAPIs = append(n.rpcAPIs, n.api.Apis()...)
+	n.rpcAPIs = append(n.rpcAPIs, jsonrpc.API{Namespace: "n42", Service: hotstuff.EquivocationAPI{}})
 	n.rpcAPIs = append(n.rpcAPIs, jsonrpc.API{
 		Namespace: "admin",
 		Service:   api.NewAdminAPI(n.api),
@@ -2446,7 +2447,7 @@ func (n *Node) Start() error {
 		}
 		n.rpcAPIs = append(n.rpcAPIs, jsonrpc.API{
 			Namespace:     "admin",
-			Service:       api.NewHotStuffReconfigAPI(func() *hotstuff.HotStuff { return hs }),
+			Service:       hotstuff.NewHotStuffReconfigAPI(func() *hotstuff.HotStuff { return hs }),
 			Authenticated: true,
 		})
 	}

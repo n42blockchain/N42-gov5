@@ -8,6 +8,7 @@
 package hotstuff
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -162,3 +163,12 @@ func (s *EquivocationStore) Report() EquivocationReport {
 // DefaultEquivocationStore is the process-wide store fed by the HotStuff
 // service and served by the n42_equivocations RPC.
 var DefaultEquivocationStore = NewEquivocationStore(DefaultEquivocationCap)
+
+// EquivocationAPI serves the n42 namespace's evidence method.
+type EquivocationAPI struct{}
+
+// Equivocations implements n42_equivocations (profile-1 E15): the total number
+// of equivocations detected and the retained standalone-verifiable evidence.
+func (EquivocationAPI) Equivocations(ctx context.Context) EquivocationReport {
+	return DefaultEquivocationStore.Report()
+}

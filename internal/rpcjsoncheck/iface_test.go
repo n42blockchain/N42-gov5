@@ -64,7 +64,7 @@ func init() {
 		"filters.FilterAPI.GetFilterChanges")
 	group("string/number metadata maps: no uint256",
 		"api.AdminAPI.Peers[][].Protocols{}", "api.PersonalAPI.ListWallets[]{}",
-		"api.HotStuffReconfigAPI.PendingReconfigChanges{}",
+		"hotstuff.HotStuffReconfigAPI.PendingReconfigChanges{}",
 		"coprocessor.API.GetTaskStatus{}", "coprocessor.API.Status{}", "mobileverify.API.Status{}")
 	group("APIs() returns the jsonrpc.API registration entries, not a wire result",
 		"api.WitnessAPI.APIs[].Service", "api.ZKProofAPI.APIs[].Service", "bridge.BridgeAPI.APIs[].Service")
@@ -109,7 +109,7 @@ var registrationSites = map[string]int{
 	"internal/debug/api.go":                  1,
 	"internal/node/ddn.go":                   1,
 	"internal/bridge/rpc_api.go":             1,
-	"internal/node/node.go":                  8,
+	"internal/node/node.go":                  9,
 	"internal/tracers/api.go":                2,
 }
 

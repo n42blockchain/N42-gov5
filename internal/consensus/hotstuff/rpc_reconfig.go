@@ -2,12 +2,12 @@
 // This file is part of the N42 library.
 //
 // HotStuffReconfigAPI exposes admin RPC methods for validator set changes.
-// Wraps a closure returning the active hotstuff.HotStuff engine so the
+// Wraps a closure returning the active HotStuff engine so the
 // API remains usable even when consensus is not currently running.
 // ProposeAddValidator ingests a 48-byte BLS12-381 public key in hex and
 // enqueues the change to take effect at the next epoch boundary.
 
-package api
+package hotstuff
 
 import (
 	"context"
@@ -17,18 +17,17 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls/blst"
-	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 )
 
 // HotStuffReconfigAPI provides admin RPC methods for proposing validator
 // set changes in the HotStuff-2 BFT consensus engine.
 type HotStuffReconfigAPI struct {
-	getEngine func() *hotstuff.HotStuff
+	getEngine func() *HotStuff
 }
 
 // NewHotStuffReconfigAPI creates the reconfig API.
 // getEngine is a closure that returns the HotStuff engine (nil if not available).
-func NewHotStuffReconfigAPI(getEngine func() *hotstuff.HotStuff) *HotStuffReconfigAPI {
+func NewHotStuffReconfigAPI(getEngine func() *HotStuff) *HotStuffReconfigAPI {
 	return &HotStuffReconfigAPI{getEngine: getEngine}
 }
 
