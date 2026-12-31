@@ -474,6 +474,11 @@ Each member goes through the steps below, inside the window.
    A CommitQC found only in the timeout certificate of the record becomes the
    lock and the last committed QC. The member votes on blocks once it has that
    header; if the certificate conflicts with its own chain, it halts.
+   The RPC answers only after the state is read. Measured with 8.4 million live
+   entries: about 15 seconds for one member started alone, about 40 when all
+   members of one machine start together, and about 140 with a program from
+   before 2026-12-31. Up to two minutes, or three with an older program, is no
+   fault: do not start it a second time.
 5. **Check the start-up log** shows the "HotStuff Profile-1 view timer" line
    with 12000/60000 (section 4), then check the head advances. `eth_blockNumber` on 127.0.0.1 twice, a few
    seconds apart; every validator and the follower should reach the same head
