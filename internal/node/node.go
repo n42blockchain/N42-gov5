@@ -1214,6 +1214,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			// different twigs (172644, 179292, 185698 of 219511) and the fourth
 			// start, ten minutes later, loaded whole -- six attempts with a
 			// longer pause ride out a longer burst of whatever the transient is.
+			commitment.PreloadQMDB(ctx, chainKv)
 			for attempt := 1; attempt <= 6; attempt++ {
 				qmdbRC = commitment.NewQMDBRootComputer()
 				rtx, err := chainKv.BeginRo(ctx)

@@ -1039,6 +1039,7 @@ func (bc *BlockChain) Start() error {
 	// the first view finds a warm builder.
 	if bc.qmdbEnabled {
 		t0 := time.Now()
+		commitment.PreloadQMDB(bc.ctx, bc.ChainDB)
 		err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
 			if bc.PrewarmMinerRootComputer(tx) {
 				log.Info("miner speculative computer pre-warmed", "elapsed", time.Since(t0))
