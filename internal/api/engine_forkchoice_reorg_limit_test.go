@@ -175,3 +175,25 @@ func TestEngineForkchoiceDefaultCapV3V4(t *testing.T) {
 	requireEngineErrorCode(t, err, -38006)
 	require.Equal(t, hashes[n], adapter.CurrentHeadHash())
 }
+
+// A staged block only needs its own writes. A reader still needs all
+// unfinalized ancestors when canonical execution unwinds a branch.
+func TestEngineOverlayRetainsOnlyBlockDeltas(t *testing.T) {
+	engine, _, _, hashes := buildReorgTestChain(t, 8)
+	o := engine.overlay()
+	addr := types.Address{1}
+	for n := 1; n < len(hashes); n++ {
+		s := o.stateByHash[hashes[n]]
+		require.NotNil(t, s)
+		require.Equal(t, uint64(n-1), s.baseBlockNumber, "block %d retains a cumulative snapshot", n)
+		s.storage[addr] = map[types.Hash][]byte{{byte(n)}: {byte(n)}}
+	}
+	o.stateByHash[hashes[8]].storage[addr][types.Hash{4}] = nil
+	view := o.stateOverlayByHash(hashes[8])
+	require.Equal(t, uint64(2), view.baseBlockNumber)
+	require.Len(t, view.storage[addr], 6)
+	require.Contains(t, view.storage[addr], types.Hash{4})
+	require.Nil(t, view.storage[addr][types.Hash{4}])
+	view.storage[addr][types.Hash{3}][0] = 42
+	require.Equal(t, []byte{3}, o.stateOverlayByHash(hashes[4]).storage[addr][types.Hash{3}])
+}

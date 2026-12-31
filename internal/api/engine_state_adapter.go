@@ -536,10 +536,8 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			}, nil
 		}
 	}
-	// Keep the staged parent's cumulative lineage for the next overlay even
-	// when execution can read this parent directly from canonical storage.
-	// Dropping it here would reduce every newly staged overlay to a one-block
-	// delta, which is insufficient after a later deep reorg unwinds that parent.
+	// Preserve the original parent for diagnostics even if canonical
+	// execution below can use database state directly.
 	overlayParentState := parentState
 
 	// When a batch tx is supplied, run against it and let the caller commit
@@ -1182,7 +1180,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	header.Root = computedRoot
 	blk.WithSeal(header)
 	accounts, storage := ibs.DirtyAccountData()
-	stateOverlay := mergeEngineStateOverlay(overlayParentState, blockNum-1, accounts, storage, ibs.CodeHashes())
+	// Keep just this block's writes. The overlay follows parent hashes on
+	// read so an unwound branch still has its unfinalized ancestors.
+	stateOverlay := mergeEngineStateOverlay(nil, blockNum-1, accounts, storage, ibs.CodeHashes())
+	stateOverlay.parentHash = parentHash
 
 	// N42_NOCOMMIT=1: report a matching payload invalid and roll it back.
 	// A fault-injection hook: compiled in only with -tags testhooks and never

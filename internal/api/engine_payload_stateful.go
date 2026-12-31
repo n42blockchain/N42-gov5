@@ -893,6 +893,11 @@ func mergeEngineStateOverlay(parent *engineStateOverlay, baseBlockNumber uint64,
 			hasBaseBlockNumber: true,
 		}
 	}
+	merged.applyWrites(accounts, storage, codes)
+	return merged
+}
+
+func (merged *engineStateOverlay) applyWrites(accounts map[types.Address][]byte, storage map[types.Address]map[types.Hash][]byte, codes map[types.Hash][]byte) {
 	if merged.accounts == nil {
 		merged.accounts = make(map[types.Address][]byte)
 	}
@@ -926,5 +931,4 @@ func mergeEngineStateOverlay(parent *engineStateOverlay, baseBlockNumber uint64,
 	for codeHash, code := range codes {
 		merged.codes[codeHash] = append([]byte(nil), code...)
 	}
-	return merged
 }

@@ -43,6 +43,7 @@ type engineOverlayTxLookup struct {
 }
 
 type engineStateOverlay struct {
+	parentHash         types.Hash // nonzero for a single staged ETH EL block
 	accounts           map[types.Address][]byte
 	storage            map[types.Address]map[types.Hash][]byte
 	codes              map[types.Hash][]byte
@@ -1199,7 +1200,29 @@ func (o *engineOverlay) stateOverlayByHash(hash types.Hash) *engineStateOverlay 
 	}
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	return cloneEngineStateOverlay(o.stateByHash[hash])
+	// Follow the selected branch, never canonical block numbers. The
+	// finalized parent is already represented by the database. Retained
+	// overlays are immutable, so apply writes only to the new view.
+	state := o.stateByHash[hash]
+	if state == nil {
+		return nil
+	}
+	var deltas []*engineStateOverlay
+	for state.parentHash != (types.Hash{}) && state.parentHash != o.finalizedHash {
+		parent := o.stateByHash[state.parentHash]
+		if parent == nil || parent.baseBlockNumber >= state.baseBlockNumber {
+			break
+		}
+		deltas = append(deltas, state)
+		state = parent
+	}
+	view := cloneEngineStateOverlay(state)
+	view.parentHash = types.Hash{}
+	for i := len(deltas) - 1; i >= 0; i-- {
+		d := deltas[i]
+		view.applyWrites(d.accounts, d.storage, d.codes)
+	}
+	return view
 }
 
 func (o *engineOverlay) receiptsByBlockHash(hash types.Hash) block.Receipts {
@@ -1278,6 +1301,7 @@ func cloneEngineStateOverlay(src *engineStateOverlay) *engineStateOverlay {
 		return nil
 	}
 	dst := &engineStateOverlay{
+		parentHash:         src.parentHash,
 		accounts:           make(map[types.Address][]byte, len(src.accounts)),
 		storage:            make(map[types.Address]map[types.Hash][]byte, len(src.storage)),
 		codes:              cloneOverlayCodeMap(src.codes),
