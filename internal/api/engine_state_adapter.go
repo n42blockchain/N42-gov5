@@ -1213,7 +1213,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	}
 	header.Root = computedRoot
 	blk.WithSeal(header)
-	accounts, storage := ibs.DirtyAccountData()
+	accounts, storage := overlayWrites(ibs)
 	// Keep just this block's writes. The overlay follows parent hashes on
 	// read so an unwound branch still has its unfinalized ancestors.
 	stateOverlay := mergeEngineStateOverlay(nil, blockNum-1, accounts, storage, ibs.CodeHashes())
