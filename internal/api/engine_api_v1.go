@@ -775,7 +775,7 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 		// back, unless that is maxForkchoiceReorgDepth blocks or more.
 		rewind := false
 		if e.stateAdapter != nil {
-			depth, finalized, prunedBelow, ok, err := e.stateAdapter.canonicalAncestor(state.HeadBlockHash)
+			depth, finalized, prunedBelow, ok, err := e.stateAdapter.canonicalAncestor(state.HeadBlockHash, e.stagedHeight(state.HeadBlockHash))
 			if err != nil {
 				return nil, types.Hash{}, nil, err
 			}
@@ -880,6 +880,16 @@ func (e *EngineAPIV1) validateStagedBranch(head types.Hash) (bool, error) {
 	return true, nil
 }
 
+// stagedHeight is the height of a block the overlay holds, nil for any other.
+func (e *EngineAPIV1) stagedHeight(hash types.Hash) *uint64 {
+	header := blockHeader(e.overlay().blockByHash(hash))
+	if header == nil || header.Number == nil {
+		return nil
+	}
+	number := header.Number.Uint64()
+	return &number
+}
+
 func (e *EngineAPIV1) persistForkchoiceHead(headHash types.Hash) error {
 	if e == nil || e.stateAdapter == nil || headHash == (types.Hash{}) {
 		return nil
@@ -901,7 +911,7 @@ func (e *EngineAPIV1) persistForkchoiceHead(headHash types.Hash) error {
 	var reversePath []stagedPayload
 	ancestorHash := currentHash
 	for hash := headHash; hash != currentHash; {
-		_, canonical, err := e.stateAdapter.canonicalBlockNumber(hash)
+		_, canonical, err := e.stateAdapter.canonicalBlockNumber(hash, e.stagedHeight(hash))
 		if err != nil {
 			return err
 		}

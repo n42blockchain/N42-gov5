@@ -591,7 +591,11 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// point: a cumulative side-chain overlay is based at its fork ancestor,
 		// not necessarily at parent block number minus one.
 		if parentHash != (types.Hash{}) {
-			storedParentHash, err := a.resolveCanonicalStoredHash(tx, parentHash)
+			var parentHeight *uint64
+			if blockNum > 0 {
+				parentHeight = new(blockNum - 1)
+			}
+			storedParentHash, err := a.resolveCanonicalStoredHashAt(tx, parentHash, parentHeight)
 			if err != nil {
 				return nil, err
 			}
@@ -1326,14 +1330,14 @@ func rewindEngineValidationState(tx kv.RwTx, blockNum uint64) (bool, error) {
 // persisted canonical chain. Payload hashes can differ from their stored N42
 // header hashes, so the lookup resolves both representations before checking
 // the number-to-hash canonical mapping.
-func (a *EngineStateAdapter) canonicalBlockNumber(engineHash types.Hash) (uint64, bool, error) {
+func (a *EngineStateAdapter) canonicalBlockNumber(engineHash types.Hash, height *uint64) (uint64, bool, error) {
 	tx, err := a.db.BeginRo(context.Background())
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
 
-	storedHash, err := a.resolveCanonicalStoredHash(tx, engineHash)
+	storedHash, err := a.resolveCanonicalStoredHashAt(tx, engineHash, height)
 	if err != nil || storedHash == (types.Hash{}) {
 		return 0, false, err
 	}
@@ -1352,14 +1356,14 @@ func (a *EngineStateAdapter) canonicalBlockNumber(engineHash types.Hash) (uint64
 // current head, how many blocks below it is, whether it is at or below the
 // forkchoice finalized block, and whether it is below the state-prune horizon
 // (its unwind changesets are gone).
-func (a *EngineStateAdapter) canonicalAncestor(engineHash types.Hash) (depth uint64, finalized, prunedBelow, ok bool, err error) {
+func (a *EngineStateAdapter) canonicalAncestor(engineHash types.Hash, height *uint64) (depth uint64, finalized, prunedBelow, ok bool, err error) {
 	tx, err := a.db.BeginRo(context.Background())
 	if err != nil {
 		return 0, false, false, false, err
 	}
 	defer tx.Rollback()
 
-	storedHash, err := a.resolveCanonicalStoredHash(tx, engineHash)
+	storedHash, err := a.resolveCanonicalStoredHashAt(tx, engineHash, height)
 	if err != nil || storedHash == (types.Hash{}) {
 		return 0, false, false, false, err
 	}
@@ -1650,6 +1654,13 @@ func (a *EngineStateAdapter) HeaderByHash(hash types.Hash) *block.Header {
 }
 
 func (a *EngineStateAdapter) resolveCanonicalStoredHash(tx kv.Tx, engineHash types.Hash) (types.Hash, error) {
+	return a.resolveCanonicalStoredHashAt(tx, engineHash, nil)
+}
+
+// resolveCanonicalStoredHashAt is resolveCanonicalStoredHash for a block whose
+// height may be known. The hash commits to the height, so only the canonical
+// block at that height can match; without it the whole chain is searched.
+func (a *EngineStateAdapter) resolveCanonicalStoredHashAt(tx kv.Tx, engineHash types.Hash, height *uint64) (types.Hash, error) {
 	if engineHash == (types.Hash{}) {
 		return types.Hash{}, nil
 	}
@@ -1663,7 +1674,11 @@ func (a *EngineStateAdapter) resolveCanonicalStoredHash(tx kv.Tx, engineHash typ
 			return engineHash, nil
 		}
 	}
-	for number := uint64(0); ; number++ {
+	number := uint64(0)
+	if height != nil {
+		number = *height
+	}
+	for ; height == nil || number == *height; number++ {
 		storedHash, err := rawdb.ReadCanonicalHash(tx, number)
 		if err != nil {
 			return types.Hash{}, err
@@ -1686,6 +1701,7 @@ func (a *EngineStateAdapter) resolveCanonicalStoredHash(tx kv.Tx, engineHash typ
 			return storedHash, nil
 		}
 	}
+	return types.Hash{}, nil
 }
 
 func writeEnginePayloadBlock(tx kv.RwTx, blk *block.Block, receipts block.Receipts, withdrawals []*Withdrawal) (types.Hash, error) {

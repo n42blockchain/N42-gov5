@@ -339,6 +339,52 @@ func TestResolveCanonicalStoredHashRejectsNonCanonicalHeader(t *testing.T) {
 	}))
 }
 
+// With the height given, only the canonical block there is looked at; the
+// answer is the one the search of the whole chain gives.
+func TestResolveCanonicalStoredHashAtKnownHeight(t *testing.T) {
+	modules.N42Init()
+	prevTables := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prevTables })
+
+	db := memdb.NewTestDB(t)
+	adapter := NewEngineStateAdapter(db, nil, nil, nil)
+	headers := make([]*block.Header, 4)
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		for n := range headers {
+			headers[n] = &block.Header{Number: uint256.NewInt(uint64(n)), Difficulty: uint256.NewInt(0)}
+			rawdb.WriteHeader(tx, headers[n])
+			if err := rawdb.WriteCanonicalHash(tx, headers[n].Hash(), uint64(n)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		for n, h := range headers {
+			engineHash := ethCompatibleHeaderHash(h, nil)
+			require.NotEqual(t, h.Hash(), engineHash, "the fixture needs two hash forms")
+			searched, err := adapter.resolveCanonicalStoredHash(tx, engineHash)
+			require.NoError(t, err)
+			require.Equal(t, h.Hash(), searched)
+			for at := range headers {
+				got, err := adapter.resolveCanonicalStoredHashAt(tx, engineHash, new(uint64(at)))
+				require.NoError(t, err)
+				if at == n {
+					require.Equal(t, h.Hash(), got)
+				} else {
+					require.Equal(t, types.Hash{}, got)
+				}
+			}
+		}
+		// A new block above the head isn't on the chain.
+		got, err := adapter.resolveCanonicalStoredHashAt(tx, types.Hash{9}, new(uint64(4)))
+		require.NoError(t, err)
+		require.Equal(t, types.Hash{}, got)
+		return nil
+	}))
+}
+
 func TestHiveEngineGenesisFixtureMatchesCurrentGethRoot(t *testing.T) {
 	modules.N42Init()
 	prevTables := kv.ChaindataTablesCfg
