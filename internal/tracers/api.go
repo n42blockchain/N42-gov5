@@ -23,7 +23,6 @@
 package tracers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,7 +34,6 @@ import (
 	common2 "github.com/n42blockchain/N42/common"
 	types "github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/transaction"
 	common "github.com/n42blockchain/N42/common/types"
 	core "github.com/n42blockchain/N42/internal"
@@ -197,7 +195,7 @@ func (api *API) TraceBlockByHash(ctx context.Context, hash common.Hash, config *
 // and returns them as a JSON object.
 func (api *API) TraceBlock(ctx context.Context, blob hexutil.Bytes, config *TraceConfig) ([]*txTraceResult, error) {
 	block := new(types.Block)
-	if err := rlp.Decode(bytes.NewReader(blob), block); err != nil {
+	if err := block.Unmarshal(blob); err != nil {
 		return nil, fmt.Errorf("could not decode block: %v", err)
 	}
 	return api.traceBlock(ctx, block, config)
