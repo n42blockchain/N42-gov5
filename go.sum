@@ -66,8 +66,8 @@ github.com/anacrolix/missinggo/v2 v2.2.0/go.mod h1:o0jgJoYOyaoYQ4E2ZMISVa9c88BbU
 github.com/anacrolix/missinggo/v2 v2.5.1/go.mod h1:WEjqh2rmKECd0t1VhQkLGTdIWXO6f6NLjp5GlMZ+6FA=
 github.com/anacrolix/missinggo/v2 v2.13.0 h1:GjXb/MlTZuEO+vIk/Lltckh+P4MlHbnqkBdwD6CqWks=
 github.com/anacrolix/missinggo/v2 v2.13.0/go.mod h1:OySvjvTuLZvy1mpf+8OQsoT45r1CPn+TLwbgjDsBIJ8=
-github.com/anacrolix/mmsg v1.2.0 h1:GabXMxkN+ZJQdcAMVGE+on8xBq2BsyG06UiJLsteG3w=
-github.com/anacrolix/mmsg v1.2.0/go.mod h1:B+ItOFN95lYZgOTlinWqxhqkhC+FKG0XENNhpluG4+A=
+github.com/anacrolix/mmsg v1.1.1 h1:4ce/3I5kM7qSF6T5A8MOmDCfac3UqYlk5Bzh5XsWebM=
+github.com/anacrolix/mmsg v1.1.1/go.mod h1:lPCXEN1eDDQtKktdKEzdw+roswx6wWPpeXAl/WpWVDU=
 github.com/anacrolix/multiless v0.5.0 h1:L/mOkMYW2OIOEdTLurvUE4SdTiUqG+kC93Q1M//Iun4=
 github.com/anacrolix/multiless v0.5.0/go.mod h1:ZlIrPeWchipwq3CxFtCKRWvcnDa0PjB/+tT3nWzmPdA=
 github.com/anacrolix/stm v0.2.0/go.mod h1:zoVQRvSiGjGoTmbM0vSLIiaKjWtNPeTvXUSdJQA4hsg=
