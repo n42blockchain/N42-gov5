@@ -7,7 +7,7 @@ BitTorrent, catch up via devp2p, stay live at 12 s/block.
 - Sizes are **composition targets** (post-rescope selectors). The shipped bundle
   is the cold/immutable data only; everything derivable (state from snapshot,
   receipts/changesets/history from witness) is rebuilt locally, not downloaded.
-- Tier file selection lives in `cmd/n42-eth-manifest/manifest/selector.go`
+- Tier file selection lives in `internal/ethel/dist/manifest/selector.go`
   (mobile / minimal / full / archive). Manifests are regenerated from the live
   datadir per release (`n42-eth-manifest` → `n42-eth-snapshot verify`).
 

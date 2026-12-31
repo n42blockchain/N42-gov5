@@ -35,7 +35,7 @@ import (
 
 	"golang.org/x/crypto/blake2b"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 func main() {

@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-snapshot/snapshot"
+	"github.com/n42blockchain/N42/internal/ethel/dist/snapshot"
 )
 
 func main() {

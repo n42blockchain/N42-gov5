@@ -109,7 +109,7 @@ func TestCatchUp_AppliesSingleDelta(t *testing.T) {
 // successive deltas. catch-up iterates 2 times.
 func TestCatchUp_ChainsTwoDeltas(t *testing.T) {
 	stages := []struct {
-		h   uint64
+		h    uint64
 		bump string
 	}{
 		{23000, "v1"},
@@ -289,11 +289,11 @@ func appendDeltaToMirror(t *testing.T, mirror, network, mode string, from, to ui
 	}
 	idxPath := filepath.Join(mirror, network, "releases.json")
 	var idx struct {
-		Network  string                       `json:"network"`
-		Latest   map[string]*publishedRel     `json:"latest"`
-		Releases []*publishedRel              `json:"releases"`
-		Deltas   []*deltaRef                  `json:"deltas"`
-		Updated  string                       `json:"updated_at"`
+		Network  string                   `json:"network"`
+		Latest   map[string]*publishedRel `json:"latest"`
+		Releases []*publishedRel          `json:"releases"`
+		Deltas   []*deltaRef              `json:"deltas"`
+		Updated  string                   `json:"updated_at"`
 	}
 	if data, err := os.ReadFile(idxPath); err == nil {
 		_ = jsonUnmarshal(data, &idx)

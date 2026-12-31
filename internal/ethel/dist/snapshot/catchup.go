@@ -9,15 +9,15 @@ import (
 
 // CatchUpReport summarises a CatchUp run.
 type CatchUpReport struct {
-	Network         string
-	Mode            string
-	StartHeight     uint64
-	FinalHeight     uint64
-	RemoteHeight    uint64
-	Iterations      int
-	UpToDate        bool
-	TotalBytesXfer  int64
-	Errors          []string
+	Network        string
+	Mode           string
+	StartHeight    uint64
+	FinalHeight    uint64
+	RemoteHeight   uint64
+	Iterations     int
+	UpToDate       bool
+	TotalBytesXfer int64
+	Errors         []string
 }
 
 // CatchUp brings a client datadir from its current height to the
@@ -26,13 +26,13 @@ type CatchUpReport struct {
 // stops early if no further delta exists from the current height.
 //
 // Algorithm:
-//   1. Read local manifest_id from datadir
-//   2. Fetch publisher releases.json index
-//   3. Find a delta whose based_on points at our local manifest_id
-//      (i.e. from_height == our local height with matching mid)
-//   4. Apply that delta
-//   5. Repeat until at remote latest, or maxIterations hit, or no
-//      applicable delta found
+//  1. Read local manifest_id from datadir
+//  2. Fetch publisher releases.json index
+//  3. Find a delta whose based_on points at our local manifest_id
+//     (i.e. from_height == our local height with matching mid)
+//  4. Apply that delta
+//  5. Repeat until at remote latest, or maxIterations hit, or no
+//     applicable delta found
 //
 // Returns a report; only errors on hard failures (source unreachable,
 // invalid delta, blake2b mismatch). Reaching maxIterations without

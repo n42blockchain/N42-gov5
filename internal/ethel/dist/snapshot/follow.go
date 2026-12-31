@@ -35,9 +35,9 @@ type FollowReport struct {
 // is hit, or an unrecoverable error occurs.
 //
 // Per cycle:
-//   1. Status to learn current vs remote
-//   2. If behind, run CatchUp to apply any available deltas
-//   3. Sleep PollInterval (interruptible via ctx)
+//  1. Status to learn current vs remote
+//  2. If behind, run CatchUp to apply any available deltas
+//  3. Sleep PollInterval (interruptible via ctx)
 //
 // Errors during one cycle are recorded in LastError but do not
 // terminate the loop — operators want autopilot resilience across

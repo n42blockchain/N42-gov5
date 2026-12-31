@@ -11,8 +11,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
-	"github.com/n42blockchain/N42/cmd/n42-eth-snapshot/snapshot"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/snapshot"
 )
 
 // TestIT4_PublishAndPrune: publish 6 releases + 12 deltas, then
@@ -354,7 +354,7 @@ func listFiles(t *testing.T, root string) []string {
 }
 
 // writeFakeManifestForTest inlines manifest writing (cannot import the
-// internal test helper from cmd/n42-eth-snapshot/snapshot).
+// internal test helper from internal/ethel/dist/snapshot).
 func writeFakeManifestForTest(dir, mode string, height uint64) error {
 	sel, err := manifest.SelectorFor(mode)
 	if err != nil {

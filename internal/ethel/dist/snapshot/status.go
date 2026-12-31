@@ -10,12 +10,12 @@ import (
 // the `n42-eth-snapshot status` subcommand to tell the operator
 // whether catch-up work is needed.
 type StatusReport struct {
-	Network       string
-	Mode          string
-	LocalHeight   uint64
-	RemoteHeight  uint64
-	BehindBlocks  uint64
-	UpToDate      bool
+	Network      string
+	Mode         string
+	LocalHeight  uint64
+	RemoteHeight uint64
+	BehindBlocks uint64
+	UpToDate     bool
 
 	// LocalManifestID and RemoteManifestID help diagnose mismatches.
 	// A non-empty LocalManifestID that doesn't match the publisher's
@@ -33,10 +33,10 @@ type StatusReport struct {
 // cmd/n42-eth-publish). We re-declare here as a local struct to
 // avoid an import cycle (snapshot is the lower-level package).
 type remoteIndex struct {
-	Network  string                            `json:"network"`
-	Updated  string                            `json:"updated_at"`
-	Latest   map[string]*remoteReleaseRef      `json:"latest"`
-	Releases []*remoteReleaseRef               `json:"releases"`
+	Network  string                       `json:"network"`
+	Updated  string                       `json:"updated_at"`
+	Latest   map[string]*remoteReleaseRef `json:"latest"`
+	Releases []*remoteReleaseRef          `json:"releases"`
 }
 
 type remoteReleaseRef struct {

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 func TestAutoPieceLength_Bounds(t *testing.T) {

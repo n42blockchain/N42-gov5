@@ -9,21 +9,21 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 // DeltaManifest is the schema for delta-manifest-<mode>.json
 // produced by cmd/n42-eth-delta-build. The fields mirror the
 // publisher's encoder exactly (Phase H.1).
 type DeltaManifest struct {
-	Network            string                `json:"network"`
-	FromHeight         uint64                `json:"from_height"`
-	ToHeight           uint64                `json:"to_height"`
-	Mode               string                `json:"mode"`
-	BasedOnManifestID  string                `json:"based_on_manifest_id"`
-	CreatedAt          string                `json:"created_at"`
-	ManifestID         string                `json:"manifest_id"`
-	Files              []*manifest.FileEntry `json:"files"`
+	Network           string                `json:"network"`
+	FromHeight        uint64                `json:"from_height"`
+	ToHeight          uint64                `json:"to_height"`
+	Mode              string                `json:"mode"`
+	BasedOnManifestID string                `json:"based_on_manifest_id"`
+	CreatedAt         string                `json:"created_at"`
+	ManifestID        string                `json:"manifest_id"`
+	Files             []*manifest.FileEntry `json:"files"`
 }
 
 // DeltaPlan describes what a `delta apply` would do without
@@ -140,12 +140,12 @@ func ApplyDelta(source, datadir, mode string, parallel int) (*DeltaApplyReport, 
 	type job struct{ entry *manifest.FileEntry }
 	jobs := make(chan job, parallel*2)
 	var (
-		wg     sync.WaitGroup
-		mu     sync.Mutex
-		bytes  int64
-		errs   []string
-		failed int
-		done   int
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		bytes   int64
+		errs    []string
+		failed  int
+		done    int
 		skipped int
 	)
 	for w := 0; w < parallel; w++ {

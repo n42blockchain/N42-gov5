@@ -27,8 +27,8 @@ import (
 
 	"github.com/anacrolix/torrent/metainfo"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
 	"github.com/n42blockchain/N42/cmd/n42-eth-torrent/torrentbuild"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 func main() {

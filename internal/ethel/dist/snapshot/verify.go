@@ -10,14 +10,14 @@ import (
 
 // VerifyReport is the outcome of a Verify call.
 type VerifyReport struct {
-	ManifestPath  string
-	Mode          string
-	Height        uint64
-	FilesChecked  int
-	Mismatches    []string // path + reason
-	MissingFiles  []string // path
-	WrongSize     []string // path + sizes
-	OK            bool
+	ManifestPath string
+	Mode         string
+	Height       uint64
+	FilesChecked int
+	Mismatches   []string // path + reason
+	MissingFiles []string // path
+	WrongSize    []string // path + sizes
+	OK           bool
 }
 
 // Verify walks the manifest's files, re-hashes each, and reports

@@ -1,7 +1,7 @@
 package snapshot
 
 import (
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 // DetectResult describes what mode a datadir currently contains.

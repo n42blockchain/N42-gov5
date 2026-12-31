@@ -33,7 +33,7 @@ n42-eth-publish — manages publication root
 
 ## Unit tests (per package)
 
-### `cmd/n42-eth-manifest/manifest` — 7 tests
+### `internal/ethel/dist/manifest` — 7 tests
 
 | Test | What it asserts |
 |---|---|
@@ -45,7 +45,7 @@ n42-eth-publish — manages publication root
 | `TestMissingSections_ReportsGaps` | gaps in datadir are reported per-section |
 | `TestSelector_HandlesSegmentedSnapshot` (H.3a) | glob `accounts.*.idx` matches per-segment files |
 
-### `cmd/n42-eth-snapshot/snapshot` — 7 tests
+### `internal/ethel/dist/snapshot` — 7 tests
 
 | Test | What it asserts |
 |---|---|
@@ -206,7 +206,7 @@ pattern applies.
 
 ## E2E test execution
 
-The integration tests live in `cmd/n42-eth-snapshot/snapshot/e2e_test.go`
+The integration tests live in `internal/ethel/dist/snapshot/e2e_test.go`
 (this PR) and `cmd/n42-eth-publish/e2e_test.go` (this PR). They
 build mini archives in t.TempDir, run the library entry points,
 and assert on outputs.

@@ -10,7 +10,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 // writeFakeManifest invokes the same file selection + hashing logic

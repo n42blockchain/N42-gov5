@@ -9,21 +9,21 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/n42blockchain/N42/cmd/n42-eth-manifest/manifest"
+	"github.com/n42blockchain/N42/internal/ethel/dist/manifest"
 )
 
 // FetchReport summarises what fetch/upgrade did.
 type FetchReport struct {
-	Mode          string
-	TotalFiles    int
-	AlreadyOK     int
-	Downloaded    int
-	Failed        int
-	BytesXfer     int64
-	BytesSkipped  int64
-	Errors        []string
-	DryRun        bool
-	OK            bool
+	Mode         string
+	TotalFiles   int
+	AlreadyOK    int
+	Downloaded   int
+	Failed       int
+	BytesXfer    int64
+	BytesSkipped int64
+	Errors       []string
+	DryRun       bool
+	OK           bool
 }
 
 // Fetch copies every file in the target manifest from `source` into
@@ -238,10 +238,10 @@ func Upgrade(source, datadir, to string, includeSenders bool, parallel int) (*Fe
 
 // DowngradeReport — files removed (or to-be-removed in dry-run mode).
 type DowngradeReport struct {
-	Mode        string
-	Removed     []string
-	BytesFreed  int64
-	DryRun      bool
+	Mode       string
+	Removed    []string
+	BytesFreed int64
+	DryRun     bool
 }
 
 // Downgrade walks the datadir for files that the target mode's
