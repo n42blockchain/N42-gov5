@@ -242,7 +242,7 @@ func main() {
 					&cli.BoolFlag{Name: "evm-from-fallback", Usage: "After any EVM fallback, run EVM for every remaining block instead of trusting downstream freezer changesets"},
 					&cli.BoolFlag{Name: "persist-trie", Usage: "After reaching end block, populate HashedAccounts/HashedStorage/TrieOfAccounts/TrieOfStorage so subsequent per-block verify (verify-incremental) runs in O(dirty)"},
 					&cli.Uint64Flag{Name: "dirty-space-gb", Usage: "MDBX dirty-page pool size in GB. Default 2. Raise to 32+ for --persist-trie at 10M+ blocks; BootstrapHPH writes 100B+ rows in a single tx and the 2GB default overflows with MDBX_MAP_FULL", Value: 2},
-					&cli.StringFlag{Name: "wipes-sidecar", Usage: "Optional freezer dir containing a wipes.cdat sidecar produced by storcs-extract-wipes. Required when rebuilding from witness-replay output, which lacks SELFDESTRUCT pre-wipe entries. Auto-detects <leaves>/wipes.cidx if not specified."},
+					&cli.StringFlag{Name: "wipes-sidecar", Usage: "Optional freezer dir containing a wipes.cdat sidecar produced by acctcs-extract-wipes. Required when rebuilding from witness-replay output, which lacks SELFDESTRUCT pre-wipe entries. Auto-detects <leaves>/wipes.cidx if not specified."},
 				&cli.BoolFlag{Name: "skip-final-verify", Usage: "Skip the post-rebuild HPH state-root verify (~5h on 25M state). Trust shifts to upstream bundle hash (see minimal-client design — server runs verify once when producing bundle; multiple servers reproducing the same blake2b are the trustless anchor)."},
 					// --track-addr is defined at the app level (execFlags); see run()
 					// for the SetTrackedAddr wiring. urfave/cli treats app-level flags
@@ -1813,6 +1813,8 @@ func runRebuildState(c *cli.Context) error {
 		if _, statErr := os.Stat(filepath.Join(leavesDir, freezer.TableWipes+".cidx")); statErr == nil {
 			wipesSidecar = leavesDir
 			log.Info("Wipes sidecar auto-detected", "dir", wipesSidecar)
+		} else {
+			log.Warn("No wipes list: with changesets made by witness-replay the state will be wrong after the first destroyed contract; make the list with acctcs-extract-wipes", "leaves", leavesDir)
 		}
 	}
 
