@@ -32,6 +32,7 @@ type Config struct {
 	// service.go, so a field added on one side only breaks `go build ./...`
 	// for everyone not passing -tags n42el.
 	FreezerDir              string
+	NAT                     string
 	EnodeFile               string
 	InvalidAncestorObserver func(rejectedHead, latestValidHash types.Hash)
 }
