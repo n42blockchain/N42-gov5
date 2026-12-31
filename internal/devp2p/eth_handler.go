@@ -748,7 +748,7 @@ func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <
 					delete(known, hash)
 				}
 			}
-			var packet eth69.NewPooledTransactionHashesPacket
+			var others, blob eth69.NewPooledTransactionHashesPacket
 			for _, tx := range txs {
 				if tx == nil {
 					continue
@@ -760,9 +760,12 @@ func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <
 				// Blob transactions are announced one at a time: that keeps the
 				// arrival granularity expected by peers that react to each txpool
 				// insertion before issuing a pooled-tx request. All others share
-				// one announcement.
-				blob := tx.Type() == transaction.BlobTxType
-				if blob && len(packet.Hashes) > 0 {
+				// one announcement, and neither kind waits for the other.
+				packet, most := &others, maxTxAnnouncePacket
+				if tx.Type() == transaction.BlobTxType {
+					packet, most = &blob, 1
+				}
+				if len(packet.Hashes) == most {
 					continue
 				}
 				encoded, err := transaction.EncodeEthereumPooledTransaction(tx)
@@ -773,15 +776,14 @@ func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <
 				packet.Types = append(packet.Types, tx.Type())
 				packet.Sizes = append(packet.Sizes, uint32(len(encoded)))
 				packet.Hashes = append(packet.Hashes, hash)
-				if blob || len(packet.Hashes) == maxTxAnnouncePacket {
-					break
+			}
+			for _, packet := range []*eth69.NewPooledTransactionHashesPacket{&others, &blob} {
+				if len(packet.Hashes) == 0 {
+					continue
 				}
-			}
-			if len(packet.Hashes) == 0 {
-				continue
-			}
-			if err := gethp2p.Send(rw, 8, &packet); err != nil {
-				return
+				if err := gethp2p.Send(rw, 8, packet); err != nil {
+					return
+				}
 			}
 		}
 	}

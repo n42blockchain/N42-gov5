@@ -234,6 +234,53 @@ func TestAnnouncePooledTransactionsSendsNewHashes(t *testing.T) {
 	}
 }
 
+func pooledTestBlobTx() *transaction.Transaction {
+	return transaction.NewTx(&transaction.BlobTx{
+		ChainID: uint256.NewInt(1), GasTipCap: new(uint256.Int), GasFeeCap: new(uint256.Int),
+		Value: new(uint256.Int), BlobFeeCap: new(uint256.Int), V: new(uint256.Int), R: new(uint256.Int), S: new(uint256.Int),
+	})
+}
+
+// busyPoolStub has a new transaction in front of a blob transaction each time.
+type busyPoolStub struct {
+	pooledTxPoolStub
+	blob  *transaction.Transaction
+	nonce uint64
+}
+
+func (s *busyPoolStub) GetTransaction() ([]*transaction.Transaction, error) {
+	s.nonce++
+	return []*transaction.Transaction{transaction.NewTx(&transaction.LegacyTx{
+		Nonce: s.nonce, GasPrice: new(uint256.Int), Value: new(uint256.Int), V: new(uint256.Int), R: new(uint256.Int), S: new(uint256.Int),
+	}), s.blob}, nil
+}
+
+// TestAnnounceBlobUnderSteadyLoad checks that a blob transaction is announced
+// although every round has a new other transaction in front of it.
+func TestAnnounceBlobUnderSteadyLoad(t *testing.T) {
+	pool := &busyPoolStub{blob: pooledTestBlobTx()}
+	rw1, rw2 := gethp2p.MsgPipe()
+	defer rw1.Close()
+	defer rw2.Close()
+	done := make(chan struct{})
+	go (&EthHandler{txpool: pool}).announcePooledTransactions(rw1, done)
+	defer close(done)
+	for range 10 {
+		msg, err := rw2.ReadMsg()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var packet eth69.NewPooledTransactionHashesPacket
+		if err := msg.Decode(&packet); err != nil {
+			t.Fatal(err)
+		}
+		if len(packet.Hashes) == 1 && packet.Hashes[0] == pool.blob.Hash() {
+			return
+		}
+	}
+	t.Fatal("the blob transaction was not announced in ten packets")
+}
+
 // TestAnnouncePooledTransactionsBatches checks that a full pool is announced in
 // one packet, and that a blob transaction keeps an announcement of its own.
 func TestAnnouncePooledTransactionsBatches(t *testing.T) {
@@ -241,10 +288,7 @@ func TestAnnouncePooledTransactionsBatches(t *testing.T) {
 	for i := range 2000 {
 		pool.pending = append(pool.pending, pooledTestSignedTx(t, uint64(i)))
 	}
-	blob := transaction.NewTx(&transaction.BlobTx{
-		ChainID: uint256.NewInt(1), GasTipCap: new(uint256.Int), GasFeeCap: new(uint256.Int),
-		Value: new(uint256.Int), BlobFeeCap: new(uint256.Int), V: new(uint256.Int), R: new(uint256.Int), S: new(uint256.Int),
-	})
+	blob := pooledTestBlobTx()
 	pool.pending = append(pool.pending, blob)
 	pool.pending[0], pool.pending[2000] = pool.pending[2000], pool.pending[0]
 
@@ -255,7 +299,7 @@ func TestAnnouncePooledTransactionsBatches(t *testing.T) {
 	go (&EthHandler{txpool: pool}).announcePooledTransactions(rw1, done)
 	defer close(done)
 
-	for _, want := range []int{1, 2000} {
+	for _, want := range []int{2000, 1} {
 		msg, err := rw2.ReadMsg()
 		if err != nil {
 			t.Fatal(err)
