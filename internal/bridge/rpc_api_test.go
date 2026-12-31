@@ -1,7 +1,7 @@
-package api
+package bridge
 
-// bridgeApiT_test.go covers BridgeAPI's remaining branches in bridge_api.go:
-// Status/RouteInfo against a real bridge.ZKRouter (not just the "no router
+// bridgeApiT_test.go covers BridgeAPI's remaining branches in rpc_api.go:
+// Status/RouteInfo against a real ZKRouter (not just the "no router
 // configured" guard already covered elsewhere), plus bridgeStatusName's full
 // switch.
 
@@ -13,10 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/internal/bridge"
 )
 
-// bridgeApiTFakeDispatcher is a minimal in-process bridge.HyperlaneDispatcher
+// bridgeApiTFakeDispatcher is a minimal in-process HyperlaneDispatcher
 // so ZKRouter.Send succeeds on a Hyperlane-routed destination without any
 // real Hyperlane Mailbox wiring.
 type bridgeApiTFakeDispatcher struct{}
@@ -30,7 +29,7 @@ func (bridgeApiTFakeDispatcher) QuoteDispatch(ctx context.Context, destDomain ui
 }
 
 func TestBridgeAPIStatusAndRouteInfoWithRealRouter(t *testing.T) {
-	router := bridge.NewZKRouter(nil, bridgeApiTFakeDispatcher{}, nil, nil, nil)
+	router := NewZKRouter(nil, bridgeApiTFakeDispatcher{}, nil, nil, nil)
 	defer router.Close()
 
 	api := NewBridgeAPI(router)
@@ -39,7 +38,7 @@ func TestBridgeAPIStatusAndRouteInfoWithRealRouter(t *testing.T) {
 	require.Equal(t, "bridge", api.APIs()[0].Namespace)
 
 	recipient := types.HexToAddress("0x5000000000000000000000000000000000000005")
-	txHash, err := api.Send(context.Background(), bridge.DomainArbitrum, recipient, uint256.NewInt(7))
+	txHash, err := api.Send(context.Background(), DomainArbitrum, recipient, uint256.NewInt(7))
 	require.NoError(t, err)
 	require.NotEqual(t, types.Hash{}, txHash)
 
@@ -47,11 +46,11 @@ func TestBridgeAPIStatusAndRouteInfoWithRealRouter(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, status)
 	require.Equal(t, "pending", status.Status)
-	require.Equal(t, uint8(bridge.StatusPending), status.Code)
+	require.Equal(t, uint8(StatusPending), status.Code)
 
 	// RouteInfo against the default route table (Arbitrum is pre-seeded as
 	// a Hyperlane route by defaultRouteTable).
-	info, err := api.RouteInfo(context.Background(), bridge.DomainArbitrum)
+	info, err := api.RouteInfo(context.Background(), DomainArbitrum)
 	require.NoError(t, err)
 	require.NotNil(t, info)
 	require.Equal(t, "Hyperlane", info.RouteType)
@@ -61,7 +60,7 @@ func TestBridgeAPIStatusAndRouteInfoWithRealRouter(t *testing.T) {
 	_, err = api.RouteInfo(context.Background(), 0xFFFFFFFE)
 	require.Error(t, err)
 
-	_, err = api.LatestVerifiedBlock(context.Background(), bridge.DomainArbitrum)
+	_, err = api.LatestVerifiedBlock(context.Background(), DomainArbitrum)
 	// Either succeeds (0, nil light client state) or fails cleanly; either
 	// way the router != nil branch is exercised.
 	_ = err
@@ -90,14 +89,14 @@ func TestBridgeAPISendAndStatusGuardsWithNilRouter(t *testing.T) {
 }
 
 func TestBridgeStatusNameCoversAllStatuses(t *testing.T) {
-	cases := map[bridge.BridgeStatus]string{
-		bridge.StatusPending:   "pending",
-		bridge.StatusProving:   "proving",
-		bridge.StatusSubmitted: "submitted",
-		bridge.StatusVerified:  "verified",
-		bridge.StatusCompleted: "completed",
-		bridge.StatusFailed:    "failed",
-		bridge.BridgeStatus(99): "unknown",
+	cases := map[BridgeStatus]string{
+		StatusPending:    "pending",
+		StatusProving:    "proving",
+		StatusSubmitted:  "submitted",
+		StatusVerified:   "verified",
+		StatusCompleted:  "completed",
+		StatusFailed:     "failed",
+		BridgeStatus(99): "unknown",
 	}
 	for status, want := range cases {
 		require.Equal(t, want, bridgeStatusName(status))

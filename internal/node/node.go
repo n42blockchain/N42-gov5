@@ -3363,7 +3363,7 @@ func (n *Node) startBridgeRuntime() {
 	n.bridgeRouter = bridge.NewZKRouter(
 		n.bridgePublisher, hyperlane, ethLC, stateProver, nil)
 
-	bridgeAPI := api.NewBridgeAPI(n.bridgeRouter)
+	bridgeAPI := bridge.NewBridgeAPI(n.bridgeRouter)
 	n.rpcAPIs = append(n.rpcAPIs, bridgeAPI.APIs()...)
 
 	log.Info("Cross-chain bridge enabled",

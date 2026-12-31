@@ -18,6 +18,7 @@ import (
 	"github.com/n42blockchain/N42/internal/ai/coord"
 	"github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/internal/api/filters"
+	"github.com/n42blockchain/N42/internal/bridge"
 	"github.com/n42blockchain/N42/internal/consensus/apoa"
 	"github.com/n42blockchain/N42/internal/consensus/apos"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
@@ -50,7 +51,7 @@ var rpcServices = []any{
 	(*api.MinerAPI)(nil), (*api.RPCAPI)(nil), (*api.BundlerAPI)(nil), (*api.MevAPI)(nil),
 	(*api.SnapshotAPI)(nil), (*api.WitnessAPI)(nil), (*api.HotStuffReconfigAPI)(nil),
 	(*api.EngineAPIV1)(nil), (*api.EngineAPIBlob)(nil), (*api.EngineAPIv4)(nil),
-	(*api.OtterscanAPI)(nil), (*api.ZKProofAPI)(nil), (*api.BridgeAPI)(nil),
+	(*api.OtterscanAPI)(nil), (*api.ZKProofAPI)(nil), (*bridge.BridgeAPI)(nil),
 	(*filters.FilterAPI)(nil), (*tracers.API)(nil), (*tracers.TraceAPI)(nil),
 	(*debug.HandlerT)(nil), (*apos.API)(nil), (*apoa.API)(nil), (*hotstuff.API)(nil),
 	(*gateway.API)(nil), (*coprocessor.API)(nil), (*mobileverify.API)(nil),

@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 
-package api
+package bridge
 
 import (
 	"context"
@@ -10,7 +10,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/internal/bridge"
 )
 
 func TestBridgeAPI_NilRouterGuards(t *testing.T) {
@@ -59,14 +58,14 @@ func TestBridgeAPI_RouteInfoUnsupportedRouter(t *testing.T) {
 }
 
 func TestBridgeStatusName(t *testing.T) {
-	cases := map[bridge.BridgeStatus]string{
-		bridge.StatusPending:    "pending",
-		bridge.StatusProving:    "proving",
-		bridge.StatusSubmitted:  "submitted",
-		bridge.StatusVerified:   "verified",
-		bridge.StatusCompleted:  "completed",
-		bridge.StatusFailed:     "failed",
-		bridge.BridgeStatus(99): "unknown",
+	cases := map[BridgeStatus]string{
+		StatusPending:    "pending",
+		StatusProving:    "proving",
+		StatusSubmitted:  "submitted",
+		StatusVerified:   "verified",
+		StatusCompleted:  "completed",
+		StatusFailed:     "failed",
+		BridgeStatus(99): "unknown",
 	}
 	for status, want := range cases {
 		if got := bridgeStatusName(status); got != want {
@@ -75,7 +74,7 @@ func TestBridgeStatusName(t *testing.T) {
 	}
 }
 
-// inertBridgeRouter is a minimal bridge.Router that never succeeds; used to
+// inertBridgeRouter is a minimal Router that never succeeds; used to
 // reach the "router configured but request invalid" branches without
 // depending on a real bridge implementation.
 type inertBridgeRouter struct{}
@@ -83,10 +82,10 @@ type inertBridgeRouter struct{}
 func (inertBridgeRouter) Send(destChain uint32, recipient types.Address, amount *uint256.Int) (types.Hash, error) {
 	return types.Hash{}, nil
 }
-func (inertBridgeRouter) Status(txHash types.Hash) (bridge.BridgeStatus, error) {
-	return bridge.StatusPending, nil
+func (inertBridgeRouter) Status(txHash types.Hash) (BridgeStatus, error) {
+	return StatusPending, nil
 }
 func (inertBridgeRouter) LatestVerifiedBlock(destChain uint32) (uint64, error)    { return 0, nil }
 func (inertBridgeRouter) VerifyIncoming(proof []byte, stateRoot types.Hash) error { return nil }
 
-var _ bridge.Router = inertBridgeRouter{}
+var _ Router = inertBridgeRouter{}

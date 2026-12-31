@@ -2,12 +2,12 @@
 // This file is part of the N42 library.
 //
 // BridgeAPI exposes JSON-RPC methods for cross-chain bridge operations.
-// Wraps the bridge.Router to surface transfer status queries and returns
+// Wraps the Router to surface transfer status queries and returns
 // a structured BridgeStatusResult (status string + numeric code) suitable
 // for light clients tracking pending deposits and withdrawals between
 // N42 and external chains.
 
-package api
+package bridge
 
 import (
 	"context"
@@ -16,17 +16,16 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/internal/bridge"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
 
 // BridgeAPI provides JSON-RPC methods for cross-chain bridge operations.
 type BridgeAPI struct {
-	router bridge.Router
+	router Router
 }
 
 // NewBridgeAPI creates a new BridgeAPI.
-func NewBridgeAPI(router bridge.Router) *BridgeAPI {
+func NewBridgeAPI(router Router) *BridgeAPI {
 	return &BridgeAPI{router: router}
 }
 
@@ -83,7 +82,7 @@ func (b *BridgeAPI) RouteInfo(ctx context.Context, destChain uint32) (*RouteInfo
 	if b.router == nil {
 		return nil, fmt.Errorf("bridge not configured")
 	}
-	zkRouter, ok := b.router.(*bridge.ZKRouter)
+	zkRouter, ok := b.router.(*ZKRouter)
 	if !ok {
 		return nil, fmt.Errorf("router does not support route info")
 	}
@@ -92,7 +91,7 @@ func (b *BridgeAPI) RouteInfo(ctx context.Context, destChain uint32) (*RouteInfo
 		return nil, fmt.Errorf("no route for chain %d", destChain)
 	}
 	routeType := "ZK"
-	if route.RouteType == bridge.RouteHyperlane {
+	if route.RouteType == RouteHyperlane {
 		routeType = "Hyperlane"
 	}
 	return &RouteInfoResult{
@@ -112,19 +111,19 @@ func (b *BridgeAPI) APIs() []jsonrpc.API {
 	}
 }
 
-func bridgeStatusName(s bridge.BridgeStatus) string {
+func bridgeStatusName(s BridgeStatus) string {
 	switch s {
-	case bridge.StatusPending:
+	case StatusPending:
 		return "pending"
-	case bridge.StatusProving:
+	case StatusProving:
 		return "proving"
-	case bridge.StatusSubmitted:
+	case StatusSubmitted:
 		return "submitted"
-	case bridge.StatusVerified:
+	case StatusVerified:
 		return "verified"
-	case bridge.StatusCompleted:
+	case StatusCompleted:
 		return "completed"
-	case bridge.StatusFailed:
+	case StatusFailed:
 		return "failed"
 	default:
 		return "unknown"

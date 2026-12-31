@@ -67,7 +67,7 @@ func init() {
 		"api.HotStuffReconfigAPI.PendingReconfigChanges{}",
 		"coprocessor.API.GetTaskStatus{}", "coprocessor.API.Status{}", "mobileverify.API.Status{}")
 	group("APIs() returns the jsonrpc.API registration entries, not a wire result",
-		"api.WitnessAPI.APIs[].Service", "api.ZKProofAPI.APIs[].Service", "api.BridgeAPI.APIs[].Service")
+		"api.WitnessAPI.APIs[].Service", "api.ZKProofAPI.APIs[].Service", "bridge.BridgeAPI.APIs[].Service")
 	group("chain config alloc map: encoded by Genesis.MarshalJSON, a hexEncoded type",
 		"conf.Genesis.Config[].Bor[].BlockAlloc{}")
 }
@@ -98,7 +98,6 @@ func checkInterfaceResults(t *testing.T, found []string) {
 // rpcServices and the count updated here.
 var registrationSites = map[string]int{
 	"internal/api/api.go":                    10,
-	"internal/api/bridge_api.go":             1,
 	"internal/api/engine_api_v1.go":          3,
 	"internal/api/otterscan_api.go":          1,
 	"internal/api/router.go":                 14,
@@ -109,6 +108,7 @@ var registrationSites = map[string]int{
 	"internal/consensus/hotstuff/adapter.go": 1,
 	"internal/debug/api.go":                  1,
 	"internal/node/ddn.go":                   1,
+	"internal/bridge/rpc_api.go":             1,
 	"internal/node/node.go":                  8,
 	"internal/tracers/api.go":                2,
 }
