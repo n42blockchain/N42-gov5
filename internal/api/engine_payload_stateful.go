@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/layered"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 
@@ -918,7 +919,20 @@ func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateO
 	}
 	ibs := state.New(stateReader)
 	ibs.BeginWriteCodes()
-	ethel.SetupStateRootComputer(tx, ibs)
+	trc := ethel.SetupStateRootComputer(tx, ibs)
+	if !rewound && overlayState == nil {
+		parentHash, err := rawdb.ReadCanonicalHash(tx, parentNumber)
+		if err != nil {
+			return err
+		}
+		if parent := rawdb.ReadHeader(tx, parentHash, parentNumber); parent != nil {
+			complete, err := ethel.TrieTablesAt(tx, parent.Root)
+			if err != nil {
+				return fmt.Errorf("read the state of the trie tables: %w", err)
+			}
+			trc.SetIncremental(complete)
+		}
+	}
 	if err := ethel.InitHashState(tx); err != nil {
 		return err
 	}

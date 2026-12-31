@@ -721,6 +721,18 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			trc.SetWriteOnly(true)
 		}
 	}
+	// The plain state keeps the trie tables too, unless there is no local trie.
+	// On top of the state they are complete for, only changed paths are hashed;
+	// in every other case they are built anew.
+	plainTrie := !a.hashedCanonical && !a.staged && a.snapshotCold == nil
+	incremental := false
+	if parent := a.HeaderByHash(header.ParentHash); plainTrie && parent != nil && parentState == nil && !validationStateRebased {
+		if incremental, err = ethel.TrieTablesAt(tx, parent.Root); err != nil {
+			return nil, fmt.Errorf("read the state of the trie tables: %w", err)
+		}
+		trc.SetIncremental(incremental)
+		trc.SetExactTables(true)
+	}
 	// InitHashState populates HashedAccounts/HashedStorage from PlainState
 	// for the FlatDBTrieLoader-based CalcStateRoot path. HPH itself uses
 	// CommitmentBranches (see lib/commitment/persistent_context.go) and
@@ -1140,7 +1152,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			"dCommit", dCommit.Round(time.Millisecond), "dCS", dCS.Round(time.Millisecond))
 	}
 
-	var computedRoot types.Hash
+	var computedRoot, tableRoot types.Hash // tableRoot: what the trie tables give
 	if a.staged {
 		// Staged catch-up: root not computed per block (writeOnly). Trust the wire
 		// header.Root; commitment.MerkleStageIncremental verifies the whole sub-batch.
@@ -1160,12 +1172,29 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// the per-block CommitBlock finishes (observed 10+ min per block
 		// on 2026-05-24). HPH is correct as long as its commitment
 		// state is warm from prior catchup activity.
-		computedRoot = header.Root
-	} else {
-		var verifyErr error
-		computedRoot, verifyErr = ethel.VerifyStateRoot(tx)
+		computedRoot, tableRoot = header.Root, header.Root
+	} else if computedRoot, tableRoot = header.Root, header.Root; expected != nil && computedRoot != expected.stateRoot {
+		// Before the payload is refused, the whole state is asked once: a wrong
+		// row in the trie tables must not reject a valid block.
+		full, verifyErr := ethel.VerifyStateRoot(tx)
 		if verifyErr != nil {
 			return nil, fmt.Errorf("verify state root: %w", verifyErr)
+		}
+		if full == expected.stateRoot {
+			if tableRoot, verifyErr = ethel.RebuildTrieTables(tx); verifyErr != nil {
+				return nil, fmt.Errorf("rebuild the trie tables: %w", verifyErr)
+			}
+			log.Error("The trie tables gave a wrong state root for a valid block and were written anew",
+				"block", blockNum, "computed", computedRoot, "root", full, "incremental", incremental, "rebuilt", tableRoot)
+		}
+		computedRoot = full
+	}
+	if persist {
+		if !plainTrie {
+			tableRoot = types.Hash{} // another way of import: nothing is known
+		}
+		if err := ethel.MarkTrieTables(tx, tableRoot); err != nil {
+			return nil, fmt.Errorf("record the state of the trie tables: %w", err)
 		}
 	}
 	if expected != nil && computedRoot != expected.stateRoot {
@@ -1489,6 +1518,9 @@ func (a *EngineStateAdapter) reorgCanonicalTo(engineHash types.Hash) error {
 	}
 	if err := ethel.RebuildHashedState(tx); err != nil {
 		return fmt.Errorf("rebuild hashed state after reorg: %w", err)
+	}
+	if err := ethel.MarkTrieTables(tx, types.Hash{}); err != nil {
+		return fmt.Errorf("record the state of the trie tables: %w", err)
 	}
 	rawdb.WriteHeadBlockHash(tx, storedHash)
 	if err := rawdb.WriteHeadHeaderHash(tx, storedHash); err != nil {

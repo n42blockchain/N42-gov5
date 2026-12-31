@@ -61,6 +61,37 @@ func SetupStateRootComputer(tx kv.RwTx, ibs *state.IntraBlockState) *commitment.
 	return trc
 }
 
+// trieTablesKey holds the state root that TrieOfAccounts and TrieOfStorage are
+// complete for. It is written in the transaction that writes them.
+var trieTablesKey = []byte("ethel-trie-tables-root")
+
+// MarkTrieTables records that the trie tables are complete for root; the zero
+// root records that nothing is known about them.
+func MarkTrieTables(tx kv.RwTx, root types.Hash) error {
+	if root == (types.Hash{}) {
+		return tx.Delete(kv.DatabaseInfo, trieTablesKey)
+	}
+	return tx.Put(kv.DatabaseInfo, trieTablesKey, root[:])
+}
+
+// TrieTablesAt reports whether the trie tables are known to be complete for
+// root, the condition for an incremental root on top of it.
+func TrieTablesAt(tx kv.Tx, root types.Hash) (bool, error) {
+	v, err := tx.GetOne(kv.DatabaseInfo, trieTablesKey)
+	return err == nil && bytes.Equal(v, root[:]), err
+}
+
+// RebuildTrieTables writes the hashed state and the trie tables anew from the
+// plain state and returns the root they give.
+func RebuildTrieTables(tx kv.RwTx) (types.Hash, error) {
+	if err := RebuildHashedState(tx); err != nil {
+		return types.Hash{}, err
+	}
+	trc := commitment.NewTrieRootComputer()
+	trc.SetRwTx(tx)
+	return trc.ComputeRoot(nil, nil)
+}
+
 // CalcStateRoot runs CalcTrieRoot on already-populated HashedAccounts/Storage.
 // Assumes HashedAccounts/Storage are up-to-date (via HashOnlyComputer or InitHashState).
 func CalcStateRoot(tx kv.RwTx) (types.Hash, error) {
