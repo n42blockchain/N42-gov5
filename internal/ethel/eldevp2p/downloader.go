@@ -2223,6 +2223,19 @@ func (d *Downloader) commitBatch(tx kv.RwTx, head uint64) error {
 	if err := tx.Put(progressTable, progressKey, v[:]); err != nil {
 		return err
 	}
+	// The head block follows the state: "latest" and the Engine API read it,
+	// and `n42 init` leaves it at genesis. A block without a stored header (the
+	// seed of a snapshot) can't be served and isn't written.
+	hash, err := rawdb.ReadCanonicalHash(tx, head)
+	if err != nil {
+		return err
+	}
+	if hash != (types.Hash{}) && rawdb.ReadHeader(tx, hash, head) != nil {
+		rawdb.WriteHeadBlockHash(tx, hash)
+		if err := rawdb.WriteHeadHeaderHash(tx, hash); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
