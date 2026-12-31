@@ -226,7 +226,7 @@ type Service struct {
 	fetches       bodyFetches // body_fetch.go
 	hashAnswers   hashAnswers // hash_answers.go
 	pushReads     pushReads
-	hashSends     pushReads // answers by hash on other chains
+	hashSends     pushReads    // answers by hash on other chains
 	gaveWay       gaveWay      // gave_way.go
 	passedBlocks  passedBlocks // passed_blocks.go
 	bodies        bodyAccount  // body_account.go
@@ -249,12 +249,12 @@ type Service struct {
 	fetchAligning sync.Map
 	// storedWalks holds the walks back from stored blocks that run or wait
 	// (walkKey); storedWalk lets one run at a time.
-	storedWalks sync.Map
-	storedWalk  sync.Mutex
-	seenBlockLock  sync.RWMutex
-	badBlockLock   sync.RWMutex
-	badBlockCache  *lru.Cache[types.Hash, bool]
-	refusedAgain   atomic.Uint64 // the chain's RefusedBlocksAgain at the last look
+	storedWalks   sync.Map
+	storedWalk    sync.Mutex
+	seenBlockLock sync.RWMutex
+	badBlockLock  sync.RWMutex
+	badBlockCache *lru.Cache[types.Hash, bool]
+	refusedAgain  atomic.Uint64 // the chain's RefusedBlocksAgain at the last look
 
 	// fetch-on-miss per-hash rate limit (see fetchMissInterval).
 	fetchMissLock  sync.Mutex

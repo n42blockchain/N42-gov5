@@ -827,13 +827,13 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		return nil, err
 	}
 
-	// A chain that names an N42 profile is re-checked against it on every
-	// start, from the stored config (standard P4: fail closed).
 	switches, unknown := params.DescribeEnvSwitches(os.Environ())
 	log.Info("N42_ switches", "set", switches)
 	if len(unknown) > 0 {
 		log.Warn("N42_ variables that nothing reads, misspelt?", "names", unknown)
 	}
+	// A chain that names an N42 profile is re-checked against it on every
+	// start, from the stored config (standard P4: fail closed).
 	if chainConfig != nil && chainConfig.N42Profile != 0 {
 		if refused := params.Profile1ForbiddenEnv(os.Environ()); len(refused) > 0 {
 			log.Error("N42_ switches refused on Profile 1", "names", refused)

@@ -51,7 +51,7 @@ func verifyQMDB(cliCtx *cli.Context) error {
 		} else if !ok {
 			return node.ErrDatadirUsed
 		}
-		defer lock.Unlock()
+		defer func() { _ = lock.Unlock() }()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

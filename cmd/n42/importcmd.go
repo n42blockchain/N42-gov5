@@ -68,7 +68,7 @@ func importRLPBlocks(cliCtx *cli.Context) error {
 	} else if !locked {
 		return fmt.Errorf("datadir %s is in use", DefaultConfig.NodeCfg.DataDir)
 	}
-	defer lock.Unlock()
+	defer func() { _ = lock.Unlock() }()
 	// With eth-el's tables: `n42 init` creates only the native ones.
 	db, err := mdbx.NewMDBX(libLog.New("module", "import")).
 		Path(filepath.Join(DefaultConfig.NodeCfg.DataDir, "chaindata")).

@@ -71,7 +71,10 @@ func TestFailedStateReadIsAnError(t *testing.T) {
 		{"GetBalance", "account", func() error { _, err := bca.GetBalance(ctx, avmcommon.Address(addr), latest); return err }},
 		{"GetCode", "account code", func() error { _, err := bca.GetCode(ctx, avmcommon.Address(addr), latest); return err }},
 		{"GetStorageAt", "account storage", func() error { _, err := bca.GetStorageAt(ctx, addr, key, latest); return err }},
-		{"GetStorageValues", "account storage", func() error { _, err := bca.GetStorageValues(ctx, map[types.Address][]string{addr: {key}}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber)); return err }},
+		{"GetStorageValues", "account storage", func() error {
+			_, err := bca.GetStorageValues(ctx, map[types.Address][]string{addr: {key}}, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
+			return err
+		}},
 		{"BatchGetBalance", "account", func() error { _, err := bca.BatchGetBalance(ctx, []types.Address{addr}, latest); return err }},
 		{"BatchGetCode", "account code", func() error { _, err := bca.BatchGetCode(ctx, []types.Address{addr}, latest); return err }},
 		{"GetProof", "account storage", func() error { _, err := bca.GetProof(ctx, addr, []string{key}, latest); return err }},

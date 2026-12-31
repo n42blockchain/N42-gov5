@@ -18,8 +18,8 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
-	"github.com/n42blockchain/N42/params"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
+	"github.com/n42blockchain/N42/params"
 )
 
 // setupStorageTestAPI creates a BlockChainAPI backed by a memdb with a
