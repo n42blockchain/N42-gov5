@@ -267,4 +267,4 @@ RequireHuman and minimum-confidence policy gates. Receipt verification rejects
 contradictory top-level and typed escalation. Upgrade existing System1 model hash
 pins; the classification rules and label order are unchanged. Other governance
 Noul values retain their business meaning. See the
-[October source audit](engineering/THREE_MONTH_AUDIT_20261006.md).
+[October source audit](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/engineering/THREE_MONTH_AUDIT_20261006.md).

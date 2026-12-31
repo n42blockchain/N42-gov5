@@ -47,22 +47,11 @@
 
 ## Engineering
 
-1. [Gap (Repo-Verified Baseline)](./GAP.md)
-1. [Gap Analysis (Cross-Client Comparison)](./GAP_ANALYSIS.md)
-1. [Gap Remediation Plan](./engineering/GAP_REMEDIATION_PLAN.md)
-1. [Production Maturity Plan](./engineering/PRODUCTION_MATURITY_PLAN.md)
 1. [Maturity Baseline](./engineering/MATURITY_BASELINE.md)
 1. [Operations Runbook](./engineering/OPERATIONS_RUNBOOK.md)
 1. [Release Checklist](./engineering/PUBLISH_CHECKLIST.md)
-1. [Performance Optimization Plan](./engineering/PERFORMANCE_OPTIMIZATION_PLAN.md)
-1. [Performance Optimization Report](./engineering/PERFORMANCE_OPTIMIZATION_REPORT.md)
 1. [Metrics Baseline](./engineering/METRICS_BASELINE.md)
-1. [Security Audit Report](./engineering/SECURITY_AUDIT_REPORT.md)
-1. [Test Plan](./engineering/TEST_PLAN.md)
-1. [Ethereum EL Test Plan](./engineering/ETH_EL_TEST_PLAN.md)
 1. [Post-Quantum Upgrade Plan](./engineering/POST_QUANTUM_UPGRADE_PLAN.md)
-1. [Refactoring Blueprint](./engineering/REFACTORING_BLUEPRINT.md)
-1. [Refactoring Changelog](./engineering/REFACTORING_CHANGELOG.md)
 1. [VM Update Guide](./engineering/VM_UPDATE_GUIDE.md)
 1. [ETH/69 Implementation](./engineering/ETH69_IMPLEMENTATION.md)
 1. [Prediction Market Guide](./engineering/PREDICTION_MARKET_GUIDE.md)
@@ -92,3 +81,9 @@
    1. [Code Submission Standards](./developers/codesubmission.md)
    1. [How to Contribute](./developers/contribute.md)
    1. [Code of Conduct](./developers/codeofconduct.md)
+
+## Archive
+
+Finished work plans, reviews, evaluations and the round records of the speed work are no longer in the tree.
+A page that a comment or another page names and that is not here is in the tag
+[docs-archive-20261231](https://github.com/n42blockchain/N42-gov5/tree/docs-archive-20261231/docs).

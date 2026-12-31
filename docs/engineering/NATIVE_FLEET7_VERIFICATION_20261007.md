@@ -39,5 +39,5 @@ Reth state-masking 参数兼容，进程/RPC 就绪判断、基础费读取失�
 此结果属于 Rust native 路径，不代表 Go Gov5 已实现 `0x50` 交易支持或达到相同吞吐。
 这是单机单个 20 秒正式窗口，不是持续容量、跨机器网络或拜占庭故障验收。
 Go 最近三个月代码审计的修复和验证继续以
-[原审计报告](THREE_MONTH_AUDIT_20261006.md) 为准。
+[原审计报告](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/engineering/THREE_MONTH_AUDIT_20261006.md) 为准。
 运行结束已停止本轮进程并释放独占 claim；原 Go 工作区及原 Rust 工作区的未提交修改未被覆盖。

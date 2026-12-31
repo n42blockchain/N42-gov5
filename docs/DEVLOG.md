@@ -247,7 +247,7 @@ HotStuff-2 BLS consensus signature
 
 ## 2026-03-16 — GAP_REMEDIATION 第一轮执行
 
-按 [`docs/engineering/GAP_REMEDIATION_PLAN.md`](engineering/GAP_REMEDIATION_PLAN.md) 的仓库核对口径，先把 5 个“代码存在但证据不足”的模块补到“同目录测试 + 包级命令可复现”。
+按 [`docs/engineering/GAP_REMEDIATION_PLAN.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/engineering/GAP_REMEDIATION_PLAN.md) 的仓库核对口径，先把 5 个“代码存在但证据不足”的模块补到“同目录测试 + 包级命令可复现”。
 
 ### 新增测试
 
@@ -543,7 +543,7 @@ HotStuff-2 BLS consensus signature
 - 混入了仓库外版本摘要、路线图和宣传口径
 - 评分模型不是源码事实
 
-当前仓库核对口径以 [`docs/GAP.md`](docs/GAP.md) 为准，详细横向对比见 [`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md)；对仓库外项目统一视为“未按同标准复核”，不再下领先、落后或具体分数结论。
+当前仓库核对口径以 [`docs/GAP.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/GAP.md) 为准，详细横向对比见 [`docs/GAP_ANALYSIS.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/GAP_ANALYSIS.md)；对仓库外项目统一视为“未按同标准复核”，不再下领先、落后或具体分数结论。
 
 ---
 
@@ -992,7 +992,7 @@ RPC 端点（注册在 `eth` 命名空间）：
 - 多处结论与后续代码演进已不一致
 - 表格混合了源码事实、主观判断和外部行业认知
 
-因此这里不再保留旧表正文。当前仓库核对基线以 [`docs/GAP.md`](docs/GAP.md) 为准，详细横向对比见 [`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md)；如果未来需要恢复跨仓库对比，必须逐个仓库单独审计并附复现命令。
+因此这里不再保留旧表正文。当前仓库核对基线以 [`docs/GAP.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/GAP.md) 为准，详细横向对比见 [`docs/GAP_ANALYSIS.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/GAP_ANALYSIS.md)；如果未来需要恢复跨仓库对比，必须逐个仓库单独审计并附复现命令。
 
 ---
 

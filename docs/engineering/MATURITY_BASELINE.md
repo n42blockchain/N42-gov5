@@ -1,6 +1,6 @@
 # N42 成熟度基线与 Smoke Gate
 
-这份文档把 [`PRODUCTION_MATURITY_PLAN.md`](./PRODUCTION_MATURITY_PLAN.md) 里 Phase 0 的“固定命令清单”和“专项 smoke”落成可执行 gate。
+这份文档把 [`PRODUCTION_MATURITY_PLAN.md`](https://github.com/n42blockchain/N42-gov5/blob/docs-archive-20261231/docs/engineering/PRODUCTION_MATURITY_PLAN.md) 里 Phase 0 的“固定命令清单”和“专项 smoke”落成可执行 gate。
 
 ## 1. 固定命令清单
 
