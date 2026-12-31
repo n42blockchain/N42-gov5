@@ -12,6 +12,7 @@ import (
 
 	n42block "github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/network/eth69"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -261,6 +262,13 @@ func TestRunPeerRejectsUndecodableStatus(t *testing.T) {
 }
 
 func TestRunPeerDispatchesPostHandshakeMessages(t *testing.T) {
+	for _, breach := range []bool{false, true} {
+		testRunPeerPostHandshake(t, breach)
+	}
+}
+
+func testRunPeerPostHandshake(t *testing.T, breach bool) {
+	t.Helper()
 	genesis := types.HexToHash("0x0102")
 	h := newRunPeerHandler(t, genesis)
 	rw1, rw2 := gethp2p.MsgPipe()
@@ -293,6 +301,22 @@ func TestRunPeerDispatchesPostHandshakeMessages(t *testing.T) {
 	// none for unknown codes) and keep running until we close the pipe.
 	if err := gethp2p.Send(rw2, 2, &[]rlp.RawValue{}); err != nil {
 		t.Fatal(err)
+	}
+	// A range beyond our head is fine; one that ends before it starts is a
+	// breach of protocol and ends the connection.
+	update := eth69.BlockRangeUpdatePacket{EarliestBlock: 10, LatestBlock: 1000, LatestBlockHash: genesis}
+	if err := gethp2p.Send(rw2, 17, &update); err != nil {
+		t.Fatal(err)
+	}
+	if breach {
+		update.LatestBlock = 8
+		if err := gethp2p.Send(rw2, 17, &update); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-errCh; !errors.Is(err, errProtocolBreach) {
+			t.Fatalf("runPeer() error = %v, want a breach of protocol", err)
+		}
+		return
 	}
 	rw2.Close()
 	if err := <-errCh; !errors.Is(err, gethp2p.ErrPipeClosed) {

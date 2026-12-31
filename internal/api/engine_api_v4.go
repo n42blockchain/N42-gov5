@@ -489,23 +489,11 @@ func (e *EngineAPIv4) ForkchoiceUpdatedV4(
 // payload representation under its id and returns the forkchoice response.
 // An Amsterdam payload also keeps its block access list and slot number.
 func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.Hash, attrs *PayloadAttributesV4) *ForkchoiceUpdatedResponseV3 {
-	payload, executionRequests, blockValue, blobsBundle, accessList := e.buildExecutionPayloadV4Stateful(head, headHash, attrs, nil)
 	amsterdam := false
 	if cfg := e.v1.chainConfig(); cfg != nil {
 		amsterdam = cfg.UsesEIP7928AccessList(uint64(attrs.Timestamp))
 	}
-	if amsterdam && (payload == nil || accessList == nil || attrs.SlotNumber == nil) {
-		// An Amsterdam payload commits to the access list its execution
-		// builds; there is no stateless fallback.
-		return invalidForkchoiceResponse("failed to build payload")
-	}
-	if payload == nil {
-		payload = buildExecutionPayloadV4(head, headHash, attrs, e.v1.chainConfig())
-		executionRequests = []hexutil.Bytes{}
-		blockValue = new(big.Int)
-		blobsBundle = emptyBlobsBundle()
-	}
-	if payload == nil {
+	if amsterdam && attrs.SlotNumber == nil {
 		return invalidForkchoiceResponse("failed to build payload")
 	}
 	withdrawalsRoot := withdrawalsRoot(attrs.Withdrawals)
@@ -534,8 +522,24 @@ func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.H
 		attrs.PrevRandao,
 		extras...,
 	)
-	if overlay := e.v1.overlay(); overlay != nil {
-		overlay.storeBuiltPayload(payloadID, &engineBuiltPayload{
+	if !e.v1.startPayload(payloadID, headHash, func(v1 *EngineAPIV1) *engineBuiltPayload {
+		e := &EngineAPIv4{api: e.api, blob: e.blob, v1: v1}
+		payload, executionRequests, blockValue, blobsBundle, accessList := e.buildExecutionPayloadV4Stateful(head, headHash, attrs, nil)
+		if amsterdam && (payload == nil || accessList == nil) {
+			// An Amsterdam payload commits to the access list its execution
+			// builds; there is no stateless fallback.
+			return nil
+		}
+		if payload == nil && v1.emptyPayloadAllowed() {
+			payload = buildExecutionPayloadV4(head, headHash, attrs, e.v1.chainConfig())
+			executionRequests = []hexutil.Bytes{}
+			blockValue = new(big.Int)
+			blobsBundle = emptyBlobsBundle()
+		}
+		if payload == nil {
+			return nil
+		}
+		return &engineBuiltPayload{
 			blockAccessList:   append(hexutil.Bytes(nil), accessList...),
 			slotNumber:        slotNumber,
 			blockValue:        blockValue,
@@ -545,7 +549,9 @@ func (e *EngineAPIv4) buildAndStorePayloadV4(head block.IBlock, headHash types.H
 			v1:                &ExecutionPayloadV1{ParentHash: payload.ParentHash, FeeRecipient: payload.FeeRecipient, StateRoot: payload.StateRoot, ReceiptsRoot: payload.ReceiptsRoot, LogsBloom: append(hexutil.Bytes(nil), payload.LogsBloom...), PrevRandao: payload.PrevRandao, BlockNumber: payload.BlockNumber, GasLimit: payload.GasLimit, GasUsed: payload.GasUsed, Timestamp: payload.Timestamp, ExtraData: append(hexutil.Bytes(nil), payload.ExtraData...), BaseFeePerGas: payload.BaseFeePerGas, BlockHash: payload.BlockHash, Transactions: cloneHexutilBytesList(payload.Transactions)},
 			blobsBundle:       blobsBundle,
 			executionRequests: cloneHexutilBytesList(executionRequests),
-		})
+		}
+	}) {
+		return e.v1.noPayload(headHash)
 	}
 	return validForkchoiceResponse(headHash, &payloadID)
 }

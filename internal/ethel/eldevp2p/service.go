@@ -42,6 +42,7 @@ import (
 
 	gethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/p2p/nat"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
@@ -101,6 +102,9 @@ type Config struct {
 	// the local headerc head (e.g. a hashed-canonical datadir catching up to the
 	// tip). Empty disables the local fill (peers only), preserving prior behavior.
 	FreezerDir string
+	// NAT is the go-ethereum nat specification (for example extip:<ip>). Without
+	// it the node record names a loopback address until peers report another.
+	NAT string
 	// EnodeFile receives the listener's enode URL after startup. This gives
 	// container harnesses such as Hive a race-free discovery mechanism.
 	EnodeFile string
@@ -209,7 +213,12 @@ func (s *Service) Start(_ context.Context) error {
 		boot = append(boot, n)
 	}
 
+	natIface, err := nat.Parse(s.cfg.NAT)
+	if err != nil {
+		return fmt.Errorf("eldevp2p nat: %w", err)
+	}
 	s.server = devp2p.NewServer(devp2p.ServerConfig{
+		NAT:         natIface,
 		PrivateKey:  key,
 		ListenAddr:  s.cfg.ListenAddr,
 		MaxPeers:    s.cfg.MaxPeers,

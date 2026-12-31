@@ -119,7 +119,7 @@ func TestHandleGetReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		rw := newCaptureRW()
-		if err := h.handleMessage(dispatchTestPeer(), rw, rawMsg(eth69.GetReceiptsMsg, req), version); err != nil {
+		if err := h.handleMessage(dispatchTestPeer(), rw, rawMsg(eth69.GetReceiptsMsg, req), version, nil); err != nil {
 			t.Fatalf("eth/%d: %v", version, err)
 		}
 		code, payload := rw.last(t)

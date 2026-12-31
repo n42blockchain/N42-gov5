@@ -403,15 +403,6 @@ func (e *EngineAPIBlob) ForkchoiceUpdatedV3(ctx context.Context, state *Forkchoi
 			ParentBeaconBlockRoot: attrs.ParentBeaconBlockRoot,
 		}), nil
 	}
-	payload, blockValue, blobsBundle := e.buildExecutionPayloadV3StatefulWithValue(head, headHash, attrs)
-	if payload == nil {
-		payload = buildExecutionPayloadV3(head, headHash, attrs, e.v1().chainConfig())
-		blockValue = new(big.Int)
-		blobsBundle = emptyBlobsBundle()
-	}
-	if payload == nil {
-		return invalidForkchoiceResponse("failed to build payload"), nil
-	}
 	withdrawalsRoot := withdrawalsRoot(attrs.Withdrawals)
 	payloadID := makePayloadIDWithExtras(
 		headHash,
@@ -421,8 +412,18 @@ func (e *EngineAPIBlob) ForkchoiceUpdatedV3(ctx context.Context, state *Forkchoi
 		withdrawalsRoot[:],
 		attrs.ParentBeaconBlockRoot[:],
 	)
-	if overlay := e.v1().overlay(); overlay != nil {
-		overlay.storeBuiltPayload(payloadID, &engineBuiltPayload{
+	if !e.v1().startPayload(payloadID, headHash, func(v1 *EngineAPIV1) *engineBuiltPayload {
+		blob := &EngineAPIBlob{api: e.api, v1i: v1}
+		payload, blockValue, blobsBundle := blob.buildExecutionPayloadV3StatefulWithValue(head, headHash, attrs)
+		if payload == nil && v1.emptyPayloadAllowed() {
+			payload = buildExecutionPayloadV3(head, headHash, attrs, v1.chainConfig())
+			blockValue = new(big.Int)
+			blobsBundle = emptyBlobsBundle()
+		}
+		if payload == nil {
+			return nil
+		}
+		return &engineBuiltPayload{
 			blockValue: blockValue,
 			v1: &ExecutionPayloadV1{
 				ParentHash:    payload.ParentHash,
@@ -461,7 +462,9 @@ func (e *EngineAPIBlob) ForkchoiceUpdatedV3(ctx context.Context, state *Forkchoi
 			},
 			v3:          payload,
 			blobsBundle: blobsBundle,
-		})
+		}
+	}) {
+		return e.v1().noPayload(headHash), nil
 	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }

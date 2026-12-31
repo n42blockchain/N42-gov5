@@ -91,6 +91,9 @@ type EngineAPIV1 struct {
 	// EnableEthELReorgDepth raises it for ETH EL mode, where the retained history
 	// is the real limit (see canonicalAncestor / reorgCanonicalTo).
 	maxReorgDepth uint64
+	// updateStopped is set only in the copy that builds a payload again; it
+	// reports that the build must give way (engine_payload_update.go).
+	updateStopped func() bool
 }
 
 type canonicalTransactionRemover interface {
@@ -409,14 +412,19 @@ func (e *EngineAPIV1) ForkchoiceUpdatedV1(ctx context.Context, state *Forkchoice
 	if uint64(attrs.Timestamp) <= head.Time() {
 		return nil, &engineInvalidPayloadAttributesError{msg: "payload timestamp must be greater than parent"}
 	}
-	payload, blockValue := e.buildExecutionPayloadV1WithValue(head, headHash, attrs)
 	payloadID := makePayloadID(headHash, uint64(attrs.Timestamp), attrs.SuggestedFeeRecipient, attrs.PrevRandao)
-	if overlay := e.overlay(); overlay != nil {
-		overlay.storeBuiltPayload(payloadID, &engineBuiltPayload{
+	if !e.startPayload(payloadID, headHash, func(e *EngineAPIV1) *engineBuiltPayload {
+		payload, blockValue := e.buildExecutionPayloadV1WithValue(head, headHash, attrs)
+		if payload == nil {
+			return nil
+		}
+		return &engineBuiltPayload{
 			v1:         payload,
 			v2:         &ExecutionPayloadV2{ExecutionPayloadV1: *payload},
 			blockValue: blockValue,
-		})
+		}
+	}) {
+		return e.noPayload(headHash), nil
 	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }
@@ -453,22 +461,24 @@ func (e *EngineAPIV1) ForkchoiceUpdatedV2(ctx context.Context, state *Forkchoice
 	if uint64(attrs.Timestamp) <= head.Time() {
 		return nil, &engineInvalidPayloadAttributesError{msg: "payload timestamp must be greater than parent"}
 	}
-	payloadV2, blockValue := e.buildExecutionPayloadV2StatefulWithValue(head, headHash, attrs)
-	if payloadV2 == nil {
-		payloadV2 = buildExecutionPayloadV2(head, headHash, attrs, e.chainConfig())
-		blockValue = new(big.Int)
-	}
-	if payloadV2 == nil {
-		return invalidForkchoiceResponse("failed to build payload"), nil
-	}
 	withdrawalsRoot := withdrawalsRoot(attrs.Withdrawals)
 	payloadID := makePayloadIDWithExtras(headHash, uint64(attrs.Timestamp), attrs.SuggestedFeeRecipient, attrs.PrevRandao, withdrawalsRoot[:])
-	if overlay := e.overlay(); overlay != nil {
-		overlay.storeBuiltPayload(payloadID, &engineBuiltPayload{
+	if !e.startPayload(payloadID, headHash, func(e *EngineAPIV1) *engineBuiltPayload {
+		payloadV2, blockValue := e.buildExecutionPayloadV2StatefulWithValue(head, headHash, attrs)
+		if payloadV2 == nil && e.emptyPayloadAllowed() {
+			payloadV2 = buildExecutionPayloadV2(head, headHash, attrs, e.chainConfig())
+			blockValue = new(big.Int)
+		}
+		if payloadV2 == nil {
+			return nil
+		}
+		return &engineBuiltPayload{
 			v1:         &payloadV2.ExecutionPayloadV1,
 			v2:         payloadV2,
 			blockValue: blockValue,
-		})
+		}
+	}) {
+		return e.noPayload(headHash), nil
 	}
 	return validForkchoiceResponse(headHash, &payloadID), nil
 }
@@ -742,6 +752,7 @@ func (e *EngineAPIV1) validateForkchoiceState(state *ForkchoiceStateV1) error {
 }
 
 func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IBlock, types.Hash, *ForkchoiceUpdatedResponseV3, error) {
+	defer e.holdPayloadUpdates()()
 	// Serialize the head read and adoption. Concurrent updates for the same
 	// staged block must not both execute it against canonical state.
 	if e.stateAdapter != nil {
@@ -1021,6 +1032,9 @@ func (e *EngineAPIV1) buildExecutionPayloadV1WithValue(parent block.IBlock, pare
 			return payload, result.blockValue
 		}
 	}
+	if !e.emptyPayloadAllowed() {
+		return nil, nil
+	}
 	return buildExecutionPayloadV1(parent, parentHash, attrs, e.chainConfig()), new(big.Int)
 }
 
@@ -1113,6 +1127,7 @@ func (e *EngineAPIV1) executeOrValidate(blk block.IBlock, blockHash, parentHash 
 }
 
 func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, body *ExecutionPayloadBodyV1) (*PayloadStatusV1, error) {
+	defer e.holdPayloadUpdates()()
 	if latestValidHash, ok := e.rejectedAncestorLatestValidHash(parentHash); ok {
 		return e.invalidPayloadStatus(engineRejectedAncestorReason, blk, blockHash, latestValidHash, body), nil
 	}

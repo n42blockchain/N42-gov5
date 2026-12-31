@@ -155,6 +155,16 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 | eth-el silent no-op | --caplin.enabled 误开 + 没开 --engineapi.enabled | 改成 caplin=false engineapi=true |
 | Lighthouse 12s 后没新 payload | beacon peers 失联 | 检查 9000 udp/tcp 端口 firewall |
 
+## Engine API 的限制
+
+- **出块：** `forkchoiceUpdated` 带 attributes 时先构建一次 payload；交易池有变化就每秒再构建一次，最长 12 秒，保留价值更高的一份，`getPayload` 取走后不再改变。`newPayload` 和 `forkchoiceUpdated` 优先，重建会让路。
+- **重建的上限：** 上一次构建超过 500 ms 就不再重建，此后到达的交易不会进入这个 payload。构建时间随账户总数增长：在同一个 head 上，1,000 个账户约 18 ms，100,000 个约 386 ms，400,000 个约 1.5 s。所以大状态上通常只构建一次。
+- **导入：** 经 Engine API 的 `newPayload` 也随账户总数变慢，100,000 个账户约 0.4 s，400,000 个约 1.7 s。
+- **构建失败：** `forkchoiceUpdated` 对 head 仍回 `VALID`，但不带 `payloadId`，原因写在日志里。
+- **不要同时使用：** `--hashed-canonical` 和 Engine API 不能用在同一个数据目录上。
+
+以上时间测于 2026-12-31，机器同时有其他负载，只表示量级。
+
 ## 不需要的
 
 - Caplin（Phase 6 stub）— `--caplin.enabled=false`

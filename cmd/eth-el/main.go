@@ -160,6 +160,7 @@ func flags() []cli.Flag {
 		&cli.IntFlag{Name: "eldevp2p.max-peers", Usage: "Maximum simultaneous EL devp2p peers (0 = built-in default, 200)", Value: 0},
 		&cli.StringSliceFlag{Name: "eldevp2p.bootnodes", Usage: "Extra enode:// URLs appended to the default mainnet bootnodes (repeatable, or comma-separated)"},
 		&cli.BoolFlag{Name: "eldevp2p.bootnodes-replace", Usage: "When set, use ONLY --eldevp2p.bootnodes entries (don't merge with the built-in mainnet defaults)"},
+		&cli.StringFlag{Name: "eldevp2p.nat", Usage: "How the EL devp2p node learns its public address: extip:<ip> | upnp | pmp | any | none (default: from what its peers report)"},
 		&cli.StringFlag{Name: "eldevp2p.enode-file", Usage: "Write the listener enode URL to this file after startup"},
 		&cli.BoolFlag{Name: "hashed-canonical", Usage: "reth-2.2-style hashed-canonical state: EVM reads from HashedAccounts/HashedStorage (no PlainState), incremental root over migrated TrieOf*. Use for datadirs built by n42-migrate-reth-hashed."},
 
@@ -460,6 +461,7 @@ func run(c *cli.Context) error {
 		} else if len(extra) > 0 {
 			eldcfg.BootNodes = append(eldcfg.BootNodes, extra...)
 		}
+		eldcfg.NAT = c.String("eldevp2p.nat")
 		eldcfg.EnodeFile = c.String("eldevp2p.enode-file")
 		eldcfg.InvalidAncestorObserver = func(rejectedHead, latestValidHash types.Hash) {
 			if engineService != nil {

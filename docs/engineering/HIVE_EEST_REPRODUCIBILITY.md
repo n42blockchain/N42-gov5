@@ -103,6 +103,17 @@ EEST/Hive 这些 `consume` 命令都只代表 `n42_local` 这个 execution-layer
 
 合计排除 `92` 项，且 `native-only = 0`。最终结果必须分别写成 `eth-el 403 / 403` 和“原生适用集 `311 / 311`”，不能合并成一个模糊的“全量 Hive”结论。
 
+## Hive `devp2p`：不提供的项
+
+2026-12-31 在 `896030e9e` 上运行 `devp2p` simulator，64 项通过 53 项（discv4、discv5 无失败）。其余 11 项按“不提供”记录，不计为通过：
+
+| 套件 | 失败项 | 原因 |
+|---|---|---|
+| eth | `GetBlockAccessLists` | 不提供 eth/71；节点宣告 eth/68 和 eth/69。 |
+| snap | `AccountRange`、`GetByteCodes`、`GetStorageRanges`、`GetTrieNodes` | 节点宣告 snap/1，但不提供状态数据，对每个请求都回空应答。宣告的原因见 `internal/devp2p/snap_handler.go`：只有 eth 的节点会被对端断开。 |
+| snap2 | `Status`、`GetBlockAccessLists`、`TrieNodesRemoved` | 不提供 snap/2。 |
+| 三个套件各一项 | 启动客户端的汇总项 | 同套件内有失败项时，汇总项也记为失败。 |
+
 ## 复测时必须满足的前提
 
 ### 1. 每次启动 Hive 前先同步 `n42-local`

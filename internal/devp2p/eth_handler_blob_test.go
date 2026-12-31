@@ -1,6 +1,7 @@
 package devp2p
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -97,7 +98,7 @@ func TestAcceptPooledTransactionsVerifiesBlobSidecars(t *testing.T) {
 
 	pool := &pooledTxPoolStub{byHash: map[types.Hash]*transaction.Transaction{}}
 	h := &EthHandler{txpool: pool, provider: acceptPooledHeadStub{}, chainConfig: cfg}
-	if err := h.acceptPooledTransactions([]rlp.RawValue{good, bad, old}); err != nil {
+	if err := h.acceptPooledTransactions([]rlp.RawValue{good, bad, old}, nil); err != nil {
 		t.Fatalf("acceptPooledTransactions() error = %v", err)
 	}
 	if len(pool.added) != 1 {
@@ -105,5 +106,19 @@ func TestAcceptPooledTransactionsVerifiesBlobSidecars(t *testing.T) {
 	}
 	if pool.added[0].Hash() != goodHash {
 		t.Fatalf("added %s, want %s", pool.added[0].Hash(), goodHash)
+	}
+
+	// In the answer to a request a false or missing sidecar ends the
+	// connection; the version of another fork does not.
+	missing, _ := pooledBlobRaw(t, chainID, 3, commitment, nil)
+	for _, tc := range []struct {
+		name   string
+		raw    rlp.RawValue
+		breach bool
+	}{{"valid", good, false}, {"false proof", bad, true}, {"no sidecar", missing, true}, {"version 0", old, false}} {
+		err := h.acceptPooledTransactions([]rlp.RawValue{tc.raw}, announcedTxs{})
+		if got := errors.Is(err, errProtocolBreach); got != tc.breach {
+			t.Errorf("%s: breach = %v (%v), want %v", tc.name, got, err, tc.breach)
+		}
 	}
 }
