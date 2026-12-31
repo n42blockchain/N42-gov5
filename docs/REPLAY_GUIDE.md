@@ -13,7 +13,7 @@
 7. **时间线连续** — 出块间隔 >15 秒时自动补空块
 8. **JMTVersionRoots 索引** — 每个区块记录 height→root，支持任意高度 proof
 9. **生成快照 + EraE 归档** — 重放完成后导出 snapshot 和 BitTorrent 可分发的 EraE 段文件
-10. **支持多种新节点同步方式** — OtterSync(BT)、Checkpoint、SnapSync、P2P InitialSync
+10. **支持多种新节点同步方式** — OtterSync(BT)、P2P InitialSync
 
 ---
 
@@ -209,7 +209,7 @@
 - CodeCount = 总合约数
 ```
 
-快照用于新节点 SnapSync：新节点连接到已完成重放的种子节点，通过 `GetSnapshotInfo` / `GetSnapshotAccountRange` / `GetSnapshotStorageRange` RPC 下载状态。
+旧的 SnapSync 客户端已移除，由 v11 state sync 取代。
 
 ### 4.2 EraE 归档（OtterSync / BitTorrent）
 
@@ -246,13 +246,13 @@ d:\mainnetnew\era\
 }
 ```
 
-新节点可配置 `--checkpoint.block` + `--checkpoint.hash` 跳过 genesis 直接从该高度开始 snap sync。
+旧的 checkpoint sync 已移除，由 v11 state sync 取代。
 
 ---
 
 ## 五、新节点加入方式
 
-重放完成后，新节点有 4 种方式加入：
+重放完成后，新节点有 3 种方式加入：
 
 ### 方式 1: OtterSync (BitTorrent) — 最快冷启动
 
@@ -266,20 +266,7 @@ n42 --data.dir ./n42data --chain mainnet_v2 \
 **速度**: ~2-3 小时（取决于带宽）
 **CPU**: 极低（无 EVM 执行，仅解码+写入）
 
-### 方式 2: Checkpoint + SnapSync — 最快状态可用
-
-```bash
-n42 --data.dir ./n42data --chain mainnet_v2 \
-    --checkpoint.sync \
-    --checkpoint.block 12000000 \
-    --checkpoint.hash "0xabc...def"
-```
-
-**流程**: 下载 checkpoint 块 → 下载状态快照 → 下载剩余块 → 就绪
-**速度**: ~1-2 小时
-**CPU**: 中等（状态下载 + 少量块执行）
-
-### 方式 3: P2P InitialSync — 完全去信任
+### 方式 2: P2P InitialSync — 完全去信任
 
 ```bash
 n42 --data.dir ./n42data --chain mainnet_v2
@@ -289,7 +276,7 @@ n42 --data.dir ./n42data --chain mainnet_v2
 **速度**: ~1-2 天
 **CPU**: 高（全量 EVM 执行）
 
-### 方式 4: 离线导入 + P2P 追赶
+### 方式 3: 离线导入 + P2P 追赶
 
 ```bash
 # 1. 复制 EraE 文件到 era/ 目录
@@ -390,8 +377,6 @@ n42 replay-v2 \
 | # | 任务 | 说明 |
 |---|------|------|
 | 4.1 | OtterSync 冷启动测试 | 新空节点通过 BT 下载 EraE + P2P 追赶 |
-| 4.2 | SnapSync 测试 | 新节点通过快照同步状态 |
-| 4.3 | Checkpoint 测试 | 新节点从检查点快进 + snap sync |
 | 4.4 | 历史 Proof 验证 | `eth_getProof` 任意历史高度 |
 | 4.5 | 出块测试 | 启动矿工，验证新块使用 Glamsterdam gas |
 

@@ -153,7 +153,8 @@ const (
 
 	Stake = "Stake" // stakes   ast_stake -> bytes
 
-	// SnapSyncProgress stores snap sync download progress for crash recovery.
+	// SnapSyncProgress held the progress of the removed snap sync client. Nothing
+	// reads or writes it; it stays so that existing databases keep their tables.
 	// key: "pivot" -> pivot block number + hash
 	// key: "account_cursor" -> last downloaded account address
 	// key: "state" -> "running" | "completed"

@@ -318,34 +318,6 @@ func TestPruneConfigIsEnabled(t *testing.T) {
 	}
 }
 
-func TestSnapSyncConfig(t *testing.T) {
-	c := &SnapSyncConfig{}
-	if c.IsEnabled() {
-		t.Error("default config should not be enabled")
-	}
-	if err := c.Validate(); err != nil {
-		t.Errorf("disabled config should validate: %v", err)
-	}
-
-	c.Enable = true
-	if err := c.Validate(); err != nil {
-		t.Errorf("enabled config should validate with defaults filled: %v", err)
-	}
-	if !c.IsEnabled() {
-		t.Error("enabled config should report enabled")
-	}
-
-	tooFar := &SnapSyncConfig{Enable: true, PivotDistance: 257}
-	if err := tooFar.Validate(); err == nil {
-		t.Error("expected error for PivotDistance exceeding max")
-	}
-
-	tooConcurrent := &SnapSyncConfig{Enable: true, MaxConcurrency: 65}
-	if err := tooConcurrent.Validate(); err == nil {
-		t.Error("expected error for MaxConcurrency exceeding max")
-	}
-}
-
 func TestSnapshotAccelConfigValidate(t *testing.T) {
 	c := &SnapshotAccelConfig{}
 	if err := c.Validate(); err != nil {

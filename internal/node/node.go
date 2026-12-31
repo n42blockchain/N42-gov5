@@ -117,7 +117,6 @@ import (
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/backfill"
 	initialsync "github.com/n42blockchain/N42/internal/sync/initialsync"
-	"github.com/n42blockchain/N42/internal/sync/snapsync"
 	"github.com/n42blockchain/N42/internal/sync/torrentsync"
 	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/internal/tracers"
@@ -181,7 +180,7 @@ type Node struct {
 	state         int           // Tracks state of node lifecycle
 	shutDown      chan struct{} // Channel to wait for termination notifications
 	dirLock       *flock.Flock  // prevents concurrent use of instance directory
-	syncLaunched  bool          // Start got as far as the snap/initial sync goroutine
+	syncLaunched  bool          // Start got as far as the initial sync goroutine
 
 	miner           *miner.Miner
 	blockChain      common.IBlockChain
@@ -193,7 +192,6 @@ type Node struct {
 	devp2pServer    *ethdevp2p.Server
 	sync            *n42sync.Service
 	is              *initialsync.Service
-	snapSync        *snapsync.Service
 	accman          *accounts.Manager
 
 	api                *api.API
@@ -1432,13 +1430,6 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		ConsensusOwnsSync: hotStuffChain && !synclegacy.InitialSync.On(),
 	})
 
-	snapSyncSvc := snapsync.NewService(ctx, &snapsync.Config{
-		P2P:      p2p,
-		Chain:    bc,
-		DB:       chainKv,
-		SnapSync: &cfg.SnapSyncCfg,
-	})
-
 	// Peers older than the RLP block wire format send protobuf. Reconstructing
 	// from protobuf drops any header field types_pb has no slot for, which
 	// changes the block hash, so it is only allowed on chains that never carry
@@ -1560,7 +1551,6 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		p2p:            p2p,
 		sync:           syncServer,
 		is:             is,
-		snapSync:       snapSyncSvc,
 	}
 
 	if err = setAccountManagerBackends(&node, &cfg.NodeCfg); err != nil {
@@ -2505,14 +2495,12 @@ func (n *Node) Start() error {
 		}
 	}
 
-	// Start sync pipeline: snap sync -> initial sync.
-	// Snap sync downloads state at the pivot. Initial sync replays remaining blocks.
+	// Initial sync replays the blocks up to the head of the peers.
 	n.syncLaunched = true
 	utils.SafeGo("node/sync-startup", func() {
-		n.snapSync.Start()
 		n.is.Start()
 
-		// Start background history backfill after snap sync pivot is established.
+		// Start background history backfill after initial sync has started.
 		backfillCfg := backfill.DefaultConfig()
 		if backfillCfg.Enabled {
 			currentBlock := n.blockChain.CurrentBlock().Number64().Uint64()
@@ -3874,15 +3862,9 @@ func (n *Node) stopServices() []error {
 			}
 			return nil
 		}},
-		// 5. Snap sync + Initial sync
+		// 5. Initial sync
 		// Stop waits for the end of Start, which a failed node Start may never
 		// have called; the cancelled node context covers that case.
-		{"Snap sync", func() error {
-			if !n.syncLaunched {
-				return nil
-			}
-			return n.snapSync.Stop()
-		}},
 		{"Initial sync", func() error {
 			if !n.syncLaunched {
 				return nil

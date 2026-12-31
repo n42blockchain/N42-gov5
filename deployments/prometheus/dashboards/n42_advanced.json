@@ -143,51 +143,6 @@
     },
     {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 },
-      "id": 400,
-      "title": "Snap Sync",
-      "type": "row"
-    },
-    {
-      "datasource": null,
-      "fieldConfig": { "defaults": { "unit": "short" } },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
-      "id": 401,
-      "targets": [
-        { "expr": "snap_sync_accounts_downloaded", "legendFormat": "Accounts" },
-        { "expr": "snap_sync_storage_downloaded", "legendFormat": "Storage" },
-        { "expr": "snap_sync_codes_downloaded", "legendFormat": "Codes" }
-      ],
-      "title": "Snap Sync: Downloaded Items",
-      "type": "timeseries"
-    },
-    {
-      "datasource": null,
-      "fieldConfig": { "defaults": { "unit": "decbytes" } },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
-      "id": 402,
-      "targets": [
-        { "expr": "snap_sync_bytes_received", "legendFormat": "Bytes Received" }
-      ],
-      "title": "Snap Sync: Network Bytes",
-      "type": "timeseries"
-    },
-    {
-      "datasource": null,
-      "fieldConfig": { "defaults": { "unit": "short" } },
-      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 36 },
-      "id": 403,
-      "targets": [
-        { "expr": "rate(snap_sync_task_errors_total[5m])", "legendFormat": "Errors/s" },
-        { "expr": "rate(snap_sync_task_timeouts_total[5m])", "legendFormat": "Timeouts/s" },
-        { "expr": "rate(snap_sync_codes_missing_total[5m])", "legendFormat": "Missing Codes/s" },
-        { "expr": "rate(snap_sync_invalid_accounts_total[5m])", "legendFormat": "Invalid Accounts/s" }
-      ],
-      "title": "Snap Sync: Error Rates",
-      "type": "timeseries"
-    },
-    {
-      "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 40 },
       "id": 500,
       "title": "ERC-4337 Bundler",
