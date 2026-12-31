@@ -629,7 +629,8 @@ func (t *Tree) loadFrom(g Getter, trustedThrough uint64) error {
 // trustedThrough is the index-trust boundary (see LoadFromTrustedIndex) and
 // activeTwig is the id of the twig holding the last appended slot: a twig lying
 // fully below the boundary and below the active twig rides the O(meta) fast path
-// (stored roots adopted, no per-slot entry scan, no node heap materialized).
+// (stored roots adopted, no per-slot entry scan, no node heap materialized). A
+// sealed twig above the boundary adopts them too and reads its live entries only.
 //
 // onScanned, when non-nil, is invoked for EVERY slot of this twig at or above
 // trustedThrough, in ascending slot order, with the keyHash stored at that slot
@@ -670,11 +671,23 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 		live += popcount8(b)
 	}
 	tw.live = live
-	// Fast path: a sealed twig fully below the index-trust boundary keeps
-	// its stored roots and skips the per-slot entry scan — O(numTwigs)
-	// resume, O(1) RAM.
+	if t.leafStore == nil {
+		t.leafStore = LeafStoreFromGetter(g)
+	}
+	// Fast path: a sealed twig keeps its stored roots once they agree with each
+	// other. Above the index-trust boundary its live entries are still read for
+	// the index, and its leaf blob has to be there: it is checked against the
+	// stored root when it is first used (ensureHydrated).
 	twigEnd := uint64(id+1) * TwigSize
-	if twigEnd <= trustedThrough && id < activeTwig && haveMeta {
+	adopt := id < activeTwig && haveMeta
+	if adopt && twigEnd > trustedThrough {
+		if adopt = onScanned == nil; adopt {
+			if adopt, e = t.hasLeafBlob(id); e != nil {
+				return e
+			}
+		}
+	}
+	if adopt {
 		tw.leafRoot = storedLeafRoot
 		tw.bitsRoot = hashBits(&tw.bits)
 		tw.root = storedRoot
@@ -682,6 +695,18 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 		tw.nodes = nil // sealed: no node storage resident
 		if hashNode(tw.leafRoot, tw.bitsRoot) != tw.root {
 			return errTwigMetaInconsistent
+		}
+		for slot := max(twigEnd-TwigSize, trustedThrough); slot < twigEnd; slot++ {
+			if !tw.bit(slot % TwigSize) {
+				continue
+			}
+			v, e := g.GetOne(EntryTable, be8(slot))
+			if e != nil {
+				return e
+			}
+			if len(v) >= 32 {
+				t.idx.Put(Hash(v[:32]), slot)
+			}
 		}
 		return nil
 	}
@@ -696,9 +721,6 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 		tw.nodes = new([2 * TwigSize]Hash)
 	}
 	hydrated := false
-	if t.leafStore == nil {
-		t.leafStore = LeafStoreFromGetter(g)
-	}
 	// The leaf store stays the authority on where leaves come from -- a caller
 	// may have pointed it somewhere other than g. LeafStoreInto only changes
 	// HOW the same bytes land: straight into the node heap instead of through
