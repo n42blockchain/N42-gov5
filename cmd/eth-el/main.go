@@ -557,14 +557,10 @@ func run(c *cli.Context) error {
 	ctx, cancel := withShutdown()
 	defer cancel()
 
-	// Optional Caplin sidecar. The wire layer is split into beacon_wire.go
-	// (n42el) and beacon_wire_stub.go (!n42el). Default builds resolve to
-	// the stub so this call is free of side effects.
-	caplin, err := startCaplin(ctx, cfg.Beacon, node)
-	if err != nil {
-		return fmt.Errorf("start caplin: %w", err)
-	}
-	defer caplin.Stop()
+	// Optional Caplin sidecar (beacon_wire.go with n42el, a stub without). It is
+	// a service of the node because it reads the storage the node's start opens
+	// and its stop closes.
+	node.Register(&caplinService{cfg: cfg.Beacon, node: node})
 
 	if err := node.Start(ctx); err != nil {
 		return fmt.Errorf("start node: %w", err)

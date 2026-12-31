@@ -31,9 +31,8 @@ type caplinHandle struct {
 }
 
 // startCaplin builds and starts a Caplin service against the given
-// eth-el Node. The Backend reads chaindata via node.DB(); we cannot do
-// that until node.Start has run, so we register a wrapper service that
-// constructs the Backend lazily on first call.
+// eth-el Node. The Backend reads chaindata via node.DB(), which is there
+// once node.Start has opened the storage: caplinService calls this after that.
 //
 // #31 Phase 7 (option B): when BeaconCfg.CheckpointSyncURL is set, Service.Start
 // runs the lightweight EL-follower — it drives the EL's Engine API
