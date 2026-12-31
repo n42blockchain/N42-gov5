@@ -49,7 +49,9 @@ func (h *HashOnlyComputer) ComputeRoot(
 				return types.Hash{}, err
 			}
 			// Delete storage for this account.
-			h.deleteAccountStorage(addrHash)
+			if err := h.deleteAccountStorage(addrHash); err != nil {
+				return types.Hash{}, err
+			}
 			continue
 		}
 
@@ -73,14 +75,18 @@ func (h *HashOnlyComputer) ComputeRoot(
 			copy(compositeKey[32:], slotHash)
 
 			if val == nil || val.IsZero() {
-				h.tx.Delete(modules.HashedStorage, compositeKey[:])
+				if err := h.tx.Delete(modules.HashedStorage, compositeKey[:]); err != nil {
+					return types.Hash{}, err
+				}
 			} else {
 				b := val.Bytes32()
 				start := 0
 				for start < 31 && b[start] == 0 {
 					start++
 				}
-				h.tx.Put(modules.HashedStorage, compositeKey[:], b[start:])
+				if err := h.tx.Put(modules.HashedStorage, compositeKey[:], b[start:]); err != nil {
+					return types.Hash{}, err
+				}
 			}
 		}
 	}
@@ -89,10 +95,10 @@ func (h *HashOnlyComputer) ComputeRoot(
 	return types.Hash{}, nil
 }
 
-func (h *HashOnlyComputer) deleteAccountStorage(addrHash []byte) {
+func (h *HashOnlyComputer) deleteAccountStorage(addrHash []byte) error {
 	c, err := h.tx.Cursor(modules.HashedStorage)
 	if err != nil {
-		return
+		return err
 	}
 	defer c.Close()
 
@@ -101,8 +107,11 @@ func (h *HashOnlyComputer) deleteAccountStorage(addrHash []byte) {
 	prefix := make([]byte, 40)
 	copy(prefix[:32], addrHash)
 
-	for k, _, err := c.Seek(prefix); k != nil && len(k) >= 40; k, _, err = c.Next() {
+	for k, _, err := c.Seek(prefix); ; k, _, err = c.Next() {
 		if err != nil {
+			return err
+		}
+		if len(k) < 40 {
 			break
 		}
 		if !bytes.Equal(k[:32], addrHash) {
@@ -111,6 +120,9 @@ func (h *HashOnlyComputer) deleteAccountStorage(addrHash []byte) {
 		toDelete = append(toDelete, append([]byte{}, k...))
 	}
 	for _, k := range toDelete {
-		h.tx.Delete(modules.HashedStorage, k)
+		if err := h.tx.Delete(modules.HashedStorage, k); err != nil {
+			return err
+		}
 	}
+	return nil
 }
