@@ -123,7 +123,8 @@ func rsWriteBatchCS(t *testing.T, fz *freezer.Freezer, accBlobs, stoBlobs [][]by
 // TestRebuildStateWith_VerifyAndPersistTrie replays a 2-block synthetic
 // changeset freezer into a fresh MDBX with VerifyInterval=1 (checked
 // against independently computed header roots) and PersistTrie=true, then
-// confirms the final PlainState and VerifyRebuildRoot both agree.
+// confirms the final PlainState and VerifyRebuildRoot both agree, and that a
+// root that is wrong or can't be checked is an error.
 func TestRebuildStateWith_VerifyAndPersistTrie(t *testing.T) {
 	ctx := context.Background()
 	addr := types.HexToAddress("0x3333333333333333333333333333333333333333")
@@ -164,7 +165,17 @@ func TestRebuildStateWith_VerifyAndPersistTrie(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, jvAcct(1, 200).MarshalV2(), v)
 
-	// VerifyRebuildRoot logs rather than returning an error; just exercise
-	// it over the same reconstructed state for coverage.
-	VerifyRebuildRoot(ctx, db, inFz, 2, 1)
+	require.NoError(t, VerifyRebuildRoot(ctx, db, inFz, 2, 1))
+	// The state of block 1 against the header of block 0, a header that is
+	// not there, no headers at all, and no block.
+	require.ErrorContains(t, VerifyRebuildRoot(ctx, db, inFz, 1, 1), "state root mismatch at block 0")
+	require.ErrorContains(t, VerifyRebuildRoot(ctx, db, inFz, 3, 1), "read header 2")
+	noHeaders, err := freezer.NewReadOnly(ancientDir)
+	require.NoError(t, err)
+	defer noHeaders.Close()
+	require.ErrorContains(t, VerifyRebuildRoot(ctx, db, noHeaders, 2, 1), "read header 1")
+	require.ErrorContains(t, VerifyRebuildRoot(ctx, db, inFz, 0, 1), "no block to verify")
+
+	opts.PersistTrie, opts.InputFreezer = false, noHeaders
+	require.ErrorContains(t, RebuildStateWith(ctx, rsOpenTempMDBX(t), ancientDir, 2, opts), "read header for verify at block 0")
 }

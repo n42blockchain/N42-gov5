@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -266,13 +267,11 @@ func RebuildStateWith(ctx context.Context, db kv.RwDB, ancientDir string, endBlo
 		}
 		hdrData, err := opts.InputFreezer.Ancient(freezer.TableHeaders, blockNum)
 		if err != nil {
-			log.Warn("Cannot read header for verify", "block", blockNum, "err", err)
-			return nil
+			return fmt.Errorf("read header for verify at block %d: %w", blockNum, err)
 		}
 		hdr, err := DecodeGethHeader(hdrData)
 		if err != nil {
-			log.Warn("Cannot decode header for verify", "block", blockNum, "err", err)
-			return nil
+			return fmt.Errorf("decode header for verify at block %d: %w", blockNum, err)
 		}
 		if root == hdr.Root {
 			log.Info("STATE ROOT VERIFIED",
@@ -778,10 +777,11 @@ func deleteBatch(ctx context.Context, db kv.RwDB, table string, limit int) (int,
 	return deleted, nil
 }
 
-// VerifyRebuildRoot verifies rebuilt PlainState against header state root.
-func VerifyRebuildRoot(ctx context.Context, db kv.RwDB, inputFreezer *freezer.Freezer, endBlock uint64, workers int) {
+// VerifyRebuildRoot verifies rebuilt PlainState against the state root of the header of
+// block endBlock-1. A root it could not check is an error, as a wrong one is.
+func VerifyRebuildRoot(ctx context.Context, db kv.RwDB, inputFreezer *freezer.Freezer, endBlock uint64, workers int) error {
 	if endBlock == 0 {
-		return
+		return errors.New("verify state root: no block to verify")
 	}
 	blockNum := endBlock - 1
 	t0 := time.Now()
@@ -789,13 +789,11 @@ func VerifyRebuildRoot(ctx context.Context, db kv.RwDB, inputFreezer *freezer.Fr
 
 	headerData, err := inputFreezer.Ancient(freezer.TableHeaders, blockNum)
 	if err != nil {
-		log.Warn("Cannot read header", "err", err)
-		return
+		return fmt.Errorf("verify state root: read header %d: %w", blockNum, err)
 	}
 	header, err := DecodeGethHeader(headerData)
 	if err != nil {
-		log.Warn("Cannot decode header", "err", err)
-		return
+		return fmt.Errorf("verify state root: decode header %d: %w", blockNum, err)
 	}
 
 	// Fused streaming verify: parallel-hash PlainState (work-stealing byte shards,
@@ -812,14 +810,13 @@ func VerifyRebuildRoot(ctx context.Context, db kv.RwDB, inputFreezer *freezer.Fr
 	// before it can replace this path.
 	root, err := StreamingFullStateRoot(ctx, db, workers, "", nil)
 	if err != nil {
-		log.Warn("StreamingFullStateRoot failed", "err", err)
-		return
+		return fmt.Errorf("verify state root at block %d: %w", blockNum, err)
 	}
-	if root == header.Root {
-		log.Info("State root VERIFIED", "block", blockNum, "root", root.Hex(), "elapsed", time.Since(t0).Truncate(time.Second))
-	} else {
-		log.Error("State root MISMATCH", "block", blockNum, "computed", root.Hex(), "expected", header.Root.Hex())
+	if root != header.Root {
+		return fmt.Errorf("state root mismatch at block %d: computed %s, header %s", blockNum, root.Hex(), header.Root.Hex())
 	}
+	log.Info("State root VERIFIED", "block", blockNum, "root", root.Hex(), "elapsed", time.Since(t0).Truncate(time.Second))
+	return nil
 }
 
 // rebuildEVMFallback executes a single block via EVM against the current

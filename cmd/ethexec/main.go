@@ -1845,8 +1845,7 @@ func runRebuildState(c *cli.Context) error {
 		}
 		t.Close()
 	}
-	ethel.VerifyRebuildRoot(ctx, db, inputF, verifyEnd, min(runtime.NumCPU(), 16))
-	return nil
+	return ethel.VerifyRebuildRoot(ctx, db, inputF, verifyEnd, min(runtime.NumCPU(), 16))
 }
 
 func runVerifyRoot(c *cli.Context) error {
@@ -1884,8 +1883,7 @@ func runVerifyRoot(c *cli.Context) error {
 	}
 	// VerifyRebuildRoot takes endBlock (exclusive), verifies at endBlock-1.
 	// Pass blockNum+1 so it verifies AT blockNum.
-	ethel.VerifyRebuildRoot(context.Background(), db, inputF, blockNum+1, workers)
-	return nil
+	return ethel.VerifyRebuildRoot(context.Background(), db, inputF, blockNum+1, workers)
 }
 
 func runVerifyIncremental(c *cli.Context) error {
@@ -2252,8 +2250,7 @@ func runVerifyCSRoot(c *cli.Context) error {
 			log.Info("Resuming rebuild from existing state", "progress", saved, "target", targetBlock)
 		} else if saved >= targetBlock {
 			log.Info("MDBX already at or past target, skipping rebuild", "progress", saved, "target", targetBlock)
-			ethel.VerifyRebuildRoot(ctx, db, inputF, targetBlock+1, min(runtime.NumCPU(), 16))
-			return nil
+			return ethel.VerifyRebuildRoot(ctx, db, inputF, targetBlock+1, min(runtime.NumCPU(), 16))
 		}
 	}
 
@@ -2295,8 +2292,7 @@ func runVerifyCSRoot(c *cli.Context) error {
 	}
 
 	// 4. Verify state root at targetBlock via MPT.
-	ethel.VerifyRebuildRoot(ctx, db, inputF, endBlock, min(runtime.NumCPU(), 16))
-	return nil
+	return ethel.VerifyRebuildRoot(ctx, db, inputF, endBlock, min(runtime.NumCPU(), 16))
 }
 
 // keccak256 returns the legacy-Keccak256 hash of b (32 bytes). Code-import
