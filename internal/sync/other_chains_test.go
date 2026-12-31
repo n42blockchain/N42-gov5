@@ -87,7 +87,7 @@ func TestPushBoundsOnProfile1Only(t *testing.T) {
 	bounds := map[string]func(x *boundNet, b *block.Block){
 		"reads": func(x *boundNet, _ *block.Block) {
 			for range maxPushReads {
-				_, ok := x.s.pushReads.enter("leader")
+				_, ok := x.s.pushReads.enter("leader", maxPushReads)
 				require.True(t, ok)
 			}
 		},

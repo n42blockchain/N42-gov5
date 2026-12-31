@@ -27,19 +27,23 @@ import (
 func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 	defer func() { _ = stream.Close() }()
 
-	profile1 := s.profile1Chain()
-	if profile1 {
-		SetStreamReadDeadline(stream, ttfbTimeout)
-	}
+	SetStreamReadDeadline(stream, ttfbTimeout)
 	var hb [32]byte
 	if _, err := io.ReadFull(stream, hb[:]); err != nil {
 		return
 	}
 	hash := types.BytesToHash(hb[:])
-	if profile1 {
+	if s.profile1Chain() {
 		s.serveBlockByHash(stream, hash)
 		return
 	}
+	SetStreamWriteDeadline(stream, defaultWriteDuration)
+	leave, ok := s.hashSends.enter(stream.Conn().RemotePeer(), maxOtherBlocks)
+	if !ok {
+		writeErrorResponseToStream(blockByHashMissCode(), "too many answers are being sent", stream, s.cfg.p2p)
+		return
+	}
+	defer leave()
 	blk, err := s.cfg.chain.GetBlockByHash(hash)
 	if err != nil || blk == nil {
 		log.Debug("block by hash: not found locally", "hash", hash.Hex()[:12])
@@ -56,9 +60,7 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 	// loop turned every healthy peer's run.log into a sustained multi-MB/s
 	// write stream (observed live: 7/7 nodes' logs ballooning in lockstep).
 	log.Debug("block by hash: serving", "reqHash", hash.Hex()[:12], "blkHash", blk.Hash().Hex()[:12], "number", blk.Number64().Uint64())
-	if err := WriteBlockChunk(stream, s.cfg.chain, blk); err != nil {
-		log.Debug("block by hash: write failed", "hash", hash.Hex()[:12], "err", err)
-	}
+	s.sendBlockByHash(stream, hash, blk, func(uint64) {})
 }
 
 // serveBlockByHash is blockByHashStreamHandler on profile 1: the answers have places
@@ -92,9 +94,14 @@ func (s *Service) serveBlockByHash(stream network.Stream, hash types.Hash) {
 		missing()
 		return
 	}
+	s.sendBlockByHash(stream, hash, blk, func(size uint64) { s.hashAnswers.set(place, size) })
+}
+
+// sendBlockByHash sends the answer and gives it a time by its length, which made gets.
+func (s *Service) sendBlockByHash(stream network.Stream, hash types.Hash, blk block.IBlock, made func(size uint64)) {
 	data, err := encodeBlockChunkPayload(blk)
 	if err == nil {
-		s.hashAnswers.set(place, uint64(len(data)))
+		made(uint64(len(data)))
 		to := readOnWriter{stream, time.Now().Add(v11ChunkTimeout(len(data)))}
 		err = writeEncodedBlockChunk(to, s.cfg.chain.GenesisBlock().Hash(), blk, data)
 	}

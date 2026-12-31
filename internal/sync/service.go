@@ -226,6 +226,7 @@ type Service struct {
 	fetches       bodyFetches // body_fetch.go
 	hashAnswers   hashAnswers // hash_answers.go
 	pushReads     pushReads
+	hashSends     pushReads // answers by hash on other chains
 	gaveWay       gaveWay      // gave_way.go
 	passedBlocks  passedBlocks // passed_blocks.go
 	bodies        bodyAccount  // body_account.go

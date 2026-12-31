@@ -27,7 +27,8 @@ func (s *writeDeadlines) SetWriteDeadline(at time.Time) error {
 
 // Answers by hash have places by peer: an unlisted peer that doesn't read keeps two, all
 // of them together eight, and each ends when its peer doesn't read on. A listed member has
-// its own, a block that isn't here takes none, and other chains have no such bound.
+// its own, a block that isn't here takes none, and other chains have a wider bound of their own
+// and the same time.
 func TestAnswersByHashHavePlaces(t *testing.T) {
 	ask := func(x *boundNet, pid peer.ID, hash types.Hash) (*fakeStream, *writeDeadlines, chan struct{}) {
 		from, to := newFakeStreamPair(pid, "me")
@@ -78,7 +79,8 @@ func TestAnswersByHashHavePlaces(t *testing.T) {
 	y.c.stored[b.Hash()] = b
 	from, st, _ := ask(y, "a", b.Hash())
 	require.Zero(t, code(from))
-	require.Empty(t, st.set)
+	<-st.set
+	require.InDelta(t, hashAnswerStall, <-st.set, float64(time.Second))
 	for _, s := range append(open, from) {
 		_ = s.Close()
 	}

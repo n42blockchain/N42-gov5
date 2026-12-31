@@ -349,17 +349,17 @@ func TestPushReadsPerPeer(t *testing.T) {
 	var p pushReads
 	var leave []func()
 	for range maxPushReads {
-		done, ok := p.enter("a peer")
+		done, ok := p.enter("a peer", maxPushReads)
 		require.True(t, ok)
 		leave = append(leave, done)
 	}
-	_, ok := p.enter("a peer")
+	_, ok := p.enter("a peer", maxPushReads)
 	require.False(t, ok)
-	other, ok := p.enter("another peer")
+	other, ok := p.enter("another peer", maxPushReads)
 	require.True(t, ok)
 	other()
 	leave[0]()
-	_, ok = p.enter("a peer")
+	_, ok = p.enter("a peer", maxPushReads)
 	require.True(t, ok)
 }
 

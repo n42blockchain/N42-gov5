@@ -63,6 +63,13 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 		}()
 		blk, err = s.readPushedBlock(stream, pid, &charge, notify, lookup)
 	} else {
+		leave, ok := s.pushReads.enter(pid, maxOtherBlocks)
+		if !ok {
+			log.Debug("block push: too many blocks of this peer are being read", "peer", pid)
+			_ = stream.Reset()
+			return
+		}
+		defer leave()
 		blk, _, _, err = ReadChunkedBlockPeekHeader(stream, s.cfg.p2p, notify, lookup)
 	}
 	if err != nil {
@@ -98,7 +105,7 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 // stream, so that its sender doesn't go on. The
 // charge for the body is set before the body is read; the caller ends it.
 func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, charge **bodyCharge, notify func(*block.Header), lookup block.TxLookup) (*block.Block, error) {
-	leave, ok := s.pushReads.enter(pid)
+	leave, ok := s.pushReads.enter(pid, maxPushReads)
 	if !ok {
 		_ = stream.Reset()
 		return nil, errors.Join(errHeaderNotTaken, errors.New("too many blocks of this peer are being read"))
@@ -159,16 +166,20 @@ func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, charge **b
 // hash is known.
 const maxPushReads = 8
 
-// pushReads counts the pushed blocks being read, by peer.
+// maxOtherBlocks is, on other chains, how many pushed blocks of one peer are read
+// and imported, and how many blocks are sent to one peer by hash, at one time.
+const maxOtherBlocks = 16
+
+// pushReads counts blocks in work, by peer.
 type pushReads struct {
 	mu gosync.Mutex
 	by map[peer.ID]int
 }
 
-func (p *pushReads) enter(pid peer.ID) (done func(), ok bool) {
+func (p *pushReads) enter(pid peer.ID, most int) (done func(), ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.by[pid] >= maxPushReads {
+	if p.by[pid] >= most {
 		return nil, false
 	}
 	if p.by == nil {
