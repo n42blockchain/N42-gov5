@@ -78,6 +78,10 @@ func TestLeanAlloc(t *testing.T) {
 	}
 	_, _, err := leanAlloc(source, conf.GenesisAlloc{acc: {Balance: "1"}}, &faucet, grant)
 	require.ErrorContains(t, err, "not the dev faucet")
+	for _, bal := range []string{"", "0", "0x0"} {
+		_, _, err = leanAlloc(nil, conf.GenesisAlloc{sys: {Balance: bal, Storage: map[types.Hash]types.Hash{{1}: {2}}}}, &faucet, grant)
+		require.ErrorContains(t, err, "empty account")
+	}
 }
 
 // The tool end to end: the alloc is the system contracts, the grant and the

@@ -141,6 +141,9 @@ func leanAlloc(source, std conf.GenesisAlloc, faucet *types.Address, grant conf.
 				if i == 0 {
 					return nil, nil, fmt.Errorf("the source's genesis account %s holds more than a balance", a.Hex())
 				}
+				if len(acc.Code) == 0 && acc.Nonce == 0 && strings.Trim(acc.Balance, "0x ") == "" {
+					return nil, nil, fmt.Errorf("the standard genesis account %s has storage and nothing else: that is an empty account", a.Hex())
+				}
 				alloc[a] = acc
 				continue
 			}
