@@ -51,6 +51,11 @@ The chain-94 source:
   receipts only to block 11,904,401. Above that the receipts root and the gas
   used of each header are the comparison.
 
+The original chain-94 APoS database has no Prague activation. Standard
+Profile 1 charges 2,640 extra gas across seven transactions through block
+14,803,568. For historical receipt comparison use the
+[offline replay build](../scripts/replay-chain94/README.md) with a fresh target.
+
 ## Genesis and funding file
 
 `replay-p1-genesis` reads the source and writes two files:

@@ -1,0 +1,44 @@
+package replay
+
+import (
+	"fmt"
+	"math/big"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
+)
+
+var chain94Genesis = types.HexToHash("0x138734b7044254e5ecbabf8056f5c2b73cd0847aaa5acac7345507cbeab387b8")
+
+func isChain94(id *big.Int) bool {
+	return id != nil && id.IsUint64() && id.Uint64() == 94
+}
+
+// fast2 gated the calldata floor on PragueTime alone, even with Osaka set.
+func (e *EngineV2) detectChain94Source(tx kv.Tx) error {
+	e.chain94Source = false
+	if !e.profile1() || e.cfg.Profile1Funding == nil || e.cfg.ChainConfig == nil || !isChain94(e.cfg.ChainConfig.ChainID) {
+		return nil
+	}
+	h, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return err
+	}
+	if h != chain94Genesis {
+		return nil
+	}
+	source, err := rawdb.ReadChainConfig(tx, h)
+	if err != nil {
+		return err
+	}
+	if !isChain94(source.ChainID) || source.PragueTime != nil {
+		return fmt.Errorf("unexpected chain 94 source fork configuration")
+	}
+	e.chain94Source = true
+	return nil
+}
+
+func (e *EngineV2) chain94OriginalTx(original bool, timestamp uint64) bool {
+	return e.chain94Source && original && !e.cfg.ChainConfig.IsGlamsterdam(timestamp)
+}

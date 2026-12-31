@@ -1,0 +1,64 @@
+package replay
+
+import (
+	"math/big"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
+)
+
+func chain94TestTx(t *testing.T) kv.RwTx {
+	t.Helper()
+	modules.N42Init()
+	db := mdbx.NewMDBX(log.New()).InMem(t.TempDir()).WithTableCfg(func(kv.TableCfg) kv.TableCfg { return modules.N42TableCfg }).MustOpen()
+	t.Cleanup(db.Close)
+	return memdb.BeginRw(t, db)
+}
+
+func TestChain94Scope(t *testing.T) {
+	tx := chain94TestTx(t)
+	target := &params.ChainConfig{N42Profile: 1, ChainID: big.NewInt(94), AmsterdamTime: big.NewInt(100)}
+	e := EngineV2{cfg: ConfigV2{ChainConfig: target, Profile1Genesis: &conf.Genesis{}, Profile1Funding: &P1Funding{}}}
+	require.NoError(t, e.detectChain94Source(tx))
+	require.False(t, e.chain94Source)
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, chain94Genesis, 0))
+	require.Error(t, e.detectChain94Source(tx))
+	source := &params.ChainConfig{ChainID: big.NewInt(94), OsakaTime: big.NewInt(1)}
+	require.NoError(t, rawdb.WriteChainConfig(tx, chain94Genesis, source))
+	require.NoError(t, e.detectChain94Source(tx))
+	require.True(t, e.chain94OriginalTx(true, 99))
+	require.False(t, e.chain94OriginalTx(false, 99))
+	require.False(t, e.chain94OriginalTx(true, 100))
+	source.PragueTime = big.NewInt(1)
+	require.NoError(t, rawdb.WriteChainConfig(tx, chain94Genesis, source))
+	require.Error(t, e.detectChain94Source(tx))
+	require.False(t, e.chain94Source)
+	target.ChainID = big.NewInt(95)
+	require.NoError(t, e.detectChain94Source(tx))
+	require.False(t, e.chain94Source)
+	target.ChainID = big.NewInt(94)
+	e.cfg.Profile1Funding = nil
+	require.NoError(t, e.detectChain94Source(tx))
+	require.False(t, e.chain94Source)
+}
+
+func TestChain94Resume(t *testing.T) {
+	tx := chain94TestTx(t)
+	e := EngineV2{cfg: ConfigV2{ChainConfig: &params.ChainConfig{ChainID: big.NewInt(94)}}}
+	for _, offline := range []bool{true, false} {
+		e.chain94Source = offline
+		require.NoError(t, e.p1PutRules(tx))
+		require.NoError(t, e.p1CheckTargetRules(tx))
+		e.chain94Source = !offline
+		require.ErrorContains(t, e.p1CheckTargetRules(tx), "rules differ")
+	}
+}

@@ -1,0 +1,55 @@
+package internal
+
+import (
+	"math/big"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/state"
+)
+
+func TestChain94DataFloor(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	to := types.HexToAddress("0xabc1")
+	coinbase := types.HexToAddress("0xabc2")
+	cfg := testStateTransitionChainConfig()
+	h := &block.Header{Number: uint256.NewInt(1), Time: 2, GasLimit: 30000000, BaseFee: uint256.NewInt(7), Difficulty: uint256.NewInt(0)}
+	// Zero bytes reproduce the exact token count of each source input.
+	for _, tokens := range []uint64{108, 108, 108, 24, 20, 48, 24} {
+		for _, source := range []bool{false, true} {
+			for _, limit := range []uint64{25200, 21000 + tokens*4} {
+				_, dbtx := memdb.NewTestTx(t)
+				s := state.New(state.NewPlainState(dbtx, 1))
+				s.AddBalance(from, uint256.NewInt(1000000000000000000))
+				raw := transaction.NewTransaction(0, from, &to, uint256.NewInt(0), limit, uint256.NewInt(9), make([]byte, tokens))
+				tx, err := transaction.SignTx(raw, transaction.NewLondonSigner(big.NewInt(1)), key)
+				require.NoError(t, err)
+				s.Prepare(tx.Hash(), types.Hash{}, 0)
+				var used uint64
+				receipt, _, err := ApplyTransaction(cfg, func(uint64) types.Hash { return types.Hash{} }, nil, &coinbase, new(common.GasPool).AddGas(h.GasLimit), s, state.NewNoopWriter(), h, tx, &used, vm.Config{Chain94SourceTx: source})
+				want := 21000 + 10*tokens
+				if source {
+					want = 21000 + 4*tokens
+				}
+				if limit < want {
+					require.ErrorIs(t, err, ErrIntrinsicGas)
+					continue
+				}
+				require.NoError(t, err)
+				require.EqualValues(t, 1, receipt.Status)
+				require.Equal(t, want, receipt.GasUsed)
+			}
+		}
+	}
+}
