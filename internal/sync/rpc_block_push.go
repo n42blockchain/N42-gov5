@@ -124,19 +124,15 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 	if concurrent {
 		go s.deferredCheck(blk)
 	} else {
-		s.deferredCheck(blk)
+		kept := s.deferredCheck(blk)
 		// P2a: an availability-checked block was handed to the chain's lag
 		// executor, which imports it in parent order off this path and
 		// notifies consensus itself.
 		if s.lagImportQueued(blk) {
 			log.Info("block push: queued for the lag executor", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())
-			// A child that arrived before this block was queued waits in
-			// deferredPending: check it again now, not after this block's
-			// import or the retry timer.
-			s.retryDeferredChildren(blk.Hash())
 			return
 		}
-		if s.waitForInflightParent(blk) {
+		if kept && s.waitForInflightParent(blk) {
 			return
 		}
 	}
@@ -231,36 +227,34 @@ func (s *Service) lagQueuedHash(h types.Hash) bool {
 // inflightParentChildren bounds the children that wait for one parent.
 const inflightParentChildren = 2
 
-// waitForInflightParent keeps a lag-executor block whose check is waiting for
-// its parent off the synchronous import while that parent is in flight here
-// (its push is being handled, or it waits in the lag queue): the parent's
-// queueing retries the child (y18r-2, 2026-12-31: a child 11 ms ahead of its
-// parent's queueing went to InsertChain, and every next block after it). The
-// vote rules are unchanged. After deferredRetryInterval a child that is still
-// not queued is imported as before.
+// waitForInflightParent keeps a lag-executor block whose check was kept for
+// its parent off the synchronous import while that parent is in flight here:
+// its push is being handled, it waits for its own parent, or it is in the lag
+// queue. The parent's queueing retries the child (y18r-2, 2026-12-31: a child
+// 11 ms ahead of its parent's queueing went to InsertChain, and every next
+// block after it). The vote rules are unchanged. After deferredRetryInterval a
+// child that is still not queued is imported as before.
 func (s *Service) waitForInflightParent(blk *block.Block) bool {
 	if !s.lagExecutorOwns(blk) {
 		return false
 	}
 	parent := blk.ParentHash()
-	if _, inflight := s.pushInflight.Load(parent); !inflight && !s.lagQueuedHash(parent) {
+	_, handled := s.pushInflight.Load(parent)
+	_, waits := s.pushWaiting.Load(parent)
+	queued := s.lagQueuedHash(parent)
+	if !handled && !waits && !queued {
 		return false
 	}
 	s.deferredMu.Lock()
-	kids := s.deferredPending[parent]
-	waiting := false
-	for _, c := range kids {
-		if c.Hash() == blk.Hash() {
-			waiting = true
-			break
-		}
-	}
+	children := len(s.deferredPending[parent])
 	s.deferredMu.Unlock()
-	if !waiting || len(kids) > inflightParentChildren {
+	if children > inflightParentChildren {
 		return false
 	}
 	log.Info("block push: parent in flight, waiting for its queue", "number", blk.Number64().Uint64(), "parent", parent.Hex()[:12])
+	s.pushWaiting.Store(blk.Hash(), struct{}{})
 	time.AfterFunc(deferredRetryInterval, func() {
+		defer s.pushWaiting.Delete(blk.Hash())
 		s.retryDeferredChildren(parent)
 		if s.lagImportQueued(blk) || s.cfg.chain.HasBlock(blk.Hash(), blk.Number64().Uint64()) {
 			return
@@ -270,22 +264,27 @@ func (s *Service) waitForInflightParent(blk *block.Block) bool {
 		defer s.pushInflight.Delete(blk.Hash())
 		s.insertPushed(blk)
 	})
+	// The parent may have been queued, and have retried its children, just
+	// before this block was kept.
+	if queued {
+		s.retryDeferredChildren(parent)
+	}
 	return true
 }
 
 // deferredCheck runs the deferred-execution vote check on an arrived block
 // and tells the consensus layer when it passes; a block whose parent is not
-// applied yet is kept and checked again when the parent lands.
-func (s *Service) deferredCheck(blk block.IBlock) {
+// applied yet is kept and checked again when the parent lands (kept).
+func (s *Service) deferredCheck(blk block.IBlock) (kept bool) {
 	checker, ok := s.cfg.chain.(DeferredBlockChecker)
 	if !ok || s.cfg.blockImportNotifier == nil {
-		return
+		return false
 	}
 	if s.syncOwnsHeight(blk.Number64().Uint64()) {
 		// S5 Range: a passing check could unlock a vote on a height this
 		// node has not imported; the sync importer owns it.
 		s.noteLiveSkip("deferred_check", blk.Number64().Uint64(), blk.Hash())
-		return
+		return false
 	}
 	// S39 (docs/QS_BLOCK_TIME_BUDGET.md 6dr/6ds): brackets CheckDeferredBlock's
 	// own call. A block whose parent is not yet applied re-enters this
@@ -303,7 +302,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 		}
 	}
 	if !checked {
-		return
+		return false
 	}
 	if s.profile1Chain() && (err == nil || !retry) {
 		s.p1Verdicts.put(blk.Hash(), err == nil)
@@ -311,7 +310,13 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 	if err == nil {
 		log.Info("deferred check: block passes, vote may proceed before its import", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())
 		s.cfg.blockImportNotifier.NotifyBlockChecked(blk.Hash(), blk.ParentHash())
-		return
+		// The check queued a block of the lag executor: its children, kept
+		// because this parent was not known, can pass now. They need not wait
+		// for its import or the retry timer.
+		if s.lagImportQueued(blk) {
+			s.retryDeferredChildren(blk.Hash())
+		}
+		return false
 	}
 	if retry {
 		parent := blk.ParentHash()
@@ -327,7 +332,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 			delete(s.deferredAttempts, blk.Hash())
 			s.deferredMu.Unlock()
 			log.Debug("deferred check: giving up the pre-import vote for this block", "number", blk.Number64().Uint64(), "err", err)
-			return
+			return false
 		}
 		s.deferredPending[parent] = append(s.deferredPending[parent], blk)
 		s.deferredMu.Unlock()
@@ -337,9 +342,10 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 		// retryDeferredChildren (a fetch, the future queue, the miner's own
 		// write): poll it back on a short timer.
 		time.AfterFunc(deferredRetryInterval, func() { s.retryDeferredChildren(parent) })
-		return
+		return true
 	}
 	log.Warn("deferred check FAILED: not voting for this block", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "err", err)
+	return false
 }
 
 // retryDeferredChildren re-runs the deferred check of the blocks waiting on

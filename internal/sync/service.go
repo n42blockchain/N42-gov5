@@ -137,6 +137,10 @@ type Service struct {
 	// was decoded, re-validated under validateBlockLock and re-imported).
 	pushInflight sync.Map
 
+	// pushWaiting: pushed blocks held off the synchronous import until their
+	// parent is queued for the lag executor (waitForInflightParent).
+	pushWaiting sync.Map
+
 	// stateSync serves the QMDB state-sync protocols (rpc_v11.go).
 	stateSync     *v11.Server
 	stateSyncOnce sync.Once

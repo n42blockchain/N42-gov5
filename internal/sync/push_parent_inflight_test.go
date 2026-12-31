@@ -26,6 +26,7 @@ type parentQueueChain struct {
 	mu       sync.Mutex
 	queued   map[types.Hash]bool
 	inserted []uint64
+	onRetry  func() // runs once, after a check has decided to ask for a retry
 }
 
 func newParentQueueChain(base types.Hash) *parentQueueChain {
@@ -36,11 +37,17 @@ func (c *parentQueueChain) LagExecutorOwns(block.IBlock) bool { return true }
 
 func (c *parentQueueChain) CheckDeferredBlock(blk block.IBlock) (bool, bool, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if blk.ParentHash() != c.base && !c.queued[blk.ParentHash()] {
+		hook := c.onRetry
+		c.onRetry = nil
+		c.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		return true, true, errors.New("parent not known")
 	}
 	c.queued[blk.Hash()] = true
+	c.mu.Unlock()
 	return true, false, nil
 }
 
@@ -113,5 +120,56 @@ func TestPushedChildOfInflightParentFallsBackToImport(t *testing.T) {
 	waitFor(t, 5*deferredRetryInterval, func() bool { return len(chain.insertedCopy()) == 1 })
 	if got := chain.insertedCopy(); got[0] != 21 {
 		t.Fatalf("fallback imported %v, want [21]", got)
+	}
+}
+
+// y19 trial, voter 5 (2026-12-31, blocks 4095-4127): a block whose parent was
+// itself waiting was neither in flight nor queued by the old test, went to
+// InsertChain, and every second block after it waited out the timer. A waiting
+// parent is in flight too, and queueing one block releases the whole line.
+func TestPushedLineBehindAWaitingParentIsQueuedAtOnce(t *testing.T) {
+	base := types.Hash{0x0c}
+	chain := newParentQueueChain(base)
+	svc := &Service{ctx: context.Background(), cfg: &config{chain: chain, blockImportNotifier: &recordingNotifier{}}}
+	n := orderTestBlock(30, base)
+	n1 := orderTestBlock(31, n.Hash())
+	n2 := orderTestBlock(32, n1.Hash())
+	n3 := orderTestBlock(33, n2.Hash())
+
+	svc.pushInflight.Store(n.Hash(), struct{}{})
+	svc.handlePushedBlock(n1, false)
+	svc.handlePushedBlock(n2, false)
+	svc.handlePushedBlock(n3, false)
+	svc.pushInflight.Delete(n.Hash())
+	svc.handlePushedBlock(n, false)
+
+	for _, b := range []*block.Block{n1, n2, n3} {
+		if !chain.LagImportQueued(b.Hash()) {
+			t.Fatalf("block %d was not queued with its parent", b.Number64().Uint64())
+		}
+	}
+	time.Sleep(2 * deferredRetryInterval)
+	if got := chain.insertedCopy(); len(got) != 0 {
+		t.Fatalf("the push handler imported blocks %v the lag executor owns", got)
+	}
+}
+
+// The parent may be queued between the child's failed check and the child's
+// entry in deferredPending: the child must not then wait out the timer.
+func TestPushedChildSeesAParentQueuedDuringItsCheck(t *testing.T) {
+	base := types.Hash{0x0d}
+	chain := newParentQueueChain(base)
+	svc := &Service{ctx: context.Background(), cfg: &config{chain: chain, blockImportNotifier: &recordingNotifier{}}}
+	n := orderTestBlock(40, base)
+	n1 := orderTestBlock(41, n.Hash())
+	chain.onRetry = func() { svc.handlePushedBlock(n, false) }
+
+	svc.handlePushedBlock(n1, false)
+
+	if !chain.LagImportQueued(n1.Hash()) {
+		t.Fatal("the child was not queued although its parent already is")
+	}
+	if got := chain.insertedCopy(); len(got) != 0 {
+		t.Fatalf("the push handler imported blocks %v the lag executor owns", got)
 	}
 }
