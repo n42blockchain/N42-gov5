@@ -396,26 +396,69 @@ func (h *EthHandler) runPeer(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter, versi
 	}
 
 	// Message loop. A ReadMsg error means the connection itself is gone → exit
-	// (cleanly for a peer-initiated shutdown). But a per-message HANDLING error
-	// (e.g. a response we couldn't decode, an unexpected request shape) must NOT
-	// tear the connection down: we're a receive-only stub, so the robust behavior
-	// is Discard+continue. Dropping the peer on message content was a needless
-	// source of "subprotocol error" churn and starves the downloader of peers.
+	// (cleanly for a peer-initiated shutdown). A per-message HANDLING error
+	// (e.g. a response we couldn't decode, an unexpected request shape) does NOT
+	// tear the connection down: that was a needless source of "subprotocol
+	// error" churn and starves the downloader of peers. Only a clear breach of
+	// the protocol (errProtocolBreach) ends the connection.
+	announced := make(announcedTxs)
 	for {
 		msg, err := rw.ReadMsg()
 		if err != nil {
 			return cleanExit(err)
 		}
-		if err := h.handleMessage(peer, rw, msg, version); err != nil {
-			log.Debug("devp2p message handling error (ignored — stub never disconnects on a message)",
+		if err := h.handleMessage(peer, rw, msg, version, announced); err != nil {
+			if errors.Is(err, errProtocolBreach) {
+				return err
+			}
+			log.Debug("devp2p message handling error (ignored)",
 				"peer", peer.ID().String()[:16], "msg", msg.Code, "err", err)
 			// keep the peer
 		}
 	}
 }
 
+// errProtocolBreach marks a message that only a faulty or hostile peer sends;
+// the peer is disconnected.
+var errProtocolBreach = errors.New("breach of protocol")
+
+const (
+	// maxAnnouncedTxs bounds the announcements remembered for one peer.
+	maxAnnouncedTxs = 32768
+	// txSizeTolerance allows for clients that announce a slightly different
+	// encoding of the transaction than they serve.
+	txSizeTolerance = 8
+)
+
+// announcedTxs holds the type and size a peer announced for the transactions
+// requested from it. It belongs to the message loop of that peer.
+type announcedTxs map[types.Hash]announcedTx
+
+type announcedTx struct {
+	kind byte
+	size uint32
+}
+
+// check compares a served transaction with its announcement and forgets the
+// announcement.
+func (a announcedTxs) check(tx *transaction.Transaction, size int) error {
+	hash := tx.Hash()
+	ann, ok := a[hash]
+	if !ok {
+		return nil
+	}
+	delete(a, hash)
+	if ann.kind != tx.Type() {
+		return fmt.Errorf("%w: transaction %s announced as type %d, served as type %d", errProtocolBreach, hash, ann.kind, tx.Type())
+	}
+	if diff := int64(ann.size) - int64(size); diff > txSizeTolerance || diff < -txSizeTolerance {
+		return fmt.Errorf("%w: transaction %s announced with %d bytes, served with %d", errProtocolBreach, hash, ann.size, size)
+	}
+	return nil
+}
+
 // handleMessage routes an incoming message to the appropriate handler.
-func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter, msg gethp2p.Msg, version uint) error {
+func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter, msg gethp2p.Msg, version uint, announced announcedTxs) error {
 	defer msg.Discard()
 	peerID := peer.ID().String()
 
@@ -436,7 +479,7 @@ func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter,
 		if err := msg.Decode(&packet); err != nil {
 			return fmt.Errorf("decode Transactions: %w", err)
 		}
-		return h.acceptPooledTransactions(packet)
+		return h.acceptPooledTransactions(packet, nil)
 
 	case 3:
 		return h.handleGetBlockHeaders(rw, msg)
@@ -485,9 +528,13 @@ func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter,
 			return nil
 		}
 		hashes := make([]types.Hash, 0, len(packet.Hashes))
-		for _, hash := range packet.Hashes {
+		if len(announced)+len(packet.Hashes) > maxAnnouncedTxs {
+			clear(announced)
+		}
+		for i, hash := range packet.Hashes {
 			if !h.txpool.Has(hash) {
 				hashes = append(hashes, hash)
+				announced[hash] = announcedTx{kind: packet.Types[i], size: packet.Sizes[i]}
 			}
 		}
 		if len(hashes) == 0 {
@@ -507,7 +554,7 @@ func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter,
 		if err := msg.Decode(&packet); err != nil {
 			return fmt.Errorf("decode PooledTransactions: %w", err)
 		}
-		return h.acceptPooledTransactions(packet.Transactions)
+		return h.acceptPooledTransactions(packet.Transactions, announced)
 
 	case 16:
 		var resp blockReceiptsPacket
@@ -520,7 +567,14 @@ func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter,
 		return nil
 
 	case 17:
-		return nil // eth/69 range update, log only
+		var packet eth69.BlockRangeUpdatePacket
+		if err := msg.Decode(&packet); err != nil {
+			return fmt.Errorf("decode BlockRangeUpdate: %w", err)
+		}
+		if packet.EarliestBlock > packet.LatestBlock || packet.LatestBlockHash == (types.Hash{}) {
+			return fmt.Errorf("%w: %w", errProtocolBreach, eth69.ErrInvalidBlockRangeUpdate)
+		}
+		return nil // nothing uses the range yet
 
 	case eth69.GetBlockAccessListsMsg:
 		// 0x12 GetBlockAccessLists — serve the out-of-band EIP-7928 BALs.
@@ -589,22 +643,29 @@ func pooledTransactionRawValue(encoded []byte) (rlp.RawValue, error) {
 	return rlp.RawValue(wrapped), err
 }
 
-func decodePooledTransactionRaw(raw rlp.RawValue) (*transaction.Transaction, error) {
+// decodePooledTransactionRaw returns the transaction and the size of its
+// consensus encoding, the size that eth/68 announces.
+func decodePooledTransactionRaw(raw rlp.RawValue) (*transaction.Transaction, int, error) {
 	encoded := []byte(raw)
 	if len(encoded) == 0 {
-		return nil, errors.New("empty pooled transaction")
+		return nil, 0, errors.New("empty pooled transaction")
 	}
 	if encoded[0] < 0xc0 {
 		var typed []byte
 		if err := rlp.DecodeBytes(encoded, &typed); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		encoded = typed
 	}
-	return transaction.DecodeEthereumTransaction(encoded)
+	tx, err := transaction.DecodeEthereumTransaction(encoded)
+	return tx, len(encoded), err
 }
 
-func (h *EthHandler) acceptPooledTransactions(rawTxs []rlp.RawValue) error {
+// acceptPooledTransactions adds the valid transactions to the pool. announced is
+// set for the answer to a request: a transaction that differs from its
+// announcement, or a blob transaction whose sidecar is missing or false, is then
+// a breach of protocol. The other transactions are added all the same.
+func (h *EthHandler) acceptPooledTransactions(rawTxs []rlp.RawValue, announced announcedTxs) error {
 	if h.txpool == nil || len(rawTxs) == 0 {
 		return nil
 	}
@@ -617,13 +678,21 @@ func (h *EthHandler) acceptPooledTransactions(rawTxs []rlp.RawValue) error {
 	// whose cell proofs verify; before Osaka a version-0 sidecar.
 	osaka := h.chainConfig != nil && h.chainConfig.IsOsaka(head.Time)
 	txs := make([]*transaction.Transaction, 0, len(rawTxs))
+	var breach error
 	for _, raw := range rawTxs {
-		tx, err := decodePooledTransactionRaw(raw)
+		tx, size, err := decodePooledTransactionRaw(raw)
 		if err != nil {
+			continue
+		}
+		if err := announced.check(tx, size); err != nil {
+			breach = err
 			continue
 		}
 		if err := kzg.ValidatePooledBlobTx(tx, osaka); err != nil {
 			log.Debug("eth: dropping pooled blob transaction", "hash", tx.Hash(), "err", err)
+			if announced != nil && falseSidecar(err) {
+				breach = fmt.Errorf("%w: blob transaction %s: %w", errProtocolBreach, tx.Hash(), err)
+			}
 			continue
 		}
 		from, err := transaction.Sender(signer, tx)
@@ -636,7 +705,15 @@ func (h *EthHandler) acceptPooledTransactions(rawTxs []rlp.RawValue) error {
 	if len(txs) > 0 {
 		h.txpool.AddRemotes(txs)
 	}
-	return nil
+	return breach
+}
+
+// falseSidecar reports whether a blob transaction failed in a way that does not
+// depend on the fork at the local head, which an honest peer may see
+// differently, or on the local setup.
+func falseSidecar(err error) bool {
+	return !errors.Is(err, kzg.ErrSidecarVersion) && !errors.Is(err, kzg.ErrTooManyBlobs) &&
+		!errors.Is(err, kzg.ErrContextNotInitialized)
 }
 
 // maxTxAnnouncePacket is the most hashes sent in one announcement (the eth

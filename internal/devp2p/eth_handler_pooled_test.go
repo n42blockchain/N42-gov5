@@ -2,6 +2,7 @@ package devp2p
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	gethp2p "github.com/ethereum/go-ethereum/p2p"
@@ -77,12 +78,15 @@ func TestPooledTransactionRawValueRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, err := decodePooledTransactionRaw(raw)
+	decoded, size, err := decodePooledTransactionRaw(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if decoded.Hash() != signed.Hash() {
 		t.Fatalf("decoded hash = %s, want %s", decoded.Hash(), signed.Hash())
+	}
+	if size != len(encoded) {
+		t.Fatalf("size = %d, want %d", size, len(encoded))
 	}
 }
 
@@ -90,7 +94,7 @@ func TestPooledTransactionRawValueRejectsEmpty(t *testing.T) {
 	if _, err := pooledTransactionRawValue(nil); err == nil {
 		t.Fatal("expected error for empty encoded transaction")
 	}
-	if _, err := decodePooledTransactionRaw(nil); err == nil {
+	if _, _, err := decodePooledTransactionRaw(nil); err == nil {
 		t.Fatal("expected error for empty raw value")
 	}
 }
@@ -184,7 +188,7 @@ func TestAcceptPooledTransactionsAddsValidAndSkipsMalformed(t *testing.T) {
 	pool := &pooledTxPoolStub{byHash: map[types.Hash]*transaction.Transaction{}}
 	h := &EthHandler{txpool: pool, provider: acceptPooledHeadStub{}}
 
-	if err := h.acceptPooledTransactions([]rlp.RawValue{good, {0x80}}); err != nil {
+	if err := h.acceptPooledTransactions([]rlp.RawValue{good, {0x80}}, nil); err != nil {
 		t.Fatalf("acceptPooledTransactions() error = %v", err)
 	}
 	if len(pool.added) != 1 {
@@ -197,7 +201,7 @@ func TestAcceptPooledTransactionsAddsValidAndSkipsMalformed(t *testing.T) {
 
 func TestAcceptPooledTransactionsNoopWithoutTxPool(t *testing.T) {
 	h := &EthHandler{}
-	if err := h.acceptPooledTransactions([]rlp.RawValue{{0xc0}}); err != nil {
+	if err := h.acceptPooledTransactions([]rlp.RawValue{{0xc0}}, nil); err != nil {
 		t.Fatalf("acceptPooledTransactions() error = %v, want nil", err)
 	}
 }
@@ -262,6 +266,57 @@ func TestAnnouncePooledTransactionsBatches(t *testing.T) {
 		}
 		if len(packet.Hashes) != want || len(packet.Types) != want || len(packet.Sizes) != want {
 			t.Fatalf("announced %d hashes, want %d", len(packet.Hashes), want)
+		}
+	}
+}
+
+func TestPooledTransactionMustMatchAnnouncement(t *testing.T) {
+	encoded, err := transaction.EncodeEthereumPooledTransaction(pooledTestSignedTx(t, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, size, err := decodePooledTransactionRaw(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		kind   byte
+		size   int
+		breach bool
+	}{
+		{"as announced", tx.Type(), size, false},
+		{"within the tolerance", tx.Type(), size + txSizeTolerance, false},
+		{"wrong size", tx.Type(), size + txSizeTolerance + 1, true},
+		{"wrong type", transaction.BlobTxType, size, true},
+	} {
+		pool := &pooledTxPoolStub{byHash: map[types.Hash]*transaction.Transaction{}}
+		h := &EthHandler{txpool: pool, provider: acceptPooledHeadStub{}}
+		rw1, rw2 := gethp2p.MsgPipe()
+		go func() { // the request that follows the announcement
+			if msg, err := rw2.ReadMsg(); err == nil {
+				_ = msg.Discard()
+			}
+		}()
+		announced := announcedTxs{}
+		ann := eth69.NewPooledTransactionHashesPacket{Types: []byte{tc.kind}, Sizes: []uint32{uint32(tc.size)}, Hashes: []types.Hash{tx.Hash()}}
+		payload, err := rlp.EncodeToBytes(&ann)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.handleMessage(dispatchTestPeer(), rw1, rawMsg(8, payload), 69, announced); err != nil {
+			t.Fatal(err)
+		}
+		rw1.Close()
+		err = h.acceptPooledTransactions([]rlp.RawValue{encoded}, announced)
+		if got := errors.Is(err, errProtocolBreach); got != tc.breach {
+			t.Errorf("%s: breach = %v (%v), want %v", tc.name, got, err, tc.breach)
+		}
+		if added := len(pool.added) == 1; added == tc.breach {
+			t.Errorf("%s: added = %v", tc.name, added)
+		}
+		if len(announced) != 0 {
+			t.Errorf("%s: the announcement is still remembered", tc.name)
 		}
 	}
 }
