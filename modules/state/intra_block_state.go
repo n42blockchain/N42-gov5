@@ -2064,6 +2064,12 @@ func (sdb *IntraBlockState) DirtyAccountData() (
 	return
 }
 
+// WipedStorage returns the storage addr had before this block if the block
+// destroyed it, also when the account was created again afterwards.
+func (sdb *IntraBlockState) WipedStorage(addr types.Address) map[types.Hash]uint256.Int {
+	return sdb.activeWipedSlots(addr)
+}
+
 func (sdb *IntraBlockState) HasSelfdestructed(addr types.Address) bool {
 	stateObject := sdb.getStateObject(addr)
 	if stateObject == nil || stateObject.deleted {

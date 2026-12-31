@@ -318,7 +318,7 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 		header.ReceiptHash = ethel.EthReceiptHash(receipts)
 		header.Bloom = block.CreateBloom(receipts)
 		concreteBlock.WithSeal(header)
-		accounts, storage := ibs.DirtyAccountData()
+		accounts, storage := overlayWrites(ibs)
 		nextState = mergeEngineStateOverlay(parentState, parentHeader.Number.Uint64(), accounts, storage, ibs.CodeHashes())
 		executedReceipts = cloneReceipts(receipts)
 		return nil
@@ -778,6 +778,25 @@ func newOverlayStateView(db kv.RwDB, tx kv.Tx, blockNumber uint64, overlayState 
 	return stateReader, state.New(stateReader), nil
 }
 
+// overlayWrites returns the block's writes for an overlay. The old slots of an
+// account that the block destroyed are among them as emptied: when the account
+// is created again, there or in a later block, its row doesn't tell that they
+// are gone.
+func overlayWrites(ibs *state.IntraBlockState) (map[types.Address][]byte, map[types.Address]map[types.Hash][]byte) {
+	accounts, storage := ibs.DirtyAccountData()
+	for addr := range accounts {
+		for slot := range ibs.WipedStorage(addr) {
+			if storage[addr] == nil {
+				storage[addr] = make(map[types.Hash][]byte)
+			}
+			if _, written := storage[addr][slot]; !written {
+				storage[addr][slot] = nil
+			}
+		}
+	}
+	return accounts, storage
+}
+
 func applyEngineStateOverlayToTx(tx kv.RwTx, overlayState *engineStateOverlay) error {
 	if tx == nil || overlayState == nil {
 		return nil
@@ -940,6 +959,9 @@ func (merged *engineStateOverlay) applyWrites(accounts map[types.Address][]byte,
 	for addr, accountData := range accounts {
 		if accountData == nil {
 			merged.accounts[addr] = nil
+			for slot := range merged.storage[addr] { // written by an earlier block
+				merged.storage[addr][slot] = nil
+			}
 			continue
 		}
 		merged.accounts[addr] = append([]byte(nil), accountData...)
