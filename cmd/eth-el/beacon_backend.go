@@ -79,10 +79,12 @@ type ethELBackend struct {
 	provider chaindbProvider
 	exec     executionProvider
 
-	// initOnce / engineV4 / stateAdpt / initErr — lazily built on
-	// first ExecutePayload / UpdateForkchoice call. Building eagerly
-	// would fail when Node.Start hasn't opened RwDB yet.
-	initOnce   sync.Once
+	// engineV4 / stateAdpt / initErr — lazily built on first
+	// ExecutePayload / UpdateForkchoice call. Building eagerly
+	// would fail when Node.Start hasn't opened RwDB yet. initMu guards
+	// initDone, which is set once the outcome is final.
+	initMu     sync.Mutex
+	initDone   bool
 	apiCore    *api.API
 	engineV4   *api.EngineAPIv4
 	engineV1   *api.EngineAPIV1
@@ -187,59 +189,67 @@ var errExecutionLayerNotReady = errors.New(
 // internal/ethel/engineapi/service.go so the in-process path here and
 // the auth-RPC HTTP path produce the same execution semantics.
 func (b *ethELBackend) initAPIs() error {
-	b.initOnce.Do(func() {
-		if b.exec == nil {
-			b.initErr = errExecutionLayerNotReady
-			return
-		}
-		rwdb := b.exec.RwDB()
-		if rwdb == nil {
-			b.initErr = errors.New("eth-el: RwDB not opened yet")
-			return
-		}
-		if err := ethel.CheckPlainState(rwdb); err != nil {
-			b.initErr = err
-			return
-		}
-		chainCfg := b.exec.ChainConfig()
-		engine := b.exec.Engine()
-		fz := b.exec.OutFreezer()
-		if chainCfg == nil || engine == nil {
-			b.initErr = errors.New("eth-el: chainCfg or engine missing on executionProvider")
-			return
-		}
-
-		b.apiCore = api.NewAPI(nil, rwdb, engine, nil, nil, chainCfg)
-		b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine)
-		if d, ok := b.exec.(interface{ HeaderFreezerDir() string }); ok {
-			// Open as long as the process runs, like the backend.
-			if headers := ethel.OpenBlockHashHeaders(d.HeaderFreezerDir()); headers != nil {
-				b.stateAdpt.SetHeaderHashReader(headers)
-			}
-		}
-
-		apis := api.EngineAPIs(b.apiCore)
-		for _, a := range apis {
-			switch svc := a.Service.(type) {
-			case *api.EngineAPIV1:
-				svc.SetStateAdapter(b.stateAdpt)
-				svc.EnableEthELReorgDepth()
-				b.engineV1 = svc
-			case *api.EngineAPIBlob:
-				svc.SetStateAdapter(b.stateAdpt)
-				svc.EnableEthELReorgDepth()
-				b.engineBlob = svc
-			case *api.EngineAPIv4:
-				svc.SetStateAdapter(b.stateAdpt)
-				svc.EnableEthELReorgDepth()
-				b.engineV4 = svc
-			}
-		}
-		if b.engineV4 == nil || b.engineV1 == nil || b.engineBlob == nil {
-			b.initErr = errors.New("eth-el: api.EngineAPIs() returned an incomplete set")
-		}
-	})
+	b.initMu.Lock()
+	defer b.initMu.Unlock()
+	if !b.initDone {
+		b.initErr = b.buildAPIs()
+		b.initDone = !errors.Is(b.initErr, errStorageNotOpen)
+	}
 	return b.initErr
+}
+
+// errStorageNotOpen: Node.Start is still opening the storage. The next call
+// tries again; every other outcome of buildAPIs is final.
+var errStorageNotOpen = errors.New("eth-el: storage not opened yet")
+
+func (b *ethELBackend) buildAPIs() error {
+	if b.exec == nil {
+		return errExecutionLayerNotReady
+	}
+	// The freezer is opened after the database, and the API keeps both.
+	rwdb, fz := b.exec.RwDB(), b.exec.OutFreezer()
+	if rwdb == nil || fz == nil {
+		return errStorageNotOpen
+	}
+	if err := ethel.CheckPlainState(rwdb); err != nil {
+		return err
+	}
+	chainCfg := b.exec.ChainConfig()
+	engine := b.exec.Engine()
+	if chainCfg == nil || engine == nil {
+		return errors.New("eth-el: chainCfg or engine missing on executionProvider")
+	}
+
+	b.apiCore = api.NewAPI(nil, rwdb, engine, nil, nil, chainCfg)
+	b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine)
+	if d, ok := b.exec.(interface{ HeaderFreezerDir() string }); ok {
+		// Open as long as the process runs, like the backend.
+		if headers := ethel.OpenBlockHashHeaders(d.HeaderFreezerDir()); headers != nil {
+			b.stateAdpt.SetHeaderHashReader(headers)
+		}
+	}
+
+	apis := api.EngineAPIs(b.apiCore)
+	for _, a := range apis {
+		switch svc := a.Service.(type) {
+		case *api.EngineAPIV1:
+			svc.SetStateAdapter(b.stateAdpt)
+			svc.EnableEthELReorgDepth()
+			b.engineV1 = svc
+		case *api.EngineAPIBlob:
+			svc.SetStateAdapter(b.stateAdpt)
+			svc.EnableEthELReorgDepth()
+			b.engineBlob = svc
+		case *api.EngineAPIv4:
+			svc.SetStateAdapter(b.stateAdpt)
+			svc.EnableEthELReorgDepth()
+			b.engineV4 = svc
+		}
+	}
+	if b.engineV4 == nil || b.engineV1 == nil || b.engineBlob == nil {
+		return errors.New("eth-el: api.EngineAPIs() returned an incomplete set")
+	}
+	return nil
 }
 
 // ExecutePayload — Phase 7.1.1.b real implementation. Converts the

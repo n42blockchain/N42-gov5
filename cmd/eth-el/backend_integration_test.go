@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -120,9 +122,77 @@ func TestPhase71_BackendInProcess_InitAPIsSucceeds(t *testing.T) {
 		t.Errorf("apiCore not built")
 	}
 
-	// Second call must be a no-op (sync.Once).
+	// Second call must be a no-op.
 	if err := backend.initAPIs(); err != nil {
 		t.Errorf("second initAPIs: %v", err)
+	}
+}
+
+// openingProvider is a node whose storage opens step by step.
+type openingProvider struct {
+	*realExecProvider
+	db, freezer bool
+	engines     atomic.Int32
+}
+
+func (p *openingProvider) RwDB() kv.RwDB {
+	if !p.db {
+		return nil
+	}
+	return p.rw
+}
+
+func (p *openingProvider) OutFreezer() *freezer.Freezer {
+	if !p.freezer {
+		return nil
+	}
+	return p.frz
+}
+
+func (p *openingProvider) Engine() consensus.Engine {
+	p.engines.Add(1)
+	return p.engine
+}
+
+// A consensus layer that asks while the storage is still being opened is told
+// so, and gets its answer once the storage is there.
+func TestBackendInitAPIsAfterStorageOpens(t *testing.T) {
+	prov := &openingProvider{realExecProvider: newRealExecProvider(t)}
+	backend := newEthELBackendWith(prov, prov)
+	for _, step := range []func(){func() {}, func() { prov.db = true }} {
+		step()
+		if err := backend.initAPIs(); !errors.Is(err, errStorageNotOpen) {
+			t.Fatalf("database %v, freezer %v: got %v", prov.db, prov.freezer, err)
+		}
+	}
+	prov.freezer = true
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := backend.initAPIs(); err != nil || backend.engineV4 == nil {
+				t.Errorf("storage open: engine %v, err %v", backend.engineV4, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := prov.engines.Load(); n != 1 {
+		t.Fatalf("built %d times", n)
+	}
+}
+
+// Any other failure is final, as asking again can't mend it.
+func TestBackendInitAPIsKeepsOtherFailures(t *testing.T) {
+	prov := &openingProvider{realExecProvider: newRealExecProvider(t), db: true, freezer: true}
+	engine := prov.engine
+	prov.engine = nil
+	backend := newEthELBackendWith(prov, prov)
+	first := backend.initAPIs()
+	prov.engine = engine
+	if again := backend.initAPIs(); first == nil || again != first {
+		t.Fatalf("first %v, then %v", first, again)
 	}
 }
 
