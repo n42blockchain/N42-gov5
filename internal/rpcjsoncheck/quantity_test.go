@@ -26,11 +26,9 @@ import (
 	"github.com/n42blockchain/N42/internal/distributed/coprocessor"
 	"github.com/n42blockchain/N42/internal/ethel/engineapi"
 	"github.com/n42blockchain/N42/internal/ethel/publicrpc"
-	"github.com/n42blockchain/N42/internal/mev"
 	"github.com/n42blockchain/N42/internal/mobileverify"
 	"github.com/n42blockchain/N42/internal/tracers"
 	"github.com/n42blockchain/N42/internal/tracers/logger"
-	"github.com/n42blockchain/N42/internal/txspool/encrypted"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -72,9 +70,8 @@ var hexEncoded = []any{
 	apos.MinedBlock{}, apos.MinedBlockResponse{}, apos.VerifiedBlockResponse{},
 	apos.RewardResponse{}, apos.RewardResponseValue{}, deposit.Info{},
 	api.UserOperationResult{}, api.SendUserOperationArgs{},
-	mev.BuilderBid{}, mev.ExecutionPayload{},
 	coord.TaskSpec{}, coord.Bid{}, coord.Negotiation{}, coord.AgentInfo{},
-	encrypted.EncryptedTx{}, vm.UserOperation{}, vm.UserOperationV07{}, vm.AATransaction{},
+	vm.UserOperation{}, vm.UserOperationV07{}, vm.AATransaction{},
 	conf.Genesis{},
 }
 
