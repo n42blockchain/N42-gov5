@@ -377,3 +377,76 @@ func TestAdapter_RetainsAlreadyWiredMethods(t *testing.T) {
 		t.Errorf("Ready regression")
 	}
 }
+
+type restartBackend struct {
+	recordingBackend
+	staged depcommon.Hash
+	calls  int
+}
+
+func (b *restartBackend) ExecutePayload(_ context.Context, block *cltypes.Eth1Block, parent *depcommon.Hash, hashes []depcommon.Hash, reqs []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+	b.calls++
+	if block.ParentHash != b.staged {
+		return execution_client.PayloadStatusNotValidated, nil
+	}
+	if parent == nil || *parent != (depcommon.Hash{9}) || len(hashes) != 1 || hashes[0] != (depcommon.Hash{8}) || len(reqs) != 1 || string(reqs[0]) != "req" {
+		return execution_client.PayloadStatusInvalidated, errors.New("missing payload inputs")
+	}
+	b.staged = block.BlockHash
+	return execution_client.PayloadStatusValidated, nil
+}
+
+func (b *restartBackend) UpdateForkchoice(_ context.Context, _, _, head depcommon.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+	if head != b.staged {
+		return nil, ErrForkchoiceSyncing
+	}
+	return nil, nil
+}
+
+func TestReplayStagedParentAfterELRestart(t *testing.T) {
+	b := new(restartBackend)
+	a := New(b)
+	parent := depcommon.Hash{9}
+	send := func(n, prev byte) {
+		t.Helper()
+		_, err := a.NewPayload(t.Context(), &cltypes.Eth1Block{BlockHash: depcommon.Hash{n}, ParentHash: depcommon.Hash{prev}}, &parent, []depcommon.Hash{{8}}, []hexutil.Bytes{[]byte("req")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(1, 0)
+	b.staged = depcommon.Hash{} // EL restarted after newPayload but before forkchoiceUpdated.
+	send(2, 1)
+	send(3, 1) // competing child must not be replayed
+	var zero depcommon.Hash
+	_, err := a.ForkChoiceUpdate(t.Context(), zero, zero, depcommon.Hash{2}, nil, clparams.GloasVersion)
+	if err != nil || b.staged != (depcommon.Hash{2}) || b.calls != 5 {
+		t.Fatalf("head %x, calls %d, err %v", b.staged, b.calls, err)
+	}
+}
+
+func TestPendingPayloadWindow(t *testing.T) {
+	b := &recordingBackend{execStatus: execution_client.PayloadStatusValidated}
+	a := New(b)
+	var zero depcommon.Hash
+	for n := 1; n <= maxPendingPayloads+1; n++ {
+		block := &cltypes.Eth1Block{BlockHash: depcommon.Hash{byte(n)}}
+		if _, err := a.NewPayload(t.Context(), block, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.pending.Len() != maxPendingPayloads || a.pending.Contains(depcommon.Hash{1}) {
+		t.Fatal("unbounded pending payloads")
+	}
+	head := depcommon.Hash{2}
+	b.fcuErr = ErrForkchoiceSyncing
+	b.execStatus = execution_client.PayloadStatusInvalidated
+	if _, err := a.ForkChoiceUpdate(t.Context(), zero, zero, head, nil, clparams.GloasVersion); err == nil || a.pending.Contains(head) {
+		t.Fatal("invalid payload retained or acknowledged")
+	}
+	b.fcuErr = nil
+	head = depcommon.Hash{3}
+	if _, err := a.ForkChoiceUpdate(t.Context(), zero, zero, head, nil, clparams.GloasVersion); err != nil || a.pending.Contains(head) {
+		t.Fatal("adopted payload retained")
+	}
+}

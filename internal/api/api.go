@@ -754,8 +754,8 @@ func (n *API) overlayState(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) *s
 	if blk == nil {
 		return nil
 	}
-	overlayState := n.engineOverlay.stateOverlayByHash(hash)
-	if overlayState == nil {
+	overlayState, err := n.engineOverlay.stateOverlayByHash(hash)
+	if err != nil || overlayState == nil || overlayState.checkBase(tx, n.GetChainConfig()) != nil {
 		return nil
 	}
 	_, ibs, err := newOverlayStateView(n.db, tx, uint64FromUint256OrZero(blk.Number64()), overlayState)

@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -215,12 +216,8 @@ func TestPhase71_BackendInProcess_UpdateForkchoice_UnknownHead(t *testing.T) {
 
 	head := depcommon.Hash{0xab}
 	_, err := backend.UpdateForkchoice(context.Background(), head, head, head, nil, clparams.ElectraVersion)
-	// Unknown head should yield a non-VALID PayloadID + non-fatal
-	// behaviour. The exact result depends on EngineAPIV1's
-	// resolveForkchoiceState semantics; assert non-panic + non-success.
-	if err == nil {
-		// Some configurations may surface "syncing" status as a nil
-		// error with nil PayloadID; that's also acceptable here.
+	if !errors.Is(err, eladapter.ErrForkchoiceSyncing) {
+		t.Fatalf("unknown head: got %v, want syncing", err)
 	}
 }
 

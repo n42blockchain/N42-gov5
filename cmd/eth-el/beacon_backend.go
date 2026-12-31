@@ -320,7 +320,17 @@ func (b *ethELBackend) UpdateForkchoice(
 		if err != nil {
 			return nil, err
 		}
-		if resp == nil || resp.PayloadID == nil {
+		if resp == nil {
+			return nil, errors.New("eth-el: empty forkchoice response")
+		}
+		switch resp.PayloadStatus.Status {
+		case api.PayloadStatusSyncing:
+			return nil, eladapter.ErrForkchoiceSyncing
+		case api.PayloadStatusValid:
+		default:
+			return nil, fmt.Errorf("eth-el: forkchoice status %q", resp.PayloadStatus.Status)
+		}
+		if resp.PayloadID == nil {
 			return nil, nil
 		}
 		return resp.PayloadID[:], nil

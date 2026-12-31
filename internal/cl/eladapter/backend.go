@@ -27,6 +27,8 @@ import (
 	"errors"
 	"math/big"
 
+	lru "github.com/hashicorp/golang-lru/v2"
+
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	depcommon "github.com/n42blockchain/N42/internal/cl/depshim/common"
@@ -40,6 +42,9 @@ import (
 // ErrNotImplemented is returned by stub methods that have the right
 // signature but no real body yet. See PHASE6_NOTES.md.
 var ErrNotImplemented = errors.New("eladapter: not implemented")
+
+// ErrForkchoiceSyncing means the EL has not adopted the requested head.
+var ErrForkchoiceSyncing = errors.New("eladapter: forkchoice syncing")
 
 // Backend is the narrow surface eladapter needs from the surrounding
 // n42-el runtime. cmd/eth-el/beacon_backend.go provides the
@@ -135,6 +140,18 @@ type Backend interface {
 // every non-stub call to the configured Backend.
 type Adapter struct {
 	backend Backend
+	pending *lru.Cache[depcommon.Hash, pendingPayload]
+}
+
+// newPayload stages blocks in volatile EL memory until forkchoiceUpdated.
+// Keep a short window for a restart between those calls, not a sync history.
+const maxPendingPayloads = 8
+
+type pendingPayload struct {
+	block    *cltypes.Eth1Block
+	parent   *depcommon.Hash
+	hashes   []depcommon.Hash
+	requests []hexutil.Bytes
 }
 
 // New constructs an Adapter around the given Backend, which must be
@@ -143,7 +160,8 @@ func New(backend Backend) *Adapter {
 	if backend == nil {
 		panic("eladapter.New: backend must not be nil")
 	}
-	return &Adapter{backend: backend}
+	pending, _ := lru.New[depcommon.Hash, pendingPayload](maxPendingPayloads)
+	return &Adapter{backend: backend, pending: pending}
 }
 
 // Compile-time assertion that *Adapter satisfies Caplin's ExecutionEngine.
@@ -164,7 +182,11 @@ func (a *Adapter) NewPayload(
 	versionedHashes []depcommon.Hash,
 	executionRequests []hexutil.Bytes,
 ) (execution_client.PayloadStatus, error) {
-	return a.backend.ExecutePayload(ctx, blk, parentBeaconBlockRoot, versionedHashes, executionRequests)
+	status, err := a.backend.ExecutePayload(ctx, blk, parentBeaconBlockRoot, versionedHashes, executionRequests)
+	if blk != nil && status != execution_client.PayloadStatusInvalidated && blk.BlockHash != (depcommon.Hash{}) {
+		a.pending.Add(blk.BlockHash, pendingPayload{blk, parentBeaconBlockRoot, versionedHashes, executionRequests})
+	}
+	return status, err
 }
 
 // ForkChoiceUpdate delegates to Backend.UpdateForkchoice. Phase 7.1.1
@@ -184,7 +206,42 @@ func (a *Adapter) ForkChoiceUpdate(
 	attrs *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
 ) ([]byte, error) {
-	return a.backend.UpdateForkchoice(ctx, finalized, safe, head, attrs, version)
+	id, err := a.backend.UpdateForkchoice(ctx, finalized, safe, head, attrs, version)
+	if attrs == nil && errors.Is(err, ErrForkchoiceSyncing) {
+		// Only replay the selected branch, parent first. Never acknowledge
+		// adoption until the EL accepts the original forkchoice again.
+		var branch []pendingPayload
+		for hash := head; len(branch) < maxPendingPayloads; {
+			p, ok := a.pending.Peek(hash)
+			if !ok {
+				break
+			}
+			branch = append(branch, p)
+			hash = p.block.ParentHash
+		}
+		if len(branch) == 0 {
+			return nil, err
+		}
+		for i := len(branch) - 1; i >= 0; i-- {
+			p := branch[i]
+			status, replayErr := a.backend.ExecutePayload(ctx, p.block, p.parent, p.hashes, p.requests)
+			if replayErr != nil {
+				return nil, replayErr
+			}
+			if status == execution_client.PayloadStatusInvalidated {
+				a.pending.Remove(p.block.BlockHash)
+				return nil, errors.New("eladapter: invalid replayed payload")
+			}
+			if status != execution_client.PayloadStatusValidated {
+				return nil, err
+			}
+		}
+		id, err = a.backend.UpdateForkchoice(ctx, finalized, safe, head, attrs, version)
+	}
+	if err == nil {
+		a.pending.Remove(head)
+	}
+	return id, err
 }
 
 // --- Insertion path -------------------------------------------------------

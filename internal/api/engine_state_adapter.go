@@ -487,6 +487,33 @@ func (a *EngineStateAdapter) executePayloadDetailedMode(blk *block.Block, parent
 	return a.executePayloadDetailedModeWithParent(blk, types.Hash{}, parentBeaconRoot, expectedRequests, withdrawals, allowMissingExpectedBloom, persist, parentState, false)
 }
 
+var errOverlayBaseMissing = errors.New("missing noncanonical overlay parent")
+
+// checkBase verifies the exact base height. Stored and Engine API header
+// hashes can differ, so accept either representation of the canonical block.
+func (s *engineStateOverlay) checkBase(tx kv.Tx, cfg *params.ChainConfig) error {
+	if s == nil || s.parentHash == (types.Hash{}) {
+		return nil
+	}
+	stored, err := rawdb.ReadCanonicalHash(tx, s.baseBlockNumber)
+	if err != nil {
+		return err
+	}
+	if stored == s.parentHash {
+		return nil
+	}
+	if stored != (types.Hash{}) {
+		hdr, err := rawdb.ReadHeaderByHash(tx, stored)
+		if err != nil {
+			return err
+		}
+		if hdr != nil && ethCompatibleHeaderHash(hdr, cfg) == s.parentHash {
+			return nil
+		}
+	}
+	return errOverlayBaseMissing
+}
+
 func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Block, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, withdrawals []*Withdrawal, allowMissingExpectedBloom, persist bool, parentState *engineStateOverlay, fastVerify bool) (res *enginePayloadExecutionResult, retErr error) {
 	var ibs *state.IntraBlockState
 	// validationError carries the payload's own faults, retErr everything that
@@ -536,10 +563,8 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			}, nil
 		}
 	}
-	// Keep the staged parent's cumulative lineage for the next overlay even
-	// when execution can read this parent directly from canonical storage.
-	// Dropping it here would reduce every newly staged overlay to a one-block
-	// delta, which is insufficient after a later deep reorg unwinds that parent.
+	// Preserve the original parent for diagnostics even if canonical
+	// execution below can use database state directly.
 	overlayParentState := parentState
 
 	// When a batch tx is supplied, run against it and let the caller commit
@@ -573,6 +598,9 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			if storedParentHash != (types.Hash{}) {
 				parentState = nil
 			}
+		}
+		if err := parentState.checkBase(tx, a.chainCfg); err != nil {
+			return nil, err
 		}
 		if parentState != nil && parentState.hasBaseBlockNumber {
 			validationRewindBlockNum = parentState.baseBlockNumber + 1
@@ -1182,7 +1210,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	header.Root = computedRoot
 	blk.WithSeal(header)
 	accounts, storage := ibs.DirtyAccountData()
-	stateOverlay := mergeEngineStateOverlay(overlayParentState, blockNum-1, accounts, storage, ibs.CodeHashes())
+	// Keep just this block's writes. The overlay follows parent hashes on
+	// read so an unwound branch still has its unfinalized ancestors.
+	stateOverlay := mergeEngineStateOverlay(nil, blockNum-1, accounts, storage, ibs.CodeHashes())
+	stateOverlay.parentHash = parentHash
 
 	// N42_NOCOMMIT=1: report a matching payload invalid and roll it back.
 	// A fault-injection hook: compiled in only with -tags testhooks and never

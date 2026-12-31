@@ -298,7 +298,7 @@ func TestWithParentStateRewindsToOverlayBase(t *testing.T) {
 		baseBlockNumber:    0,
 		hasBaseBlockNumber: true,
 	}
-	require.NoError(t, withParentState(db, 2, overlay, func(_ kv.Tx, reader state.StateReader, _ *state.IntraBlockState) error {
+	require.NoError(t, withParentState(db, 2, overlay, nil, func(_ kv.Tx, reader state.StateReader, _ *state.IntraBlockState) error {
 		gotSideAccount, err := reader.ReadAccountData(sideAddr)
 		require.NoError(t, err)
 		require.NotNil(t, gotSideAccount)
