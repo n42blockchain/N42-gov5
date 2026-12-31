@@ -234,6 +234,9 @@ func Validate(cfg *Config) error {
 	if err := cfg.CoprocessorCfg.Validate(); err != nil {
 		return err
 	}
+	if err := cfg.CheckpointCfg.Validate(); err != nil {
+		return err
+	}
 
 	return nil
 }

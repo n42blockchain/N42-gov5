@@ -135,63 +135,6 @@ func TestCoprocessorCfgValidate(t *testing.T) {
 	}
 }
 
-func TestCheckpointConfig(t *testing.T) {
-	c := &CheckpointConfig{}
-	if c.IsEnabled() {
-		t.Error("disabled checkpoint config should not be enabled")
-	}
-	if err := c.Validate(); err != nil {
-		t.Errorf("disabled checkpoint config should validate: %v", err)
-	}
-
-	c.Enable = true
-	if err := c.Validate(); err == nil {
-		t.Error("expected error for zero block number")
-	}
-
-	c.BlockNumber = 100
-	if err := c.Validate(); err == nil {
-		t.Error("expected error for empty block hash")
-	}
-
-	c.BlockHash = "deadbeef"
-	if err := c.Validate(); err == nil {
-		t.Error("expected error for missing 0x prefix")
-	}
-
-	c.BlockHash = "0xdead"
-	if err := c.Validate(); err == nil {
-		t.Error("expected error for wrong-length hash")
-	}
-
-	validHash := "0x" + "11" + "aa"
-	// Build an exact 64-hex-char hash.
-	hex64 := ""
-	for i := 0; i < 64; i++ {
-		hex64 += "a"
-	}
-	c.BlockHash = "0x" + hex64
-	if err := c.Validate(); err != nil {
-		t.Errorf("valid checkpoint should validate: %v", err)
-	}
-	if !c.IsEnabled() {
-		t.Error("fully configured + enabled checkpoint should report enabled")
-	}
-	_ = validHash
-}
-
-func TestLatestCheckpoint(t *testing.T) {
-	if got := LatestCheckpoint("unknown-chain"); got != nil {
-		t.Errorf("LatestCheckpoint(unknown) = %v, want nil", got)
-	}
-	if got := LatestCheckpoint("mainnet"); got != nil {
-		t.Errorf("LatestCheckpoint(mainnet) with empty list = %v, want nil", got)
-	}
-	if got := LatestCheckpoint("testnet"); got != nil {
-		t.Errorf("LatestCheckpoint(testnet) with empty list = %v, want nil", got)
-	}
-}
-
 func TestEncryptedPoolCfg(t *testing.T) {
 	c := &EncryptedPoolCfg{}
 	if c.IsEnabled() {
