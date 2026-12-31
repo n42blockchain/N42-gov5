@@ -387,6 +387,10 @@ func NewRetainList(minLength int) *RetainList {
 func (rl *RetainList) Len() int {
 	return len(rl.hexes)
 }
+
+// Hexes returns the paths in the list, one nibble per byte; not to be changed.
+func (rl *RetainList) Hexes() [][]byte { return rl.hexes }
+
 func (rl *RetainList) Less(i, j int) bool {
 	return bytes.Compare(rl.hexes[i], rl.hexes[j]) < 0
 }

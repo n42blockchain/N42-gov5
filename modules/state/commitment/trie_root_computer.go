@@ -54,6 +54,7 @@ type TrieRootComputer struct {
 	tx          kv.RwTx
 	hasher      hash256
 	incremental bool
+	exact       bool // see SetExactTables
 
 	// writeOnly: staged catch-up. ComputeRoot writes the dirty accounts/storage
 	// to HashedAccounts/HashedStorage (so the next block reads them) but SKIPS
@@ -206,6 +207,11 @@ func (t *TrieRootComputer) SetRwTx(tx kv.RwTx) {
 func (t *TrieRootComputer) SetIncremental(v bool) {
 	t.incremental = v
 }
+
+// SetExactTables makes a serial incremental pass also delete the rows of
+// branches that are gone, so that the trie tables equal those of a whole
+// rebuild. It costs a few seeks per changed key.
+func (t *TrieRootComputer) SetExactTables(v bool) { t.exact = v }
 
 var emptyCodeHash = crypto.Keccak256Hash(nil)
 
@@ -567,7 +573,70 @@ func (t *TrieRootComputer) flushTrieRootSerial(rl *trie.RetainList) (types.Hash,
 		}
 	}
 
+	if t.incremental && t.exact {
+		current := make(map[string]struct{}, len(accTrieUpdates)+len(storTrieUpdates))
+		for _, kv := range append(accTrieUpdates, storTrieUpdates...) {
+			if kv.v != nil {
+				current[string(kv.k)] = struct{}{}
+			}
+		}
+		if err := t.dropStaleNodes(rl, current); err != nil {
+			return types.Hash{}, err
+		}
+	}
 	return root, nil
+}
+
+// dropStaleNodes deletes the trie rows on the changed paths that this pass
+// didn't write: branches that are gone. The loader reports a branch that it
+// builds, not always one that fell to a single child.
+func (t *TrieRootComputer) dropStaleNodes(rl *trie.RetainList, current map[string]struct{}) error {
+	stale := map[string]string{} // row key -> table
+	walk := func(c kv.Cursor, table string, key []byte, from int) error {
+		for l := from; l <= len(key); l++ {
+			k, _, err := c.Seek(key[:l])
+			if err != nil {
+				return err
+			}
+			if !bytes.HasPrefix(k, key[:l]) {
+				return nil // no row here nor below
+			}
+			if _, ok := current[string(k)]; len(k) == l && !ok {
+				stale[string(k)] = table
+			}
+		}
+		return nil
+	}
+	accounts, err := t.tx.Cursor(modules.TrieOfAccounts)
+	if err != nil {
+		return err
+	}
+	defer accounts.Close()
+	storage, err := t.tx.Cursor(modules.TrieOfStorage)
+	if err != nil {
+		return err
+	}
+	defer storage.Close()
+	for _, path := range rl.Hexes() {
+		if len(path) == 2*types.HashLength {
+			err = walk(accounts, modules.TrieOfAccounts, path, 1)
+		} else {
+			key := make([]byte, types.HashLength, len(path)-types.HashLength)
+			for i := range key {
+				key[i] = path[2*i]<<4 | path[2*i+1]
+			}
+			err = walk(storage, modules.TrieOfStorage, append(key, path[2*types.HashLength:]...), types.HashLength)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for key, table := range stale {
+		if err := t.tx.Delete(table, []byte(key)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // diagnose160 isolates an incremental-root divergence (e.g. block 160). Pass A
