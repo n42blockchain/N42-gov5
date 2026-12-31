@@ -77,7 +77,8 @@ func (c *contractChain) contract(salt byte) types.Address {
 // run executes blocks of single letters, separated by spaces, and returns the
 // first bad status: c creates the contract, s and u set slot 1 and 2, z empties
 // slot 1, d destroys the contract; C, S and D do so with a second contract.
-func (c *contractChain) run(t *testing.T, blocks string) string {
+// With restart, every parent is the head and nothing is known of staged writes.
+func (c *contractChain) run(t *testing.T, blocks string, restart bool) string {
 	t.Helper()
 	c.time += 12
 	head, from := c.genesis, crypto.PubkeyToAddress(c.keys[0].PublicKey)
@@ -107,6 +108,12 @@ func (c *contractChain) run(t *testing.T, blocks string) string {
 			nonce++
 			txs = append(txs, tx)
 		}
+		if restart {
+			resp, err := c.engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{HeadBlockHash: head}, nil)
+			require.NoError(t, err)
+			require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
+			clear(c.api.engineOverlay.stateByHash)
+		}
 		c.pool.pending = map[types.Address][]*transaction.Transaction{from: txs}
 		c.time += 12
 		payload := c.fetch(t, c.start(t, head, c.time, 1))
@@ -126,13 +133,14 @@ func (c *contractChain) run(t *testing.T, blocks string) string {
 func TestStagedParentCarriesWipedStorage(t *testing.T) {
 	c := newContractChain(t, 1)
 	for _, blocks := range []string{"cs dc ", "CS D C ", "csu d cu s", "c su dcu dc  "} {
-		require.Empty(t, c.run(t, blocks), "%q", blocks)
+		require.Empty(t, c.run(t, blocks, false), "%q", blocks)
+		require.Empty(t, c.run(t, blocks, true), "%q after a restart", blocks)
 	}
 	for i := 0; i < 150; i++ {
 		blocks := make([]byte, 18)
 		for k := range blocks {
 			blocks[k] = "ccssuzddCSD   "[c.rnd.Intn(14)]
 		}
-		require.Empty(t, c.run(t, string(blocks)), "%q", blocks)
+		require.Empty(t, c.run(t, string(blocks), i%3 == 0), "%q", blocks)
 	}
 }

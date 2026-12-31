@@ -900,7 +900,9 @@ func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateO
 	if err := applyEngineStateOverlayToTx(tx, overlayState); err != nil {
 		return err
 	}
-	var stateReader state.StateReader
+	// The tables hold the parent's state here. This reader can list a contract's
+	// storage, which a payload that destroys and creates one again needs.
+	var stateReader state.StateReader = state.NewPlainStateReader(tx)
 	if rewound || overlayState != nil {
 		if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
 			return fmt.Errorf("clear parent account trie: %w", err)
@@ -911,12 +913,8 @@ func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateO
 		if err := ethel.RebuildHashedState(tx); err != nil {
 			return fmt.Errorf("rebuild parent hashed state: %w", err)
 		}
-		stateReader = state.NewPlainStateReader(tx)
-	} else {
-		stateReader = state.NewPlainState(tx, parentNumber+1)
-		if cache := layered.ExtractCache(db); cache != nil {
-			stateReader = state.NewCachedStateReader(stateReader, cache)
-		}
+	} else if cache := layered.ExtractCache(db); cache != nil {
+		stateReader = state.NewCachedStateReader(stateReader, cache)
 	}
 	ibs := state.New(stateReader)
 	ibs.BeginWriteCodes()
