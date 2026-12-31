@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
@@ -170,8 +171,15 @@ func flags() []cli.Flag {
 	}
 }
 
+// errHashedCanonicalEngine: the Engine API, and Caplin through it, work on the
+// plain state tables, which a hashed-canonical directory does not have.
+var errHashedCanonicalEngine = errors.New("--hashed-canonical can't be used with the Engine API or --caplin.enabled: set --engine.enabled=false (it is on by default) and follow the chain with --eldevp2p.enabled")
+
 func run(c *cli.Context) error {
 	cfg := assembleConfig(c)
+	if c.Bool("hashed-canonical") && (cfg.EngineAPI.Enabled || cfg.Beacon.Enabled) {
+		return errHashedCanonicalEngine
+	}
 	if genesisPath := c.String("genesis"); genesisPath != "" {
 		genesis, err := loadCustomGenesis(genesisPath)
 		if err != nil {

@@ -161,7 +161,7 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 - **重建的上限：** 上一次构建超过 500 ms 就不再重建，此后到达的交易不会进入这个 payload。构建时间随账户总数增长：在同一个 head 上，1,000 个账户约 18 ms，100,000 个约 386 ms，400,000 个约 1.5 s。所以大状态上通常只构建一次。
 - **导入：** 经 Engine API 的 `newPayload` 也随账户总数变慢，100,000 个账户约 0.4 s，400,000 个约 1.7 s。
 - **构建失败：** `forkchoiceUpdated` 对 head 仍回 `VALID`，但不带 `payloadId`，原因写在日志里。
-- **不要同时使用：** `--hashed-canonical` 和 Engine API 不能用在同一个数据目录上。
+- **不要同时使用：** `--hashed-canonical` 和 Engine API（或 `--caplin.enabled`）不能一起用，启动时会被拒绝。`--engine.enabled` 默认为开，所以要写 `--engine.enabled=false`，用 `--eldevp2p.enabled` 跟链。账户只在哈希表里的数据目录，即使漏写 `--hashed-canonical`，Engine API 也不会启动。
 
 以上时间测于 2026-12-31，机器同时有其他负载，只表示量级。
 

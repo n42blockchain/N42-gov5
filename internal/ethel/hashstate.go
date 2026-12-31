@@ -35,6 +35,7 @@ import (
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/trie"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 )
@@ -77,6 +78,34 @@ func CalcStateRoot(tx kv.RwTx) (types.Hash, error) {
 		return types.Hash{}, fmt.Errorf("CalcTrieRoot: %w", err)
 	}
 	return root, nil
+}
+
+// ErrHashedOnlyState is returned for a database whose accounts are only in the
+// hashed tables, as n42-migrate-reth-hashed builds it.
+var ErrHashedOnlyState = errors.New("the state of this data directory is only in the hashed tables; the Engine API needs the plain ones: use --hashed-canonical --engine.enabled=false")
+
+// CheckPlainState returns ErrHashedOnlyState if there are hashed accounts and
+// no plain ones.
+func CheckPlainState(db kv.RoDB) error {
+	return db.View(context.Background(), func(tx kv.Tx) error {
+		var found [2]bool
+		for i, table := range []string{kv.HashedAccounts, modules.Account} {
+			c, err := tx.Cursor(table)
+			if err != nil {
+				return err
+			}
+			k, _, err := c.First()
+			c.Close()
+			if err != nil {
+				return err
+			}
+			found[i] = k != nil
+		}
+		if found[0] && !found[1] {
+			return ErrHashedOnlyState
+		}
+		return nil
+	})
 }
 
 // RebuildHashedState clears and rebuilds HashedAccounts/HashedStorage from

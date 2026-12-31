@@ -197,6 +197,10 @@ func (b *ethELBackend) initAPIs() error {
 			b.initErr = errors.New("eth-el: RwDB not opened yet")
 			return
 		}
+		if err := ethel.CheckPlainState(rwdb); err != nil {
+			b.initErr = err
+			return
+		}
 		chainCfg := b.exec.ChainConfig()
 		engine := b.exec.Engine()
 		fz := b.exec.OutFreezer()

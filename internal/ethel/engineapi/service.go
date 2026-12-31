@@ -104,6 +104,10 @@ func (s *Service) Start(_ context.Context) error {
 		return nil
 	}
 
+	if err := ethel.CheckPlainState(s.db); err != nil {
+		return err
+	}
+
 	jwtSecret, err := loadOrCreateJWTSecret(s.cfg.JWTSecretPath)
 	if err != nil {
 		return fmt.Errorf("jwt secret: %w", err)
