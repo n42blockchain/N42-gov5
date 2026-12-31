@@ -6,9 +6,14 @@
 package borders
 
 import (
+	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/n42blockchain/N42/params"
 )
 
 const module = "github.com/n42blockchain/N42/"
@@ -66,5 +71,41 @@ func TestLibrariesDoNotImportCommands(t *testing.T) {
 	}
 	if seen < 100 {
 		t.Fatalf("only %d library packages listed", seen)
+	}
+}
+
+// TestEnvSwitchTableMatchesTheCode compares params.EnvSwitches with the N42_
+// string literals of the two programs. A name put together at run time is not
+// found.
+func TestEnvSwitchTableMatchesTheCode(t *testing.T) {
+	notSwitches := []string{"N42_DEFERRED_MISMATCH", "N42_STARK_AGGREGATE_V1", "N42_SYNC_LEGACY_"}
+	literal := regexp.MustCompile(`"(N42_[A-Z0-9_]+)"`)
+	inCode := map[string]bool{}
+	files := goList(t, "-deps", "-f",
+		`{{if not .Standard}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .CgoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{end}}`,
+		"./cmd/n42", "./cmd/eth-el")
+	for _, file := range files {
+		if file == "" || strings.HasSuffix(file, "/params/env_switches.go") {
+			continue
+		}
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range literal.FindAllSubmatch(src, -1) {
+			if name := string(m[1]); !slices.Contains(notSwitches, name) {
+				inCode[name] = true
+			}
+		}
+	}
+	for name := range inCode {
+		if !slices.Contains(params.EnvSwitches, name) {
+			t.Errorf("the code names %s, params.EnvSwitches does not", name)
+		}
+	}
+	for _, name := range params.EnvSwitches {
+		if !inCode[name] {
+			t.Errorf("params.EnvSwitches lists %s, which no code names", name)
+		}
 	}
 }

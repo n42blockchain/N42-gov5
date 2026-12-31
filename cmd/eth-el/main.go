@@ -176,6 +176,11 @@ func flags() []cli.Flag {
 var errHashedCanonicalEngine = errors.New("--hashed-canonical can't be used with the Engine API or --caplin.enabled: set --engine.enabled=false (it is on by default) and follow the chain with --eldevp2p.enabled")
 
 func run(c *cli.Context) error {
+	switches, unknown := params.DescribeEnvSwitches(os.Environ())
+	log.Info("N42_ switches", "set", switches)
+	if len(unknown) > 0 {
+		log.Warn("N42_ variables that nothing reads, misspelt?", "names", unknown)
+	}
 	cfg := assembleConfig(c)
 	if c.Bool("hashed-canonical") && (cfg.EngineAPI.Enabled || cfg.Beacon.Enabled) {
 		return errHashedCanonicalEngine
