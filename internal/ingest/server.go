@@ -339,6 +339,21 @@ const (
 	poolBatchBytes        = 1 << 20
 )
 
+// decodeNative decodes a transaction in the native encoding, whose compact form
+// can leave an amount out. The pool and the signer read them all.
+func decodeNative(b []byte) (*transaction.Transaction, error) {
+	tx := new(transaction.Transaction)
+	if err := tx.Unmarshal(b); err != nil {
+		return nil, err
+	}
+	v, r, s := tx.RawSignatureValues()
+	if v == nil || r == nil || s == nil || tx.ChainId() == nil || tx.Value() == nil ||
+		tx.GasPrice() == nil || tx.GasTipCap() == nil || tx.GasFeeCap() == nil {
+		return nil, errors.New("ingest: transaction lacks an amount")
+	}
+	return tx, nil
+}
+
 // readBatch reads and processes one batch of transactions from the
 // connection. It returns the number of successfully injected transactions.
 func (s *Server) readBatch(r io.Reader) (accepted uint32, retErr error) {
@@ -437,8 +452,8 @@ func (s *Server) readBatch(r io.Reader) (accepted uint32, retErr error) {
 		}
 
 		// Decode the transaction.
-		tx := new(transaction.Transaction)
-		if err := tx.Unmarshal(txBuf); err != nil {
+		tx, err := decodeNative(txBuf)
+		if err != nil {
 			s.rejected.Add(1)
 			continue
 		}
@@ -537,8 +552,7 @@ func (s *Server) readHintBatch(r io.Reader, numTxs uint32) (uint32, error) {
 		// the followers' recover stayed at 419 ms.
 		tx, err := transaction.DecodeEthereumTransaction(txBuf)
 		if err != nil {
-			tx = new(transaction.Transaction)
-			if err := tx.Unmarshal(txBuf); err != nil {
+			if tx, err = decodeNative(txBuf); err != nil {
 				s.rejected.Add(1)
 				continue
 			}

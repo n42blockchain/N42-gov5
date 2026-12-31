@@ -148,6 +148,9 @@ func (r *txCompactReader) blob() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n > uint64(len(r.p)) {
+		return nil, fmt.Errorf("compact tx truncated: need %d, have %d", n, len(r.p))
+	}
 	b, err := r.take(int(n))
 	if err != nil {
 		return nil, err
@@ -174,6 +177,10 @@ func (r *txCompactReader) accessList() (AccessList, error) {
 	if err != nil {
 		return nil, err
 	}
+	// An entry takes at least its address and one length byte.
+	if n > uint64(len(r.p)/(types.AddressLength+1)) {
+		return nil, fmt.Errorf("compact tx truncated: %d access list entries in %d bytes", n, len(r.p))
+	}
 	al := make(AccessList, n)
 	for i := range al {
 		b, err := r.take(20)
@@ -184,6 +191,9 @@ func (r *txCompactReader) accessList() (AccessList, error) {
 		nk, err := r.uvarint()
 		if err != nil {
 			return nil, err
+		}
+		if nk > uint64(len(r.p)/types.HashLength) {
+			return nil, fmt.Errorf("compact tx truncated: %d storage keys in %d bytes", nk, len(r.p))
 		}
 		al[i].StorageKeys = make([]types.Hash, nk)
 		for j := range al[i].StorageKeys {
