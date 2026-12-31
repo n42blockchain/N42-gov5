@@ -25,8 +25,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/erigontech/mdbx-go/mdbx"
-
 	"github.com/n42blockchain/N42/lib/common"
 )
 
@@ -48,12 +46,15 @@ func (w RwWrapper) BeginRwNosync(ctx context.Context) (RwTx, error) {
 	return nil, errors.New("BeginRwNosync not implemented")
 }
 
+// maxPageSize is MDBX_MAX_PAGESIZE; the constant of mdbx-go needs cgo.
+const maxPageSize = 64 * 1024
+
 func DefaultPageSize() uint64 {
 	osPageSize := os.Getpagesize()
 	if osPageSize < 4096 { // reduce further may lead to errors (because some data is just big)
 		osPageSize = 4096
-	} else if osPageSize > mdbx.MaxPageSize {
-		osPageSize = mdbx.MaxPageSize
+	} else if osPageSize > maxPageSize {
+		osPageSize = maxPageSize
 	}
 	osPageSize = osPageSize / 4096 * 4096 // ensure it's rounded
 	return uint64(osPageSize)

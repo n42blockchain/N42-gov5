@@ -160,3 +160,18 @@ func VerifyCompressed(_, _, _ []byte) bool {
 func AggregateVerifyMessages(_ common.Signature, _ []common.PublicKey, _ [][]byte) bool {
 	panic(err)
 }
+
+// PrecomputedHash -- stub
+type PrecomputedHash struct{}
+
+// PrecomputeHash -- stub
+func PrecomputeHash(_ []byte) *PrecomputedHash { panic(err) }
+
+// SecretKeyFromRandom32Byte -- stub
+func SecretKeyFromRandom32Byte(_ [32]byte) (common.SecretKey, error) { panic(err) }
+
+// MarshalText -- stub
+func (p PublicKey) MarshalText() ([]byte, error) { panic(err) }
+
+// UnmarshalJSON -- stub
+func (p PublicKey) UnmarshalJSON(_ []byte) error { panic(err) }

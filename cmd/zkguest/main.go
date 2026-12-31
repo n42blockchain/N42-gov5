@@ -20,7 +20,7 @@
 // It reads GuestInput from stdin, re-executes EVM transactions using a
 // witness-backed state reader, and writes GuestOutput to stdout.
 //
-// Build: CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build -tags nosqlite,noboltdb,zkguest ./cmd/zkguest
+// Build: CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build -tags nosqlite,noboltdb,zkguest,blst_disabled ./cmd/zkguest
 package main
 
 import (

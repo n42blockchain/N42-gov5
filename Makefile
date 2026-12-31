@@ -98,7 +98,7 @@ ddn-provider: go-version
 zkguest:
 	@echo "Building RISC-V64 zkVM guest program..."
 	CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build \
-		-tags nosqlite,noboltdb,zkguest \
+		-tags nosqlite,noboltdb,zkguest,blst_disabled \
 		-ldflags "-s -w" -o build/bin/zkguest ./cmd/zkguest
 	@echo "zkguest build done!"
 
