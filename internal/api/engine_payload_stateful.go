@@ -466,14 +466,22 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		log.Warn("stateful engine payload build failed", "err", err)
 		return nil
 	}
-	err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), build)
+	parentNumber := parentHeader.Number.Uint64()
+	var stored func(tx kv.Tx) (bool, error)
+	if a := e.stateAdapter; a != nil {
+		stored = func(tx kv.Tx) (bool, error) {
+			hash, err := a.resolveCanonicalStoredHashAt(tx, parentHash, &parentNumber)
+			return hash != (types.Hash{}), err
+		}
+	}
+	err = withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
 	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
 		// A pool transaction reads the hash of a block whose header this node
 		// lacks. That is no fault of the head, and a payload without pool
 		// transactions is still valid.
 		internalcore.ReportAncestorHashUnknown("build payload", err)
 		pending = nil
-		err = withParentState(db, parentHeader.Number.Uint64(), parentState, e.chainConfig(), build)
+		err = withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
 	}
 	if err != nil {
 		if given != nil {
@@ -881,12 +889,26 @@ func deleteAccountStorageFromTx(tx kv.RwTx, addr types.Address) error {
 }
 
 func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
+	return withStagedOrStoredParentState(db, parentNumber, overlayState, cfg, nil, fn)
+}
+
+// withStagedOrStoredParentState is withParentState for a parent that may be
+// stored by now: if stored says so, the database holds its state and the staged
+// writes aren't needed.
+func withStagedOrStoredParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, stored func(tx kv.Tx) (bool, error), fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if stored != nil && overlayState != nil {
+		if is, err := stored(tx); err != nil {
+			return err
+		} else if is {
+			overlayState = nil
+		}
+	}
 	if err := overlayState.checkBase(tx, cfg); err != nil {
 		return err
 	}
