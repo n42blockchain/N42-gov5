@@ -130,9 +130,22 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 		// notifies consensus itself.
 		if s.lagImportQueued(blk) {
 			log.Info("block push: queued for the lag executor", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())
+			// A child that arrived before this block was queued waits in
+			// deferredPending: check it again now, not after this block's
+			// import or the retry timer.
+			s.retryDeferredChildren(blk.Hash())
+			return
+		}
+		if s.waitForInflightParent(blk) {
 			return
 		}
 	}
+	s.insertPushed(blk)
+}
+
+// insertPushed imports a pushed block on the push path (the block is not the
+// lag executor's, or its check did not queue it) and notifies consensus.
+func (s *Service) insertPushed(blk *block.Block) {
 	// S39 (docs/QS_BLOCK_TIME_BUDGET.md 6dr/6ds): the instant this block is
 	// handed to InsertChain -- the near side of whatever lock/queue wait
 	// sits between here and insertChain's own per-block processing start
@@ -207,8 +220,57 @@ func (s *Service) lagExecutorOwns(blk block.IBlock) bool {
 
 // lagImportQueued reports whether the chain's lag executor holds blk.
 func (s *Service) lagImportQueued(blk block.IBlock) bool {
+	return s.lagQueuedHash(blk.Hash())
+}
+
+func (s *Service) lagQueuedHash(h types.Hash) bool {
 	lq, ok := s.cfg.chain.(interface{ LagImportQueued(types.Hash) bool })
-	return ok && lq.LagImportQueued(blk.Hash())
+	return ok && lq.LagImportQueued(h)
+}
+
+// inflightParentChildren bounds the children that wait for one parent.
+const inflightParentChildren = 2
+
+// waitForInflightParent keeps a lag-executor block whose check is waiting for
+// its parent off the synchronous import while that parent is in flight here
+// (its push is being handled, or it waits in the lag queue): the parent's
+// queueing retries the child (y18r-2, 2026-12-31: a child 11 ms ahead of its
+// parent's queueing went to InsertChain, and every next block after it). The
+// vote rules are unchanged. After deferredRetryInterval a child that is still
+// not queued is imported as before.
+func (s *Service) waitForInflightParent(blk *block.Block) bool {
+	if !s.lagExecutorOwns(blk) {
+		return false
+	}
+	parent := blk.ParentHash()
+	if _, inflight := s.pushInflight.Load(parent); !inflight && !s.lagQueuedHash(parent) {
+		return false
+	}
+	s.deferredMu.Lock()
+	kids := s.deferredPending[parent]
+	waiting := false
+	for _, c := range kids {
+		if c.Hash() == blk.Hash() {
+			waiting = true
+			break
+		}
+	}
+	s.deferredMu.Unlock()
+	if !waiting || len(kids) > inflightParentChildren {
+		return false
+	}
+	log.Info("block push: parent in flight, waiting for its queue", "number", blk.Number64().Uint64(), "parent", parent.Hex()[:12])
+	time.AfterFunc(deferredRetryInterval, func() {
+		s.retryDeferredChildren(parent)
+		if s.lagImportQueued(blk) || s.cfg.chain.HasBlock(blk.Hash(), blk.Number64().Uint64()) {
+			return
+		}
+		log.Info("block push: parent not queued in time, importing here", "number", blk.Number64().Uint64())
+		s.pushInflight.Store(blk.Hash(), struct{}{})
+		defer s.pushInflight.Delete(blk.Hash())
+		s.insertPushed(blk)
+	})
+	return true
 }
 
 // deferredCheck runs the deferred-execution vote check on an arrived block
