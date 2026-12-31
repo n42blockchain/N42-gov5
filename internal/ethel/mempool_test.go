@@ -163,3 +163,34 @@ func newMemoryPoolBlobTransaction(from types.Address, nonce, tip, feeCap, blobFe
 	tx.SetFrom(from)
 	return tx
 }
+
+// The pool counts bytes too, through admission, replacement and removal.
+func TestMemoryTxPoolBoundsBytes(t *testing.T) {
+	pool := NewMemoryTxPool()
+	from := types.HexToAddress("0x1234")
+	data := make([]byte, 16<<20) // shared: only its length counts
+	add := func(nonce, price uint64, data []byte) error {
+		return pool.AddLocal(transaction.NewTransaction(nonce, from, nil, uint256.NewInt(0), 21_000, uint256.NewInt(price), data))
+	}
+	for nonce := range uint64(memoryPoolMaxBytes / len(data)) {
+		if err := add(nonce, 10, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := add(100, 10, []byte{1}); !errors.Is(err, errMemoryPoolFull) {
+		t.Fatalf("one byte over the limit: %v", err)
+	}
+	if err := add(0, 20, append(data[:len(data):len(data)], 1)); !errors.Is(err, errMemoryPoolFull) {
+		t.Fatalf("a replacement one byte over the limit: %v", err)
+	}
+	if err := add(0, 20, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(100, 10, data); err != nil {
+		t.Fatalf("after a smaller replacement: %v", err)
+	}
+	pool.RemoveCanonical([]*transaction.Transaction{transaction.NewTransaction(100, from, nil, uint256.NewInt(0), 21_000, uint256.NewInt(1), nil)})
+	if pool.bytes != 0 || len(pool.byHash) != 0 {
+		t.Fatalf("empty pool counts %d bytes, %d transactions", pool.bytes, len(pool.byHash))
+	}
+}

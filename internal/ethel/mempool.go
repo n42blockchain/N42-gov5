@@ -16,6 +16,7 @@ const (
 	memoryPoolPriceBump       = uint64(10)
 	memoryPoolBlobPriceBump   = uint64(100)
 	memoryPoolMaxTransactions = 4096
+	memoryPoolMaxBytes        = 256 << 20
 )
 
 var (
@@ -30,6 +31,7 @@ type MemoryTxPool struct {
 	mu      sync.RWMutex
 	pending map[types.Address][]*transaction.Transaction
 	byHash  map[types.Hash]*transaction.Transaction
+	bytes   int // memoryPoolSize of every transaction in byHash
 }
 
 func NewMemoryTxPool() *MemoryTxPool {
@@ -87,6 +89,7 @@ func (p *MemoryTxPool) AddLocal(tx *transaction.Transaction) error {
 	if p.byHash[hash] != nil {
 		return nil
 	}
+	size := memoryPoolSize(tx)
 	for i, old := range p.pending[*from] {
 		if old == nil || old.Nonce() != tx.Nonce() {
 			continue
@@ -94,14 +97,20 @@ func (p *MemoryTxPool) AddLocal(tx *transaction.Transaction) error {
 		if !memoryPoolReplacementAllowed(old, tx) {
 			return errMemoryPoolReplaceUnderpriced
 		}
+		grown := p.bytes + size - memoryPoolSize(old)
+		if grown > memoryPoolMaxBytes {
+			return errMemoryPoolFull
+		}
+		p.bytes = grown
 		delete(p.byHash, old.Hash())
 		p.byHash[hash] = tx
 		p.pending[*from][i] = tx
 		return nil
 	}
-	if len(p.byHash) >= memoryPoolMaxTransactions {
+	if len(p.byHash) >= memoryPoolMaxTransactions || p.bytes+size > memoryPoolMaxBytes {
 		return errMemoryPoolFull
 	}
+	p.bytes += size
 	p.byHash[hash] = tx
 	p.pending[*from] = append(p.pending[*from], tx)
 	sort.SliceStable(p.pending[*from], func(i, j int) bool {
@@ -138,7 +147,7 @@ func (p *MemoryTxPool) RemoveCanonical(txs []*transaction.Transaction) {
 		for _, tx := range pending {
 			if tx == nil || tx.Nonce() <= canonical.Nonce() {
 				if tx != nil {
-					delete(p.byHash, tx.Hash())
+					p.forgetLocked(tx.Hash())
 				}
 				continue
 			}
@@ -153,11 +162,32 @@ func (p *MemoryTxPool) RemoveCanonical(txs []*transaction.Transaction) {
 	}
 }
 
+// forgetLocked takes a transaction out of byHash and the byte count.
+func (p *MemoryTxPool) forgetLocked(hash types.Hash) {
+	if tx := p.byHash[hash]; tx != nil {
+		p.bytes -= memoryPoolSize(tx)
+		delete(p.byHash, hash)
+	}
+}
+
+// memoryPoolSize is what a transaction counts against memoryPoolMaxBytes: the
+// parts of variable length.
+func memoryPoolSize(tx *transaction.Transaction) int {
+	size := len(tx.Data()) + 192*len(tx.AuthList())
+	for _, entry := range tx.AccessList() {
+		size += types.AddressLength + types.HashLength*len(entry.StorageKeys)
+	}
+	if sc := tx.BlobTxSidecar(); sc != nil {
+		size += transaction.BlobSize*len(sc.Blobs) + 48*(len(sc.Commitments)+len(sc.Proofs))
+	}
+	return size
+}
+
 func (p *MemoryTxPool) removeHashLocked(hash types.Hash) {
 	if p.byHash[hash] == nil {
 		return
 	}
-	delete(p.byHash, hash)
+	p.forgetLocked(hash)
 	for from, pending := range p.pending {
 		for i, tx := range pending {
 			if tx == nil || tx.Hash() != hash {
