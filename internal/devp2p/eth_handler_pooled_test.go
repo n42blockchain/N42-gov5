@@ -229,3 +229,39 @@ func TestAnnouncePooledTransactionsSendsNewHashes(t *testing.T) {
 		t.Fatalf("announced hashes = %v, want [%s]", packet.Hashes, signed.Hash())
 	}
 }
+
+// TestAnnouncePooledTransactionsBatches checks that a full pool is announced in
+// one packet, and that a blob transaction keeps an announcement of its own.
+func TestAnnouncePooledTransactionsBatches(t *testing.T) {
+	pool := &pooledTxPoolStub{}
+	for i := range 2000 {
+		pool.pending = append(pool.pending, pooledTestSignedTx(t, uint64(i)))
+	}
+	blob := transaction.NewTx(&transaction.BlobTx{
+		ChainID: uint256.NewInt(1), GasTipCap: new(uint256.Int), GasFeeCap: new(uint256.Int),
+		Value: new(uint256.Int), BlobFeeCap: new(uint256.Int), V: new(uint256.Int), R: new(uint256.Int), S: new(uint256.Int),
+	})
+	pool.pending = append(pool.pending, blob)
+	pool.pending[0], pool.pending[2000] = pool.pending[2000], pool.pending[0]
+
+	rw1, rw2 := gethp2p.MsgPipe()
+	defer rw1.Close()
+	defer rw2.Close()
+	done := make(chan struct{})
+	go (&EthHandler{txpool: pool}).announcePooledTransactions(rw1, done)
+	defer close(done)
+
+	for _, want := range []int{1, 2000} {
+		msg, err := rw2.ReadMsg()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var packet eth69.NewPooledTransactionHashesPacket
+		if err := msg.Decode(&packet); err != nil {
+			t.Fatal(err)
+		}
+		if len(packet.Hashes) != want || len(packet.Types) != want || len(packet.Sizes) != want {
+			t.Fatalf("announced %d hashes, want %d", len(packet.Hashes), want)
+		}
+	}
+}

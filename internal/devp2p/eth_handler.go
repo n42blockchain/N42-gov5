@@ -639,6 +639,10 @@ func (h *EthHandler) acceptPooledTransactions(rawTxs []rlp.RawValue) error {
 	return nil
 }
 
+// maxTxAnnouncePacket is the most hashes sent in one announcement (the eth
+// specification recommends at most 4096).
+const maxTxAnnouncePacket = 4096
+
 func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <-chan struct{}) {
 	// Pace announcements so bidirectional peers do not burst several writes at
 	// the same instant as their GetPooledTransactions request/response traffic.
@@ -667,6 +671,7 @@ func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <
 					delete(known, hash)
 				}
 			}
+			var packet eth69.NewPooledTransactionHashesPacket
 			for _, tx := range txs {
 				if tx == nil {
 					continue
@@ -675,23 +680,31 @@ func (h *EthHandler) announcePooledTransactions(rw gethp2p.MsgReadWriter, done <
 				if _, ok := known[hash]; ok {
 					continue
 				}
+				// Blob transactions are announced one at a time: that keeps the
+				// arrival granularity expected by peers that react to each txpool
+				// insertion before issuing a pooled-tx request. All others share
+				// one announcement.
+				blob := tx.Type() == transaction.BlobTxType
+				if blob && len(packet.Hashes) > 0 {
+					continue
+				}
 				encoded, err := transaction.EncodeEthereumPooledTransaction(tx)
 				if err != nil {
 					continue
 				}
 				known[hash] = struct{}{}
-				// Announce transactions individually. Besides keeping messages small,
-				// this preserves the arrival granularity expected by peers that react
-				// to each txpool insertion before issuing a pooled-tx request.
-				packet := eth69.NewPooledTransactionHashesPacket{
-					Types:  []byte{tx.Type()},
-					Sizes:  []uint32{uint32(len(encoded))},
-					Hashes: []types.Hash{hash},
+				packet.Types = append(packet.Types, tx.Type())
+				packet.Sizes = append(packet.Sizes, uint32(len(encoded)))
+				packet.Hashes = append(packet.Hashes, hash)
+				if blob || len(packet.Hashes) == maxTxAnnouncePacket {
+					break
 				}
-				if err := gethp2p.Send(rw, 8, &packet); err != nil {
-					return
-				}
-				break
+			}
+			if len(packet.Hashes) == 0 {
+				continue
+			}
+			if err := gethp2p.Send(rw, 8, &packet); err != nil {
+				return
 			}
 		}
 	}
