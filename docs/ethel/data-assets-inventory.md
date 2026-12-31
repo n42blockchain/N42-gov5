@@ -27,6 +27,12 @@
 | `D:\geth` | 1,706 GB | week target **26,448,348** (frozen−1) | stopped after the 2026-11-20 re-sync |
 | `D:\reth2k` | 4,061 GB | **26,448,348** (all 13 stages + `BlockBodyIndices`) | stopped; source for codes / snapshot / hashed-state. Aligned FORWARD to geth with the Windows-patched `D:\reth2k\reth-win1224.exe` (`--ipcdisable`); the stock `reth.exe` cannot truncate static files on Windows (os error 1224), never use it to unwind. `r.bat` still points at the stock binary |
 
+**Reading of 2026-12-31**, newer than the tables of this page: `D:\geth` (headers
+14.3 GB, bodies 973.5 GB) and `D:\N42-eth1177` (witness 206.3 GB, senders
+46.2 GB) reach at least block 26,684,777, read from the size of their indexes,
+with no file number missing. The contents were not checked. They are the inputs
+of the history replay: keep both.
+
 ## 2. Derived freezers — geth-sourced, weekly
 
 **`D:\n42-eth1`** (927 GB) — the header/body/receipt/index tier.

@@ -36,7 +36,7 @@
 
 - D:/N42-eth1177 datadir（已有 25.1M blocks PlainState + freezer，~278 GB MDBX）
 - 必须先 `mv mdbx.dat → chaindata/mdbx.dat`（见 docs/ethel/eth-el-datadir-layout.md）
-- 不需要 HashedAccount/Storage 表（Engine API 不读，只 HPH root verify 时用，按需 init）
+- 不需要预先准备 HashedAccount/Storage 和 Trie 表，Engine API 第一次用到时自己建
 
 ## Step 1 — 生成 JWT secret
 
@@ -158,8 +158,10 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 ## Engine API 的限制
 
 - **出块：** `forkchoiceUpdated` 带 attributes 时先构建一次 payload；交易池有变化就每秒再构建一次，最长 12 秒，保留价值更高的一份，`getPayload` 取走后不再改变。`newPayload` 和 `forkchoiceUpdated` 优先，重建会让路。
-- **重建的上限：** 上一次构建超过 500 ms 就不再重建，此后到达的交易不会进入这个 payload。构建时间随账户总数增长：在同一个 head 上，1,000 个账户约 18 ms，100,000 个约 386 ms，400,000 个约 1.5 s。所以大状态上通常只构建一次。
-- **导入：** 经 Engine API 的 `newPayload` 也随账户总数变慢，100,000 个账户约 0.4 s，400,000 个约 1.7 s。
+- **重建的上限：** 上一次构建超过 500 ms 就不再重建，此后到达的交易不会进入这个 payload。
+- **耗时：** 在当前 head 上构建和导入只重算改动过的路径，几乎不随账户总数增长：每次调用 1,000 个账户约 5 ms，400 万个约 10 到 20 ms。
+- **第一次会慢，不是卡死：** Trie 表还不完整时（旧数据目录第一次启动、重组、`n42 rebuild-trie` 之后），要先全量建一次表，时间随账户总数增长：400,000 个账户每次调用约 1 s，400 万个约 20 s。下一个区块导入后恢复正常。
+- **仍要全量计算的情况：** 父区块还没有成为 head，或父区块在旧高度上。
 - **构建失败：** `forkchoiceUpdated` 对 head 仍回 `VALID`，但不带 `payloadId`，原因写在日志里。
 - **不要同时使用：** `--hashed-canonical` 和 Engine API（或 `--caplin.enabled`）不能一起用，启动时会被拒绝。`--engine.enabled` 默认为开，所以要写 `--engine.enabled=false`，用 `--eldevp2p.enabled` 跟链。账户只在哈希表里的数据目录，即使漏写 `--hashed-canonical`，Engine API 也不会启动。
 
@@ -168,8 +170,7 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 ## 不需要的
 
 - Caplin（Phase 6 stub）— `--caplin.enabled=false`
-- HashedAccount/Storage 表 — Engine API 不读
-- TrieOfAccounts/Storage — 同上
+- 预先建好的 HashedAccount/Storage 和 TrieOfAccounts/Storage 表 — Engine API 自己建立并维护
 - 自己的 sentinel / p2p beacon — Lighthouse 全包
 
 ## 与 ethexec freezer-replay 的区别
