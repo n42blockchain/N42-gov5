@@ -178,8 +178,9 @@ func (s *Service) Start(_ context.Context) error {
 		IdleTimeout:  120 * time.Second,
 	}
 
+	server := s.server // Stop clears the field
 	go func() {
-		if err := s.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("eth-el: engineAPI listener exited", "err", err)
 		}
 	}()
