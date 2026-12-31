@@ -259,3 +259,38 @@ func TestStagedBranchEvictedParent(t *testing.T) {
 		})
 	}
 }
+
+// TestNewPayloadWrongNumberOnCanonicalParentIsInvalid: the parent of a payload
+// is looked up at the payload's number less one. A wrong number must still be
+// refused as INVALID, not answered as a missing parent.
+func TestNewPayloadWrongNumberOnCanonicalParentIsInvalid(t *testing.T) {
+	engine, adapter, _, hashes := buildReorgTestChain(t, 3)
+	ctx := context.Background()
+	resp, err := engine.ForkchoiceUpdatedV1(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[3]}, &PayloadAttributesV1{
+		Timestamp: hexutil.Uint64(adapter.CurrentHead().Time() + 12),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp.PayloadID)
+	built, err := engine.GetPayloadV1(ctx, *resp.PayloadID)
+	require.NoError(t, err)
+
+	for _, parent := range []int{2, 3} { // below the head, and the head
+		for _, number := range []int{0, parent, parent + 2} {
+			payload := *built
+			payload.ParentHash, payload.BlockNumber = hashes[parent], hexutil.Uint64(number)
+			blk, err := executionPayloadV1ToBlock(&payload)
+			require.NoError(t, err)
+			payload.BlockHash = ethCompatibleBlockHash(blk, engine.chainConfig())
+
+			result, err := adapter.validatePayloadDetailed(blk.(*block.Block), payload.ParentHash, nil, nil, nil, nil)
+			require.NoError(t, err)
+			require.ErrorContains(t, result.validationError, "invalid block number", "parent %d number %d", parent, number)
+
+			status, err := engine.NewPayloadV1(ctx, &payload)
+			require.NoError(t, err)
+			require.Equal(t, PayloadStatusInvalid, status.Status, "parent %d number %d", parent, number)
+			require.Contains(t, *status.ValidationError, "invalid block number")
+			require.Equal(t, hashes[parent], *status.LatestValidHash)
+		}
+	}
+}
