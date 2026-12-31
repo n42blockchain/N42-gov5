@@ -103,6 +103,8 @@ type EngineStateAdapter struct {
 	// canonical; nil outside the Engine API.
 	stagedHeader func(hash types.Hash) *block.Header
 
+	trieRepairs atomic.Int64 // imports and checks that met wrong trie tables
+
 	// trackHeadMarker keeps the eth-el SyncStageProgress marker aligned with
 	// Engine forkchoice. Generic Engine adapters leave this disabled because
 	// their database schema does not necessarily include that table.
@@ -1184,6 +1186,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			if tableRoot, verifyErr = ethel.RebuildTrieTables(tx); verifyErr != nil {
 				return nil, fmt.Errorf("rebuild the trie tables: %w", verifyErr)
 			}
+			a.trieRepairs.Add(1)
 			log.Error("The trie tables gave a wrong state root for a valid block and were written anew",
 				"block", blockNum, "computed", computedRoot, "root", full, "incremental", incremental, "rebuilt", tableRoot)
 		}

@@ -17,14 +17,17 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 )
 
 const trieTestSalts = 4
 
-// trieChain makes random blocks. nonces are per block hash.
+// trieChain makes random blocks. nonces are per block hash; repairs is how
+// often wrong trie tables are expected to have been met.
 type trieChain struct {
 	*contractChain
-	nonces map[types.Hash][]uint64
+	nonces  map[types.Hash][]uint64
+	repairs int64
 }
 
 func newTrieChain(t *testing.T, seed int64) *trieChain {
@@ -80,6 +83,7 @@ func (c *trieChain) validate(t *testing.T, payload *ExecutionPayloadV1) {
 	status, err := c.engine.NewPayloadV1(context.Background(), payload)
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, status.Status, statusString(status))
+	require.Equal(t, c.repairs, c.adapter.trieRepairs.Load(), "an incremental root was wrong")
 }
 
 func (c *trieChain) adopt(t *testing.T, head types.Hash) {
@@ -88,6 +92,7 @@ func (c *trieChain) adopt(t *testing.T, head types.Hash) {
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
 	require.Equal(t, head, c.adapter.CurrentHeadHash())
+	require.Equal(t, c.repairs, c.adapter.trieRepairs.Load(), "an incremental root was wrong")
 }
 
 func trieRows(t *testing.T, tx kv.Tx) []string {
@@ -207,10 +212,14 @@ func TestWrongTrieRowDoesNotRejectAValidBlock(t *testing.T) {
 			bad.spoil(t)
 			_, diff := bad.check(t)
 			require.NotEmpty(t, diff, "the comparison doesn't see a wrong row")
+			bad.repairs = 1 // by the check, which is rolled back
 		}
 		bad.validate(t, payload)
 		head = payload.BlockHash
 		good.adopt(t, head)
+		if i == 4 {
+			bad.repairs++ // by the import, for good
+		}
 		bad.adopt(t, head)
 	}
 	complete, diff := bad.check(t)
@@ -220,10 +229,28 @@ func TestWrongTrieRowDoesNotRejectAValidBlock(t *testing.T) {
 
 // Tables that are not known to be complete for the parent are not built upon.
 func TestUnknownTrieTablesAreRebuilt(t *testing.T) {
+	factory := types.Address{0xfa}
 	forget := func(tx kv.RwTx) error { return ethel.MarkTrieTables(tx, types.Hash{}) }
 	for name, change := range map[string]func(tx kv.RwTx) error{
 		"an older data directory": forget,
 		"another state's tables":  func(tx kv.RwTx) error { return ethel.MarkTrieTables(tx, types.Hash{1}) },
+		"another writer went to another state and back": func(tx kv.RwTx) error {
+			row, err := tx.GetOne(modules.Account, factory[:])
+			if err != nil {
+				return err
+			}
+			row = append([]byte(nil), row...)
+			if err := tx.Delete(modules.Account, factory[:]); err != nil {
+				return err
+			}
+			if _, err := ethel.RebuildTrieTables(tx); err != nil {
+				return err
+			}
+			if err := tx.Put(modules.Account, factory[:], row); err != nil {
+				return err
+			}
+			return ethel.RebuildHashedState(tx)
+		},
 		"cleared tables": func(tx kv.RwTx) error {
 			if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
 				return err
