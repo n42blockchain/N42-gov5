@@ -70,6 +70,20 @@ Profile 1 charges 2,640 extra gas across seven transactions through block
   names one. Each entry has the source block that needs it, the address and
   the sum in wei. The funder's balance covers all of them and their gas.
 
+The tips are counted from the source through `--source-to`: gas used times
+min(tip cap, fee cap - base fee), for the account that sealed the block. The
+gas comes from the source's receipts. For blocks the source holds no receipts
+of, `--gas-from` names the datadir of a chain that was replayed from the same
+source; it is only read. Receipts must hash to the source header's receipts
+root (a replay's EIP-7623 floor and funder transfers are taken out first). If
+one transaction's gas is missing, the tool stops and writes nothing.
+
+A validator's address in the genesis receives the tips of the blocks it leads.
+By default it is the hash of the BLS public key, and no account key exists for
+it. `--payout-file` takes a JSON list of ordinary addresses instead, one for
+each validator, in the order of the secrets file. Zero, repeated and BLS-hash
+addresses are refused.
+
 The replay signs the entries as ordinary transfers of the funder (type 2, one
 wei tip, fee cap of the file) at the start of the replayed blocks. A block
 takes as many as fit within the gas target beside its own transactions, so
@@ -196,6 +210,7 @@ replay-p1-genesis --std <standard genesis with S and T> \
   --validator-secrets-file <secrets>/validator-bls-secrets.json \
   --prelude-funder-key <secrets>/prelude-funder.key \
   --source <chain-94 datadir copy> --source-to <head> \
+  --gas-from <replayed datadir, if the source lacks receipts> \
   --funding-out funding.json --out <secrets>/p1-genesis-secret.json
 
 # replay (QMDB; the target is bound as chain "private", profile n42)

@@ -43,6 +43,8 @@ func main() {
 	secretsFile := flag.String("validator-secrets-file", "", "JSON list of the validators' BLS secret keys (0x-hex, 32 B)")
 	source := flag.String("source", "", "source chain datadir (read-only)")
 	sourceTo := flag.Uint64("source-to", 0, "last source block to replay; the rewards are paid through it")
+	gasFrom := flag.String("gas-from", "", "datadir of a chain replayed from this source (read-only), for the gas used in blocks the source holds no receipts of")
+	payoutFile := flag.String("payout-file", "", "JSON list of the validators' payout addresses (0x-hex), in the order of the secrets; without it an address is the hash of the BLS key, whose balance nobody can spend")
 	preludeKey := flag.String("prelude-funder-key", "", "secret secp256k1 key file (64 hex) of the funder; only its address enters the genesis")
 	fundingOut := flag.String("funding-out", "", "write the funder's transfers here (public data; replay-v2 --p1-funding). The dev faucet's address and sum come from --std")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
@@ -99,6 +101,9 @@ func main() {
 		addr := types.BytesToAddress(crypto.Keccak256(pk)[12:])
 		vals = append(vals, map[string]string{"address": addr.Hex(), "blsKey": hexutil.Encode(pk)})
 	}
+	if *payoutFile != "" {
+		must(setPayouts(vals, *payoutFile))
+	}
 	hsm["validators"] = vals
 	timing, err := applyTiming(hsm, *blockIntervalMs, *baseTimeoutMs, *maxTimeoutMs)
 	must(err)
@@ -121,7 +126,7 @@ func main() {
 	must(err)
 	g := new(conf.Genesis)
 	must(json.Unmarshal(enc, g))
-	alloc, err := writeLean(*fundingOut, *source, *sourceTo, *preludeKey, internal.GenesisByChainName("mainnet").Alloc, src.Alloc[hardForkGrant], sg, g.Config)
+	alloc, err := writeLean(*fundingOut, *source, *gasFrom, *sourceTo, *preludeKey, internal.GenesisByChainName("mainnet").Alloc, src.Alloc[hardForkGrant], sg, g.Config)
 	must(err)
 	am := map[string]map[string]any{}
 	for a, acc := range alloc {
@@ -166,6 +171,33 @@ func main() {
 	for _, v := range vals {
 		fmt.Println("validator", v["address"], v["blsKey"])
 	}
+}
+
+// setPayouts replaces the validators' addresses with those of the file.
+func setPayouts(vals []map[string]string, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("payout file: %w", err)
+	}
+	var list []types.Address
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("payout file: %w", err)
+	}
+	if len(list) != len(vals) {
+		return fmt.Errorf("payout file: %d addresses for %d validators", len(list), len(vals))
+	}
+	refused := map[types.Address]string{{}: "is the zero address"}
+	for _, v := range vals {
+		refused[types.HexToAddress(v["address"])] = "is the hash of a BLS key: nobody can spend from it"
+	}
+	for i, a := range list {
+		if why := refused[a]; why != "" {
+			return fmt.Errorf("payout file: address %d, %s, %s", i, a.Hex(), why)
+		}
+		refused[a] = "is listed twice"
+		vals[i]["address"] = a.Hex()
+	}
+	return nil
 }
 
 type blsSecret = blscommon.SecretKey

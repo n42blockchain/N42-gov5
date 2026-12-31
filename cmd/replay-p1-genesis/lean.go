@@ -35,26 +35,13 @@ import (
 // block after the address's first credit. So every account exists from where
 // it does in the source, which decides the gas of a call with value to it.
 
-// sourceTips is what each of the source's three producers holds from tips at
-// block 11,904,401, the last one the source has state for, with the block of
-// the first credit. The source's body rewards don't list tips. The second one
-// spent a coin and its fee in block 7,815,061; both are part of the sum.
-var sourceTips = []struct {
-	addr  types.Address
-	wei   string
-	first uint64
-}{
-	{types.HexToAddress("0xa2142AB3f25eAa9985F22C3f5B1fF9FA378dac21"), "1939683792043013996", 83},
-	{types.HexToAddress("0xB2a2d10a0b374d7f536dd403e8C0bcBeD6837666"), "177908659646318384095", 746917},
-	{types.HexToAddress("0x6E6d28153cFD8311494a765922bc0f38D30B6165"), "290824437068049720314", 5365941},
-}
-
 // sourceBlock is what the payments need of one source block.
 type sourceBlock struct {
 	number  uint64
 	time    uint64
 	txs     []*transaction.Transaction
 	rewards []*block.Reward
+	tip     block.Reward // what the block's transactions paid its producer
 }
 
 // payer collects the payments: atOnce first, then every credit it is told of.
@@ -111,16 +98,9 @@ func (p *payer) block(b *sourceBlock, room int) error {
 		}
 	}
 	var due []types.Address
-	for _, r := range b.rewards {
+	for _, r := range append(slices.Clone(b.rewards), &b.tip) {
 		if r.Amount != nil && !r.Amount.IsZero() {
 			if err := p.credit(r.Address, r.Amount, &due); err != nil {
-				return err
-			}
-		}
-	}
-	for _, t := range sourceTips {
-		if t.first == b.number {
-			if err := p.credit(t.addr, uint256.MustFromDecimal(t.wei), &due); err != nil {
 				return err
 			}
 		}
@@ -188,13 +168,13 @@ func leanAlloc(source, std conf.GenesisAlloc, faucet *types.Address, grant conf.
 }
 
 // leanFunding reads the source blocks 1..to and places every payment.
-func leanFunding(source string, to uint64, cfg *params.ChainConfig, baseFee *uint256.Int, atOnce map[types.Address]*uint256.Int) (*replay.P1Funding, error) {
+func leanFunding(source, gasFrom string, to uint64, cfg *params.ChainConfig, baseFee *uint256.Int, atOnce map[types.Address]*uint256.Int) (*replay.P1Funding, error) {
 	room, err := replay.NewP1RoomBound(cfg, baseFee, params.TxGas)
 	if err != nil {
 		return nil, err
 	}
 	p := newPayer(atOnce)
-	if err := readSource(source, to, func(b *sourceBlock) error {
+	if err := readSource(source, gasFrom, to, func(b *sourceBlock) error {
 		if cfg.IsGlamsterdam(b.time) {
 			return fmt.Errorf("source block %d lies after amsterdamTime: a transfer there needs more gas", b.number)
 		}
@@ -214,20 +194,31 @@ func leanFunding(source string, to uint64, cfg *params.ChainConfig, baseFee *uin
 }
 
 // readSource gives every source block 1..to to each, in order. Parts of the
-// range are read side by side.
-func readSource(dir string, to uint64, each func(*sourceBlock) error) error {
+// range are read side by side. gasFrom is the datadir of a replayed chain, for
+// the blocks the source holds no receipts of (tips.go).
+func readSource(dir, gasFrom string, to uint64, each func(*sourceBlock) error) error {
 	const workers, part = 24, 5000
 	if to == 0 {
 		return errors.New("--source-to is required")
 	}
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
-	db, err := mdbx.NewMDBX(log.New()).Path(dir + "/chaindata").Label(kv.ChainDB).
-		MapSize(2 * datasize.TB).Readonly().Accede().Open(context.Background())
+	open := func(dir string) (kv.RwDB, error) {
+		return mdbx.NewMDBX(log.New()).Path(dir + "/chaindata").Label(kv.ChainDB).
+			MapSize(2 * datasize.TB).Readonly().Accede().Open(context.Background())
+	}
+	db, err := open(dir)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	var gasDB kv.RwDB
+	if gasFrom != "" {
+		if gasDB, err = open(gasFrom); err != nil {
+			return fmt.Errorf("--gas-from: %w", err)
+		}
+		defer gasDB.Close()
+	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		// The last canonical block: a copied source can lack the head pointer.
 		c, err := tx.Cursor(modules.HeaderCanonical)
@@ -253,6 +244,14 @@ func readSource(dir string, to uint64, each func(*sourceBlock) error) error {
 	}
 	read := func(from uint64) (r result) {
 		r.err = db.View(context.Background(), func(tx kv.Tx) error {
+			var gas kv.Tx
+			if gasDB != nil {
+				var err error
+				if gas, err = gasDB.BeginRo(context.Background()); err != nil {
+					return err
+				}
+				defer gas.Rollback()
+			}
 			for n := from; n <= min(to, from+part-1); n++ {
 				blk, err := rawdb.ReadBlockByNumber(tx, n)
 				if err != nil || blk == nil {
@@ -265,28 +264,33 @@ func readSource(dir string, to uint64, each func(*sourceBlock) error) error {
 				if _, err := bd.Unread(); err != nil {
 					return fmt.Errorf("rewards of source block %d: %w", n, err)
 				}
-				r.blocks = append(r.blocks, sourceBlock{number: n, time: blk.Time(), txs: blk.Transactions(), rewards: bd.Rewards})
+				producer, tip, err := blockTip(tx, gas, blk)
+				if err != nil {
+					return err
+				}
+				r.blocks = append(r.blocks, sourceBlock{number: n, time: blk.Time(), txs: blk.Transactions(), rewards: bd.Rewards,
+					tip: block.Reward{Address: producer, Amount: tip}})
 			}
 			return nil
 		})
 		return r
 	}
-	var open []chan result
+	var pending []chan result
 	next := uint64(1)
 	defer func() { // no reader outlives the database
-		for _, c := range open {
+		for _, c := range pending {
 			<-c
 		}
 	}()
-	for next <= to || len(open) > 0 {
-		for next <= to && len(open) < workers {
+	for next <= to || len(pending) > 0 {
+		for next <= to && len(pending) < workers {
 			c := make(chan result, 1)
 			go func(from uint64) { c <- read(from) }(next)
-			open = append(open, c)
+			pending = append(pending, c)
 			next += part
 		}
-		r := <-open[0]
-		open = open[1:]
+		r := <-pending[0]
+		pending = pending[1:]
 		if r.err != nil {
 			return r.err
 		}
@@ -300,7 +304,7 @@ func readSource(dir string, to uint64, each func(*sourceBlock) error) error {
 }
 
 // writeLean fills alloc for the lean form and writes the funding file.
-func writeLean(path, source string, to uint64, keyPath string, original conf.GenesisAlloc, grant conf.GenesisAccount, std *conf.Genesis, cfg *params.ChainConfig) (conf.GenesisAlloc, error) {
+func writeLean(path, source, gasFrom string, to uint64, keyPath string, original conf.GenesisAlloc, grant conf.GenesisAccount, std *conf.Genesis, cfg *params.ChainConfig) (conf.GenesisAlloc, error) {
 	key, err := crypto.LoadECDSA(keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("--prelude-funder-key %s: not a 64-hex secp256k1 key", keyPath)
@@ -310,7 +314,7 @@ func writeLean(path, source string, to uint64, keyPath string, original conf.Gen
 	if err != nil {
 		return nil, err
 	}
-	f, err := leanFunding(source, to, cfg, std.BaseFee, atOnce)
+	f, err := leanFunding(source, gasFrom, to, cfg, std.BaseFee, atOnce)
 	if err != nil {
 		return nil, err
 	}
