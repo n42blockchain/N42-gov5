@@ -452,7 +452,9 @@ func (f *Freezer) EnsureTableCompressed(name, ext string) (*FreezerTable, error)
 		// Table exists but was opened non-compressed. Flush buffered
 		// writes, then close and reopen so that batch-mode auto-detect
 		// and zstd codec are initialized.
-		t.Sync()
+		if err := t.Sync(); err != nil {
+			return nil, err
+		}
 		t.Close()
 		delete(f.tables, name)
 	}

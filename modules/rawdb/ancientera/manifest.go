@@ -103,9 +103,13 @@ func (m *Manifest) Save(dir string) ([32]byte, error) {
 		return zero, err
 	}
 	f, err := os.OpenFile(tmp, os.O_RDWR, 0)
-	if err == nil {
-		f.Sync()
-		f.Close()
+	if err != nil {
+		return zero, err
+	}
+	err = f.Sync()
+	f.Close()
+	if err != nil {
+		return zero, err
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, ManifestName)); err != nil {
 		return zero, err
