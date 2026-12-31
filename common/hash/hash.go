@@ -25,9 +25,9 @@ package hash
 
 import (
 	"bytes"
-	"github.com/n42blockchain/N42/crypto"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"sync"
 
 	"golang.org/x/crypto/sha3"

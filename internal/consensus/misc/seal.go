@@ -30,9 +30,9 @@ import (
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/n42blockchain/N42/common/avmtypes"
 	"github.com/n42blockchain/N42/common/block"
-	"github.com/n42blockchain/N42/crypto"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"golang.org/x/crypto/sha3"
 )
 

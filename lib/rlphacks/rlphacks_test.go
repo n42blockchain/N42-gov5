@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 func TestRlpSerializableBytes(t *testing.T) {

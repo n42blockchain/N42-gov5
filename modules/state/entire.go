@@ -31,8 +31,8 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	types2 "github.com/n42blockchain/N42/common/avmtypes"
 	"github.com/n42blockchain/N42/common/block"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/modules"
 )
 

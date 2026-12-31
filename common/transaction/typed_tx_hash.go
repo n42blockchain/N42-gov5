@@ -16,9 +16,9 @@ package transaction
 import (
 	"sync"
 
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 var typedHashBufferPool = sync.Pool{
@@ -62,7 +62,7 @@ func appendDynamicFeeTxRLP(dst []byte, tx *DynamicFeeTx) []byte {
 	contentSize := rlpUint256Size(tx.ChainID) + uint64(rlp.IntSize(tx.Nonce)) +
 		rlpUint256Size(tx.GasTipCap) + rlpUint256Size(tx.GasFeeCap) +
 		uint64(rlp.IntSize(tx.Gas)) + rlpAddressSize(tx.To) +
-		rlpUint256Size(tx.Value) + rlp.BytesSize(tx.Data) +
+		rlpUint256Size(tx.Value) + uint64(rlp.StringLen(tx.Data)) +
 		accessListRLPSize(tx.AccessList) +
 		rlpUint256Size(tx.V) + rlpUint256Size(tx.R) + rlpUint256Size(tx.S)
 	dst = appendRLPCollectionPrefix(dst, 0xc0, 0xf7, contentSize)
@@ -85,7 +85,7 @@ func appendDynamicFeeTxRLP(dst []byte, tx *DynamicFeeTx) []byte {
 func appendAccessListTxRLP(dst []byte, tx *AccessListTx) []byte {
 	contentSize := rlpUint256Size(tx.ChainID) + uint64(rlp.IntSize(tx.Nonce)) +
 		rlpUint256Size(tx.GasPrice) + uint64(rlp.IntSize(tx.Gas)) +
-		rlpAddressSize(tx.To) + rlpUint256Size(tx.Value) + rlp.BytesSize(tx.Data) +
+		rlpAddressSize(tx.To) + rlpUint256Size(tx.Value) + uint64(rlp.StringLen(tx.Data)) +
 		accessListRLPSize(tx.AccessList) +
 		rlpUint256Size(tx.V) + rlpUint256Size(tx.R) + rlpUint256Size(tx.S)
 	dst = appendRLPCollectionPrefix(dst, 0xc0, 0xf7, contentSize)

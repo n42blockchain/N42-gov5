@@ -11,9 +11,9 @@ package hash
 import (
 	"bytes"
 
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // DeriveShaETH computes the Ethereum-standard MPT trie root of a

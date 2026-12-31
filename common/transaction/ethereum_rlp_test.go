@@ -7,8 +7,8 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/hexutil"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 func TestDecodeEthereumBlobTransactionNetworkWrapper(t *testing.T) {

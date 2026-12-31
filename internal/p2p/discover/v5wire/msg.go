@@ -22,9 +22,9 @@ import (
 
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/mclock"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // Packet is implemented by all message types.

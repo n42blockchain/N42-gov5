@@ -40,10 +40,10 @@ import (
 
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/math"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/crypto/cryptopool"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // SignatureLength indicates the byte length required to carry a signature with recovery id.

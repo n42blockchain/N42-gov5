@@ -21,7 +21,7 @@ package types
 import (
 	"bytes"
 	"github.com/n42blockchain/N42/common/hash"
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"math/big"
 
 	"github.com/holiman/uint256"

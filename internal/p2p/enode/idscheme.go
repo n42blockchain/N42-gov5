@@ -23,10 +23,10 @@ import (
 
 	"golang.org/x/crypto/sha3"
 
-	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/common/math"
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // ValidSchemes is a List of known secure identity schemes.

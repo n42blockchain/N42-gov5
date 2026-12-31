@@ -15,8 +15,8 @@ import (
 	"golang.org/x/crypto/sha3"
 
 	"github.com/n42blockchain/N42/common/hexutil"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 var errNilProver = errors.New("nil Ethereum MPT prover")

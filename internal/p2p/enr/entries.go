@@ -22,7 +22,7 @@ import (
 	"io"
 	"net"
 
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // Entry is implemented by known node record entry types.

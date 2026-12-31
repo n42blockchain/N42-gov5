@@ -8,8 +8,8 @@ import (
 
 	"github.com/holiman/uint256"
 
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // These tests gate a holiman/uint256 upgrade. v1.3 switched String,

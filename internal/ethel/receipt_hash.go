@@ -21,8 +21,8 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // ethReceiptList wraps receipts for Ethereum-compatible DeriveShaETH.
@@ -64,10 +64,10 @@ func (rs ethReceiptList) EncodeIndex(i int, w *bytes.Buffer) {
 	}
 	outcomeSize := uint64(rlp.IntSize(r.Status))
 	if len(r.PostState) > 0 {
-		outcomeSize = rlp.BytesSize(r.PostState)
+		outcomeSize = uint64(rlp.StringLen(r.PostState))
 	}
 	receiptContent := outcomeSize + uint64(rlp.IntSize(r.CumulativeGasUsed)) +
-		rlp.BytesSize(bloom[:]) + rlp.ListSize(logsContent)
+		uint64(rlp.StringLen(bloom[:])) + rlp.ListSize(logsContent)
 
 	// The exact size is known, so append directly into bytes.Buffer's spare
 	// capacity and commit it with one Write. This avoids the reflection walk,
@@ -85,7 +85,7 @@ func (rs ethReceiptList) EncodeIndex(i int, w *bytes.Buffer) {
 	out = appendRLPListPrefix(out, logsContent)
 	for _, log := range r.Logs {
 		var topicsContent = uint64(len(log.Topics)) * 33 // 0xa0 + 32 bytes
-		logContent := uint64(21) + rlp.ListSize(topicsContent) + rlp.BytesSize(log.Data)
+		logContent := uint64(21) + rlp.ListSize(topicsContent) + uint64(rlp.StringLen(log.Data))
 		out = appendRLPListPrefix(out, logContent)
 		out = appendRLPString(out, log.Address[:])
 		out = appendRLPListPrefix(out, topicsContent)
@@ -106,7 +106,7 @@ func EncodeEthReceipt(r *block.Receipt) []byte {
 
 func ethLogRLPSize(log *block.Log) uint64 {
 	topicsContent := uint64(len(log.Topics)) * 33 // 0xa0 + 32 bytes
-	content := uint64(21) + rlp.ListSize(topicsContent) + rlp.BytesSize(log.Data)
+	content := uint64(21) + rlp.ListSize(topicsContent) + uint64(rlp.StringLen(log.Data))
 	return rlp.ListSize(content)
 }
 

@@ -15,9 +15,9 @@ import (
 	"fmt"
 
 	"github.com/n42blockchain/N42/common/block"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/transaction"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/params"
 )
 

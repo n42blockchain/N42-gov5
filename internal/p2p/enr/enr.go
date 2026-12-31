@@ -40,7 +40,7 @@ import (
 	"io"
 	"sort"
 
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 const SizeLimit = 300 // maximum encoded size of a node record in bytes
@@ -108,9 +108,9 @@ func (r *Record) Size() uint64 {
 
 func computeSize(r *Record) uint64 {
 	size := uint64(rlp.IntSize(r.seq))
-	size += rlp.BytesSize(r.signature)
+	size += uint64(rlp.StringLen(r.signature))
 	for _, p := range r.pairs {
-		size += rlp.StringSize(p.k)
+		size += uint64(rlp.StringLen([]byte(p.k)))
 		size += uint64(len(p.v))
 	}
 	return rlp.ListSize(size)

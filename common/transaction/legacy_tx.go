@@ -29,9 +29,9 @@ import (
 	"sync"
 
 	"github.com/holiman/uint256"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // LegacyTx is the transaction data of regular Ethereum transactions.
@@ -164,7 +164,7 @@ var legacyHashBufferPool = sync.Pool{
 func appendLegacyTxRLP(dst []byte, tx *LegacyTx) []byte {
 	contentSize := uint64(rlp.IntSize(tx.Nonce)+rlp.IntSize(tx.Gas)) +
 		rlpUint256Size(tx.GasPrice) + rlpAddressSize(tx.To) +
-		rlpUint256Size(tx.Value) + rlp.BytesSize(tx.Data) +
+		rlpUint256Size(tx.Value) + uint64(rlp.StringLen(tx.Data)) +
 		rlpUint256Size(tx.V) + rlpUint256Size(tx.R) + rlpUint256Size(tx.S)
 	dst = appendRLPCollectionPrefix(dst, 0xc0, 0xf7, contentSize)
 	dst = rlp.AppendUint64(dst, tx.Nonce)
@@ -243,7 +243,7 @@ func legacySigningHash(tx *Transaction, chainID *big.Int) types.Hash {
 	gasPrice, value, data, to := tx.GasPrice(), tx.Value(), tx.Data(), tx.To()
 	contentSize := uint64(rlp.IntSize(tx.Nonce())+rlp.IntSize(tx.Gas())) +
 		rlpUint256Size(gasPrice) + rlpAddressSize(to) +
-		rlpUint256Size(value) + rlp.BytesSize(data) +
+		rlpUint256Size(value) + uint64(rlp.StringLen(data)) +
 		rlpUint256Size(&cid) + 2
 	bufp := legacyHashBufferPool.Get().(*[]byte)
 	dst := appendRLPCollectionPrefix((*bufp)[:0], 0xc0, 0xf7, contentSize)

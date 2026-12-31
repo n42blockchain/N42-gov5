@@ -33,9 +33,9 @@ import (
 
 	"github.com/holiman/uint256"
 
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // ItemCost is the gas-limit divisor of the EIP-7928 size constraint:

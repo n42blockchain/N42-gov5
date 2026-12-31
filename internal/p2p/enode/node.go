@@ -26,8 +26,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 var errMissingPrefix = errors.New("missing 'enr:' prefix for base64-encoded record")

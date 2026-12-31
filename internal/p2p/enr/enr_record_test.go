@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // fakeScheme is a minimal IdentityScheme used for testing. It "signs" by

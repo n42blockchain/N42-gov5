@@ -7,8 +7,8 @@ import (
 	"bytes"
 
 	"github.com/n42blockchain/N42/common/hash"
-	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // ethereumWithdrawalList adapts decoded Ethereum withdrawals to the

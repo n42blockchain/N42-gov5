@@ -19,7 +19,7 @@ package v5wire
 import (
 	"testing"
 
-	"github.com/n42blockchain/N42/common/rlp"
+	"github.com/n42blockchain/N42/lib/rlp"
 )
 
 // msgNameKind is satisfied by every Packet implementation and lets the
