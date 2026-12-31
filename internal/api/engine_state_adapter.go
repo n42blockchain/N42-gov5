@@ -1265,6 +1265,17 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	// Standalone: commit our own tx. Batch: leave it to the caller, who
 	// writes the head into the SAME tx and commits the batch atomically.
 	if ownTx {
+		// The head moves with the state, or a stop before forkchoiceUpdated
+		// leaves a head whose state the tables no longer hold.
+		rawdb.WriteHeadBlockHash(tx, storedHash)
+		if err := rawdb.WriteHeadHeaderHash(tx, storedHash); err != nil {
+			return nil, err
+		}
+		if a.trackHeadMarker {
+			if err := ethel.WriteHeadMarker(tx, blockNum); err != nil {
+				return nil, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
