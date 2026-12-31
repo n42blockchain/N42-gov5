@@ -3294,6 +3294,9 @@ func (bc *BlockChain) insertSideChain(blk block.IBlock, it *insertIterator, auth
 		return it.index, err
 	}
 	if !reorg {
+		if it.previous() == nil {
+			return it.index, errors.New("side block without a previous header")
+		}
 		localTd := bc.GetTd(current.Hash(), currentNumber)
 		log.Info("Sidechain written to disk", "start", it.first().Number64(), "end", it.previous().Number64(), "sidetd", externTd, "localtd", localTd)
 		return it.index, err

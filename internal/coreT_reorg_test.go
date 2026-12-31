@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // coreTBuildEmptyChildBlock builds a transaction-less child of parent. With
@@ -79,4 +80,25 @@ func TestCoreTInsertSideChainCannotCompleteReorg(t *testing.T) {
 	got, err := bc.GetBlockByHash(sib1.Hash())
 	require.NoError(t, err)
 	require.NotNil(t, got)
+}
+
+// A block beside the canonical chain, imported alone on a database without
+// difficulty rows, has no previous header to report: it is refused.
+func TestCoreTSideBlockWithoutPreviousHeader(t *testing.T) {
+	f := coreTNewChainFixture(t)
+	bc := f.Chain
+	prev := rawdb.VirtualTd
+	rawdb.VirtualTd = true
+	defer func() { rawdb.VirtualTd = prev }()
+
+	oldHead := bc.CurrentBlock()
+	sib1 := coreTBuildEmptyChildBlock(f.Blocks[len(f.Blocks)-3].Header().(*block.Header), 5)
+	_, err := bc.InsertChain([]block.IBlock{sib1})
+	require.NoError(t, err)
+
+	sib2 := coreTBuildEmptyChildBlock(sib1.Header().(*block.Header), 5)
+	_, err = bc.InsertChain([]block.IBlock{sib2})
+	require.Error(t, err)
+	require.False(t, bc.HasBlock(sib2.Hash(), sib2.Number64().Uint64()))
+	require.Equal(t, oldHead.Hash(), bc.CurrentBlock().Hash())
 }
