@@ -972,7 +972,9 @@ func BootstrapHPH(tx kv.RwTx) (types.Hash, error) {
 	// Flush collected intermediate nodes to TrieOf*.
 	for _, kv := range accTrie {
 		if kv.v == nil {
-			_ = tx.Delete("TrieAccount", kv.k)
+			if err := tx.Delete("TrieAccount", kv.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put("TrieAccount", kv.k, kv.v); err != nil {
 				return types.Hash{}, err
@@ -981,7 +983,9 @@ func BootstrapHPH(tx kv.RwTx) (types.Hash, error) {
 	}
 	for _, kv := range storTrie {
 		if kv.v == nil {
-			_ = tx.Delete("TrieStorage", kv.k)
+			if err := tx.Delete("TrieStorage", kv.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put("TrieStorage", kv.k, kv.v); err != nil {
 				return types.Hash{}, err
@@ -1096,7 +1100,9 @@ func BootstrapHPHBatched(ctx context.Context, db kv.RwDB, accountBatchN, storage
 		"accTrie", len(accTrie), "storTrie", len(storTrie))
 	for _, e := range accTrie {
 		if e.v == nil {
-			_ = tx.Delete("TrieAccount", e.k)
+			if err := tx.Delete("TrieAccount", e.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put("TrieAccount", e.k, e.v); err != nil {
 				return types.Hash{}, err
@@ -1105,7 +1111,9 @@ func BootstrapHPHBatched(ctx context.Context, db kv.RwDB, accountBatchN, storage
 	}
 	for _, e := range storTrie {
 		if e.v == nil {
-			_ = tx.Delete("TrieStorage", e.k)
+			if err := tx.Delete("TrieStorage", e.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put("TrieStorage", e.k, e.v); err != nil {
 				return types.Hash{}, err
@@ -1229,7 +1237,9 @@ func BootstrapHPHFastETL(ctx context.Context, db kv.RwDB, tmpdir string) (types.
 		"accTrie", len(accTrie), "storTrie", len(storTrie))
 	for _, e := range accTrie {
 		if e.v == nil {
-			_ = tx.Delete(kv.TrieOfAccounts, e.k)
+			if err := tx.Delete(kv.TrieOfAccounts, e.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put(kv.TrieOfAccounts, e.k, e.v); err != nil {
 				return types.Hash{}, err
@@ -1238,7 +1248,9 @@ func BootstrapHPHFastETL(ctx context.Context, db kv.RwDB, tmpdir string) (types.
 	}
 	for _, e := range storTrie {
 		if e.v == nil {
-			_ = tx.Delete(kv.TrieOfStorage, e.k)
+			if err := tx.Delete(kv.TrieOfStorage, e.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := tx.Put(kv.TrieOfStorage, e.k, e.v); err != nil {
 				return types.Hash{}, err

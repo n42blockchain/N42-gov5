@@ -1508,8 +1508,12 @@ func (t *FreezerTable) truncateHeadLocked(from uint64) error {
 		if haveRemovedIdx {
 			t.headFile = removedIdx.fileNum
 			t.headSize = int64(removedIdx.offset)
-			if df, derr := t.createDataFile(removedIdx.fileNum); derr == nil {
-				df.Truncate(int64(removedIdx.offset))
+			df, err := t.createDataFile(removedIdx.fileNum)
+			if err != nil {
+				return err
+			}
+			if err := df.Truncate(int64(removedIdx.offset)); err != nil {
+				return fmt.Errorf("freezer: truncate data: %w", err)
 			}
 		}
 		return nil
@@ -1528,8 +1532,11 @@ func (t *FreezerTable) truncateHeadLocked(from uint64) error {
 			if removedIdx.offset != lastIdx.offset {
 				// Different blobs in the same file: truncate at the orphaned start.
 				df, err := t.createDataFile(removedIdx.fileNum)
-				if err == nil {
-					df.Truncate(int64(removedIdx.offset))
+				if err != nil {
+					return err
+				}
+				if err := df.Truncate(int64(removedIdx.offset)); err != nil {
+					return fmt.Errorf("freezer: truncate data: %w", err)
 				}
 				t.headSize = int64(removedIdx.offset)
 			} else {

@@ -538,7 +538,9 @@ func (t *TrieRootComputer) flushTrieRootSerial(rl *trie.RetainList) (types.Hash,
 	// Phase 4: Flush collected intermediate hashes to TrieOfAccounts/TrieOfStorage.
 	for _, kv := range accTrieUpdates {
 		if kv.v == nil {
-			_ = t.tx.Delete(modules.TrieOfAccounts, kv.k)
+			if err := t.tx.Delete(modules.TrieOfAccounts, kv.k); err != nil {
+				return types.Hash{}, err
+			}
 		} else {
 			if err := t.tx.Put(modules.TrieOfAccounts, kv.k, kv.v); err != nil {
 				return types.Hash{}, err

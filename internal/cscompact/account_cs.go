@@ -132,18 +132,23 @@ func (c *AccountCSCompactor) Run(ctx context.Context, startBlock, endBlock uint6
 		if err != nil {
 			return err
 		}
-		datFile.Seek(0, 2)
 		var sizeBuf [4]byte
 		binary.LittleEndian.PutUint32(sizeBuf[:], uint32(len(compressed)))
-		datFile.Write(sizeBuf[:])
-		datFile.Write(compressed)
-		datFile.Close()
+		err = appendToFile(datFile, sizeBuf[:], compressed)
+		if cerr := datFile.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
 
 		// Write idx entry.
 		var idxEntry [8]byte
 		binary.LittleEndian.PutUint16(idxEntry[0:2], headFile)
 		binary.LittleEndian.PutUint32(idxEntry[4:8], uint32(headSize))
-		idxFile.Write(idxEntry[:])
+		if err := appendToFile(idxFile, idxEntry[:]); err != nil {
+			return err
+		}
 
 		headSize += segSize
 		totalOut += segSize

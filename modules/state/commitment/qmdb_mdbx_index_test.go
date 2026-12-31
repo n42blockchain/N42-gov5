@@ -76,7 +76,9 @@ func TestQMDBMDBXIndexBasic(t *testing.T) {
 		t.Fatal("Get after Delete must report !ok")
 	}
 
-	idx.persistCount()
+	if err := idx.persistCount(); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,9 @@ package cscompact
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -112,35 +114,59 @@ func (w *SegmentStoreWriter) WriteSegment(datBytes []byte, recSplitPath string) 
 	if err != nil {
 		return 0, err
 	}
-	cdatFile.Seek(0, 2)
 
 	datOffset := w.headSize
 	var riOffset int64
 
 	var sizeBuf [4]byte
 	binary.LittleEndian.PutUint32(sizeBuf[:], uint32(len(datBytes)))
-	cdatFile.Write(sizeBuf[:])
-	cdatFile.Write(datBytes)
+	frame := [][]byte{append([]byte(nil), sizeBuf[:]...), datBytes}
 
 	if len(riBytes) > 0 {
 		riOffset = datOffset + 4 + int64(len(datBytes))
 		binary.LittleEndian.PutUint32(sizeBuf[:], uint32(len(riBytes)))
-		cdatFile.Write(sizeBuf[:])
-		cdatFile.Write(riBytes)
+		frame = append(frame, sizeBuf[:], riBytes)
 	}
 
-	cdatFile.Sync()
-	cdatFile.Close()
+	err = appendToFile(cdatFile, frame...)
+	if err == nil {
+		err = cdatFile.Sync()
+	}
+	if cerr := cdatFile.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return 0, err
+	}
 
 	var idxEntry [segIdxEntrySize]byte
 	binary.LittleEndian.PutUint16(idxEntry[0:2], w.headFile)
 	binary.LittleEndian.PutUint32(idxEntry[4:8], uint32(datOffset))
 	binary.LittleEndian.PutUint32(idxEntry[8:12], uint32(riOffset))
-	w.idxFile.Write(idxEntry[:])
-	w.idxFile.Sync()
+	if err := appendToFile(w.idxFile, idxEntry[:]); err != nil {
+		return 0, err
+	}
+	if err := w.idxFile.Sync(); err != nil {
+		return 0, err
+	}
 
 	w.headSize += frameSize
 	return segNum, nil
+}
+
+// appendToFile writes parts at the end of f. If one can't be written whole, f
+// is cut back, so that a later run doesn't go on behind half an entry.
+func appendToFile(f *os.File, parts ...[]byte) error {
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		if _, err := f.Write(part); err != nil {
+			return errors.Join(fmt.Errorf("append to %s: %w", f.Name(), err), f.Truncate(end))
+		}
+	}
+	return nil
 }
 
 func (w *SegmentStoreWriter) Close() {

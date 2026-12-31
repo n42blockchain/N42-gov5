@@ -102,9 +102,12 @@ func ReorgWithSource(db kv.RwDB, src cs.Source, targetBlock uint64) error {
 			}
 			for _, e := range entries {
 				if len(e.OldValue) == 0 {
-					tx.Delete(modules.Storage, e.CompositeKey)
+					err = tx.Delete(modules.Storage, e.CompositeKey)
 				} else {
-					tx.Put(modules.Storage, e.CompositeKey, e.OldValue)
+					err = tx.Put(modules.Storage, e.CompositeKey, e.OldValue)
+				}
+				if err != nil {
+					return fmt.Errorf("revert storage at %d: %w", blockNum, err)
 				}
 			}
 		}

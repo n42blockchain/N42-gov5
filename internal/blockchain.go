@@ -3558,7 +3558,9 @@ func (bc *BlockChain) reorg(tx kv.RwTx, oldBlock, newBlock block.IBlock) error {
 
 	// Clean up stale tx indexes
 	for _, t := range types.HashDifference(deletedTxs, addedTxs) {
-		rawdb.DeleteTxLookupEntry(tx, t)
+		if err := rawdb.DeleteTxLookupEntry(tx, t); err != nil {
+			return fmt.Errorf("delete stale tx index %x during reorg: %w", t, err)
+		}
 	}
 
 	// Delete stale canonical hash markers
@@ -3575,11 +3577,16 @@ func (bc *BlockChain) reorg(tx kv.RwTx, oldBlock, newBlock block.IBlock) error {
 		number = newChainNumber.Uint64()
 	}
 	for i := number + 1; ; i++ {
-		hash, _ := rawdb.ReadCanonicalHash(tx, i)
+		hash, err := rawdb.ReadCanonicalHash(tx, i)
+		if err != nil {
+			return err
+		}
 		if hash == (types.Hash{}) {
 			break
 		}
-		rawdb.TruncateCanonicalHash(tx, i, false)
+		if err := rawdb.TruncateCanonicalHash(tx, i, false); err != nil {
+			return err
+		}
 	}
 
 	if !useExternalTx {
