@@ -1236,6 +1236,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			if loadErr != nil {
 				return nil, fmt.Errorf("reload QMDB forest: %w", loadErr)
 			}
+			if err := checkQMDBLiveRows(chainConfig, qmdbRC.Tree()); err != nil {
+				return nil, err
+			}
 			qmdbRC.EnableUndoRecording()
 			realBC.SetQMDBRootComputer(qmdbRC)
 			realBC.SetCatchUpPipeline(cfg.NodeCfg.CatchUpPipeline)

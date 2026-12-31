@@ -30,6 +30,8 @@ import (
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
@@ -103,6 +105,23 @@ func checkProfile1AccountTable(ctx context.Context, db kv.RoDB) error {
 	return fmt.Errorf("profile-1 datadir refused: its plain Account table is frozen since %s (accountFrozenAt marker, "+
 		"left by a run with N42_STATE_WRITE_QMDB_ONLY=1), so this node would execute blocks from stale accounts; "+
 		"no environment setting makes the datadir usable: rebuild it from a snapshot or a replay", since)
+}
+
+// checkQMDBLiveRows compares the live entries of a loaded forest with those
+// that have a usable row. A row that is missing or cut off is passed over by
+// the load, and the next change of its key would give a wrong root. Older
+// chains may carry such entries on every node, so they only get a warning.
+func checkQMDBLiveRows(chainConfig *params.ChainConfig, t *qmdb.Tree) error {
+	live, rows := t.LiveBits(), t.LiveCount()
+	if live == rows {
+		return nil
+	}
+	if !chainConfig.IsProfile1() {
+		log.Warn("QMDB live entries without a row", "live", live, "rows", rows)
+		return nil
+	}
+	return fmt.Errorf("profile-1 datadir refused: %d live state entries, but %d of them can be read; "+
+		"run `n42 db verify-qmdb` on it to find the damage", live, rows)
 }
 
 // checkTestHooksStartup applies AM41 at start: a release build refuses a
