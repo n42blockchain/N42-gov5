@@ -57,6 +57,19 @@ func (s *Service) blobSidecarSubscriber(ctx context.Context, data any) error {
 		"block_hash", sc.BlockHash,
 	)
 
+	// Only a block that is here has sidecars to keep.
+	known := false
+	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
+		known = rawdb.HasHeader(tx, sc.BlockHash, sc.BlockNumber)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !known {
+		log.Debug("Blob sidecar of an unknown block, not stored", "number", sc.BlockNumber, "hash", sc.BlockHash)
+		return nil
+	}
+
 	// Store the blob sidecar in the database.
 	if err := s.cfg.chain.DB().Update(ctx, func(tx kv.RwTx) error {
 		// Read existing sidecars for this block.

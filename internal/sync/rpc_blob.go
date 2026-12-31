@@ -16,7 +16,7 @@
 //
 // Server-side RPC handlers for blob sidecar requests. Implements
 // blobSidecarsByRangeRPCHandler and by-root delivery bounded by
-// maxBlobRangeCount, maxBlobRootIdentifiers and maxBlobResponseSidecars
+// maxBlobRangeCount, maxBlobRootIdentifiers and the longest chunk
 // to stream EIP-4844 sidecars to syncing peers.
 
 package sync
@@ -32,6 +32,7 @@ import (
 	"github.com/n42blockchain/N42/proto/sync_pb"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/p2p/p2ptypes"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -42,9 +43,17 @@ const (
 	maxBlobRangeCount = 128
 	// maxBlobRootIdentifiers is the maximum identifiers in a by-root request.
 	maxBlobRootIdentifiers = 64
-	// maxBlobResponseSidecars is the maximum total sidecars per response.
-	maxBlobResponseSidecars = 768 // 128 blocks * 6 blobs
 )
+
+// addSidecar adds sc unless the response would get too long to be sent.
+func addSidecar(resp *sync_pb.BlobSidecarsResponse, sc *block.BlobSidecar) bool {
+	resp.Sidecars = append(resp.Sidecars, blobSidecarToMsg(sc))
+	if uint64(resp.SizeSSZ()) > encoder.MaxChunkSize {
+		resp.Sidecars = resp.Sidecars[:len(resp.Sidecars)-1]
+		return false
+	}
+	return true
+}
 
 // blobSidecarsByRangeRPCHandler handles BlobSidecarsByRange requests.
 // It reads blob sidecars for a range of blocks from the database.
@@ -99,9 +108,8 @@ func (s *Service) blobSidecarsByRangeRPCHandler(ctx context.Context, msg interfa
 			}
 
 			for _, sc := range sidecars {
-				resp.Sidecars = append(resp.Sidecars, blobSidecarToMsg(sc))
-				if len(resp.Sidecars) >= maxBlobResponseSidecars {
-					return nil // stop early if limit reached
+				if !addSidecar(resp, sc) {
+					return nil
 				}
 			}
 		}
@@ -175,7 +183,9 @@ func (s *Service) blobSidecarsByRootRPCHandler(ctx context.Context, msg interfac
 			// Find the sidecar with the matching index.
 			for _, sc := range sidecars {
 				if sc.Index == id.Index {
-					resp.Sidecars = append(resp.Sidecars, blobSidecarToMsg(sc))
+					if !addSidecar(resp, sc) {
+						return nil
+					}
 					break
 				}
 			}
