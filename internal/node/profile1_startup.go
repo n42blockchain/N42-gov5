@@ -189,6 +189,8 @@ func checkProfile1PersistentValidator(nodeCfg *conf.NodeConfig) error {
 // errProfile1ParallelEVM refuses Block-STM on Profile 1: the parallel
 // executor halted a bench chain on 2026-09-02 and is unmeasured under load
 // since the fix, so a chain whose blocks matter must execute sequentially.
+// Before it may ever be allowed here, ParallelStateReader has to answer whether
+// an address has any storage (EIP-7610); it looks at slots 0 and 1 only.
 var errProfile1ParallelEVM = errors.New("parallel_evm (Block-STM) is not supported on Profile 1: " +
 	"the parallel executor is experimental and unmeasured under load; unset parallel_evm")
 

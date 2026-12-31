@@ -765,7 +765,8 @@ func (sdb *IntraBlockState) Empty(addr types.Address) bool {
 // slot-0/0x01 probe below is only a last-resort fallback for readers that
 // cannot enumerate (e.g. a witness-backed minimal client): it can miss
 // storage living at other slots, so such a reader may under-detect a
-// collision. Callers on consensus paths run with an enumerating reader.
+// collision. That holds for HashedStateReader, WarmOverlayReader and
+// ParallelStateReader; Profile 1 runs on enumerating readers only.
 func (sdb *IntraBlockState) HasNonEmptyStorage(addr types.Address) bool {
 	stateObject := sdb.getStateObject(addr)
 	if stateObject == nil || stateObject.deleted {

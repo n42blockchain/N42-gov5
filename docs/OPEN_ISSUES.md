@@ -416,6 +416,10 @@ entry is the verification itself (liveness and serving).
 - Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
 - Pin 3fc75ccb only: recoverState installs the persisted lock only when the record view > 1, so a member that commit-voted at view 1 restarts with the genesis lock and the restart lock guard passes it. Fixed on main; not reachable at chain 94 heights.
 
+## Three state readers look at storage slots 0 and 1 only (2026-12-31, open)
+
+A contract may not be created at an address that has storage (EIP-7610). The parallel executor, eth-el with `--hashed-canonical` and eth-el on a snapshot cannot list the slots of an address and look at slots 0 and 1 only. Such an account (storage, no code, nonce 0) comes only from before Spurious Dragon or from a genesis. Profile 1 refuses the parallel executor and is not affected; the readers have to be mended before that refusal is ever lifted.
+
 ## Parallel execution differs from serial: real defects found (2026-12-14, open; the 2026-12-13 "write sets match" note is superseded)
 
 `TestCoreTProcessParallelMatchesSequential` in
