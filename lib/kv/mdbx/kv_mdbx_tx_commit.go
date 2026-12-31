@@ -20,8 +20,13 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/erigontech/mdbx-go/mdbx"
+
 	"github.com/n42blockchain/N42/lib/kv"
 )
+
+// mainDBI is the handle of the unnamed table, which is always open.
+const mainDBI = mdbx.DBI(1)
 
 func (tx *MdbxTx) IsRo() bool     { return tx.readOnly }
 func (tx *MdbxTx) ViewID() uint64 { return tx.tx.ID() }
@@ -54,6 +59,14 @@ func (tx *MdbxTx) Commit() error {
 	}
 	dirty, limit, probe := tx.writeProbeDirty()
 
+	if !tx.readOnly {
+		// A failed write, such as a full map, can invalidate the transaction.
+		// Commit then only aborts it, which mdbx-go reports as a success.
+		if _, err := tx.tx.StatDBI(mainDBI); err != nil {
+			tx.tx.Abort()
+			return fmt.Errorf("label: %s, transaction failed before its commit: %w", tx.db.opts.label, err)
+		}
+	}
 	latency, err := tx.tx.Commit()
 	if err != nil {
 		return fmt.Errorf("label: %s, %w", tx.db.opts.label, err)
