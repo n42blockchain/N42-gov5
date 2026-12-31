@@ -24,6 +24,7 @@ package block
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -224,6 +225,10 @@ func (h *Header) FromProtoMessage(message proto.Message) error {
 	pbHeader, ok := message.(*types_pb.Header)
 	if !ok {
 		return fmt.Errorf("type conversion failure")
+	}
+	// Every writer sets the bloom, a zero one too.
+	if b := pbHeader.GetBloom(); b.GetHi() == nil || b.GetLo() == nil {
+		return errors.New("header without a bloom")
 	}
 
 	h.ParentHash = utils.ConvertH256ToHash(pbHeader.ParentHash)

@@ -23,6 +23,7 @@
 package block
 
 import (
+	"errors"
 	"fmt"
 
 	"google.golang.org/protobuf/proto"
@@ -95,6 +96,9 @@ func (b *Body) FromProtoMessage(message proto.Message) error {
 	pBody, ok := message.(*types_pb.Body)
 	if !ok {
 		return fmt.Errorf("type conversion failure")
+	}
+	if pBody == nil {
+		return errors.New("block without a body")
 	}
 
 	txs := make([]*transaction.Transaction, 0, len(pBody.Txs))
