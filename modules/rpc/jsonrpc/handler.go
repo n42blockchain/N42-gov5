@@ -32,7 +32,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/time/rate"
 
 	"github.com/n42blockchain/N42/internal/tracing"
 	"github.com/n42blockchain/N42/log"
@@ -306,6 +309,29 @@ func textForLog[T ~string | ~[]byte](text T) string {
 	return fmt.Sprintf("%s… (%d bytes)", string(text[:maxTextForLog]), len(text))
 }
 
+// refusedWarn lets one refused call a second into the log as a warning, so that
+// callers can't fill it; refusedHidden counts those since the last one shown.
+var (
+	refusedWarn   = rate.Sometimes{Interval: time.Second}
+	refusedHidden atomic.Uint64
+)
+
+func logRefused(l log.Logger, reason, text string, fields []interface{}) {
+	shown := false
+	if reason != "already known" { // a transaction sent again is nothing to warn of
+		refusedWarn.Do(func() {
+			shown = true
+			l.Warn(text, append(fields, "hidden", refusedHidden.Swap(0))...)
+		})
+		if !shown {
+			refusedHidden.Add(1)
+		}
+	}
+	if !shown {
+		l.Debug(text, fields...)
+	}
+}
+
 func (h *handler) handleCallMsg(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage {
 	start := time.Now()
 	switch {
@@ -340,7 +366,7 @@ func (h *handler) handleCallMsg(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessa
 			default:
 				logFields = append(logFields, "errdata", data)
 			}
-			h.log.Warn("Served "+msg.Method, logFields...)
+			logRefused(h.log, resp.Error.Message, "Served "+msg.Method, logFields)
 			tracing.SetSpanError(span, fmt.Errorf("%s", resp.Error.Message))
 		} else {
 			h.log.Trace("Served "+msg.Method, logFields...)
