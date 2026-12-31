@@ -276,7 +276,9 @@ func (s *Service) writeBlocks(blocks []*block.Block) (int, error) {
 		if err := rawdb.WriteBody(tx, hash, blockNum, body); err != nil {
 			return written, err
 		}
-		rawdb.WriteCanonicalHash(tx, hash, blockNum)
+		if err := rawdb.WriteCanonicalHash(tx, hash, blockNum); err != nil {
+			return written, err
+		}
 		written++
 	}
 
