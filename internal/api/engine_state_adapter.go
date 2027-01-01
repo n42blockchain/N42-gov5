@@ -14,19 +14,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common"
 	"github.com/n42blockchain/N42/common/block"
@@ -41,7 +38,6 @@ import (
 	"github.com/n42blockchain/N42/internal/testhooks"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
-	"github.com/n42blockchain/N42/lib/trie"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -799,8 +795,6 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			log.Warn("N42_GAS161 SET — gas/receipts/bloom mismatches are NON-FATAL; this node will ACCEPT consensus-invalid blocks. DIAGNOSTIC ONLY — never set on a production or validator node.")
 		})
 	}
-	execProf := os.Getenv("N42_EXECPROF") != ""
-	var dEVM, dRoot, dCommit, dCS time.Duration
 	tPhase := time.Now()
 	// Phase 2: recover all tx senders concurrently before the serial apply loop.
 	// ecrecover (~100µs/tx) otherwise runs inline inside AsMessage and dominates
@@ -851,12 +845,6 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			return nil, fmt.Errorf("block %d: %w", blockNum, herr)
 		}
 		if err != nil {
-			if os.Getenv("N42_TXERR") != "" {
-				enc, _ := transaction.EncodeEthereumTransaction(txn)
-				log.Warn("TXERR", "block", blockNum, "i", i, "type", txn.Type(), "decodedNonce", txn.Nonce(),
-					"to", fmt.Sprintf("%v", txn.To()), "hash", txn.Hash().Hex(), "err", err,
-					"raw", fmt.Sprintf("%x", enc))
-			}
 			return nil, executionError(ibs, err)
 		}
 		if gasDiag {
@@ -897,7 +885,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			_ = rawdb.WriteBlockAccessList(tx, blk.Hash(), raw)
 		}
 	}
-	dEVM = time.Since(tPhase)
+	dEVM := time.Since(tPhase)
 	// N42_PEVM_BENCH: shadow-run the Block-STM parallel EVM on this block's txs and
 	// time it against the serial dEVM. Results are DISCARDED (the serial path above
 	// already produced the real state) — this only measures the parallel speedup on
@@ -1066,58 +1054,6 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	}
 	header.ReceiptHash = actualReceiptHash
 	header.Bloom = actualBloom
-	if os.Getenv("N42_DUMP_DIRTY") == "1" && os.Getenv("N42_DUMP_BLOCK") == fmt.Sprintf("%d", blockNum) {
-		dumpStorage := os.Getenv("N42_DUMP_DIRTY_STORAGE") == "1"
-		for _, addr := range ibs.DirtyAddresses() {
-			bal := ibs.GetBalance(addr)
-			non := ibs.GetNonce(addr)
-			ch := ibs.GetCodeHash(addr)
-			log.Warn("DUMPDIRTY", "block", blockNum, "addr", fmt.Sprintf("%x", addr[:]),
-				"balance", bal.Hex(), "nonce", non, "codeHash", ch.Hex())
-			if dumpStorage {
-				for _, slot := range ibs.DirtyStorageSlots(addr) {
-					var val uint256.Int
-					ibs.GetState(addr, &slot, &val)
-					log.Warn("DUMPDIRTYSTOR", "block", blockNum, "addr", fmt.Sprintf("%x", addr[:]),
-						"slot", slot.Hex(), "value", val.Hex())
-				}
-			}
-		}
-	}
-	if dumpAddrs := os.Getenv("N42_DUMP_ADDR"); dumpAddrs != "" && os.Getenv("N42_DUMP_BLOCK") == fmt.Sprintf("%d", blockNum) {
-		for _, raw := range strings.Split(dumpAddrs, ",") {
-			raw = strings.TrimSpace(strings.TrimPrefix(raw, "0x"))
-			if len(raw) != 40 {
-				continue
-			}
-			b, derr := hex.DecodeString(raw)
-			if derr != nil {
-				continue
-			}
-			var a types.Address
-			copy(a[:], b)
-			bal := ibs.GetBalance(a)
-			non := ibs.GetNonce(a)
-			ch := ibs.GetCodeHash(a)
-			csz := ibs.GetCodeSize(a)
-			log.Warn("DUMPSTATE", "block", blockNum, "addr", fmt.Sprintf("%x", a),
-				"balance", bal.Hex(), "nonce", non, "codeHash", ch.Hex(), "codeSize", csz)
-			for _, slotHex := range strings.Split(os.Getenv("N42_DUMP_SLOTS"), ",") {
-				slotHex = strings.TrimSpace(strings.TrimPrefix(slotHex, "0x"))
-				if len(slotHex) == 0 {
-					continue
-				}
-				var slot types.Hash
-				sb, _ := hex.DecodeString(strings.Repeat("0", 64-len(slotHex)) + slotHex)
-				copy(slot[:], sb)
-				var val uint256.Int
-				ibs.GetState(a, &slot, &val)
-				log.Warn("DUMPSLOT", "block", blockNum, "addr", fmt.Sprintf("%x", a[:4][:]),
-					"slot", slot.Hex(), "value", val.Hex())
-			}
-		}
-	}
-	tPhase = time.Now()
 	if a.staged {
 		// Staged catch-up: IntermediateRoot still runs (writeOnly trc writes the
 		// dirty hashed state in Phase 1/2) but returns zero (root deferred to the
@@ -1130,28 +1066,18 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	} else {
 		header.Root = ibs.IntermediateRoot()
 	}
-	dRoot = time.Since(tPhase)
 	blk.WithSeal(header)
 
 	// Commit block state into the transaction, then verify the canonical
 	// Ethereum MPT root before exposing any changes to the database.
-	tPhase = time.Now()
 	if err := ibs.CommitBlock(rules, writer); err != nil {
 		return nil, err
 	}
-	dCommit = time.Since(tPhase)
-	tPhase = time.Now()
 	if err := writer.WriteChangeSets(); err != nil {
 		return nil, err
 	}
 	if err := writer.WriteHistory(); err != nil {
 		return nil, err
-	}
-	dCS = time.Since(tPhase)
-	if execProf {
-		log.Warn("EXECPROF", "block", blockNum, "ntx", len(blk.Transactions()),
-			"dEVM", dEVM.Round(time.Millisecond), "dRoot", dRoot.Round(time.Millisecond),
-			"dCommit", dCommit.Round(time.Millisecond), "dCS", dCS.Round(time.Millisecond))
 	}
 
 	var computedRoot, tableRoot types.Hash // tableRoot: what the trie tables give
@@ -1213,7 +1139,6 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		log.Error("State root mismatch", "block", blockNum,
 			"computed", computedRoot.Hex(), "expected", expected.stateRoot.Hex(),
 			"fastVerify", fastVerify, "hashedCanonical", a.hashedCanonical,
-			"envFULLROOT", os.Getenv("N42_FULLROOT"),
 			"parentOverlay", overlayParentState != nil,
 			"executionOverlay", parentState != nil,
 			"overlayBase", overlayBase,
@@ -1222,22 +1147,6 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			"overlayStorage", overlayStorage,
 			"rewindBlock", validationRewindBlockNum,
 			"rewound", validationStateRebased)
-		if a.hashedCanonical && os.Getenv("N42_FULLROOT") == "1" {
-			// Diagnostic: recompute the root by FULL descent from the
-			// post-block HashedAccounts/HashedStorage leaves (retain
-			// everything → ignore cached TrieOf*). If this equals the
-			// expected root, execution is correct and only the incremental
-			// path is wrong; otherwise execution produced wrong state.
-			rl := trie.NewRetainList(1 << 30)
-			ldr := trie.NewFlatDBTrieLoader("dbg-fullroot", rl, nil, nil, false)
-			if fr, ferr := ldr.CalcTrieRoot(tx, nil); ferr == nil {
-				log.Error("DEBUG full-rebuild root", "block", blockNum,
-					"incremental", computedRoot.Hex(), "full", fr.Hex(),
-					"expected", expected.stateRoot.Hex())
-			} else {
-				log.Error("DEBUG full-rebuild failed", "err", ferr)
-			}
-		}
 		return &enginePayloadExecutionResult{
 			stateRoot:       computedRoot,
 			validationError: fmt.Errorf("state root mismatch"),

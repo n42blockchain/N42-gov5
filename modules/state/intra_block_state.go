@@ -450,18 +450,6 @@ func (sdb *IntraBlockState) DirtyAddresses() []types.Address {
 	return out
 }
 
-// DirtyStorageSlots returns the slot keys this block wrote on the given
-// address (post-tx, pre-commit). Intended for diagnostic dumps.
-func (sdb *IntraBlockState) DirtyStorageSlots(addr types.Address) []types.Hash {
-	obj, ok := sdb.stateObjects[addr]
-	if !ok || obj == nil {
-		return nil
-	}
-	out := make([]types.Hash, len(obj.dirtyKeys))
-	copy(out, obj.dirtyKeys)
-	return out
-}
-
 func (sdb *IntraBlockState) Snap() *Snapshot {
 	return sdb.snap
 }
