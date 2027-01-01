@@ -33,8 +33,6 @@
 package state
 
 import (
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -44,13 +42,13 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 )
 
-// Default entry counts. acc ~150B, sto ~120B, keccak memo ~60B, code ~5-10KB:
-// roughly 300MB + 1GB + 120MB + 200MB. Override via env; 0 disables a tier.
+// Entry counts. acc ~150B, sto ~120B, keccak memo ~60B, code ~5-10KB:
+// roughly 300MB + 1GB + 120MB + 200MB.
 const (
-	defaultHashedAccEntries    = 2_000_000
-	defaultHashedStoEntries    = 8_000_000
-	defaultHashedKeccakEntries = 2_000_000
-	defaultHashedCodeEntries   = 20_000
+	hashedAccEntries    = 2_000_000
+	hashedStoEntries    = 8_000_000
+	hashedKeccakEntries = 2_000_000
+	hashedCodeEntries   = 20_000
 )
 
 type hashedAccEntry struct {
@@ -101,49 +99,27 @@ func (c *HashedReadCache) genOf(addrHash [32]byte) uint64 {
 	return g
 }
 
-// NewHashedReadCache builds the cache with env-tunable sizes:
-// N42_HASHED_ACC_CACHE / N42_HASHED_STO_CACHE / N42_HASHED_KECCAK_CACHE /
-// N42_HASHED_CODE_CACHE (entry counts; 0 disables that tier).
+// NewHashedReadCache builds the cache.
 func NewHashedReadCache() *HashedReadCache {
 	c := &HashedReadCache{gens: make(map[[32]byte]uint64)}
-	if n := envEntries("N42_HASHED_ACC_CACHE", defaultHashedAccEntries); n > 0 {
-		c.acc, _ = lru.New[[32]byte, hashedAccEntry](n)
-	}
-	if n := envEntries("N42_HASHED_STO_CACHE", defaultHashedStoEntries); n > 0 {
-		c.sto, _ = lru.New[[64]byte, hashedStoEntry](n)
-	}
-	if n := envEntries("N42_HASHED_KECCAK_CACHE", defaultHashedKeccakEntries); n > 0 {
-		c.addrMemo, _ = lru.New[types.Address, [32]byte](n)
-		c.slotMemo, _ = lru.New[types.Hash, [32]byte](n)
-	}
-	if n := envEntries("N42_HASHED_CODE_CACHE", defaultHashedCodeEntries); n > 0 {
-		c.code, _ = lru.New[types.Hash, []byte](n)
-	}
+	c.acc, _ = lru.New[[32]byte, hashedAccEntry](hashedAccEntries)
+	c.sto, _ = lru.New[[64]byte, hashedStoEntry](hashedStoEntries)
+	c.addrMemo, _ = lru.New[types.Address, [32]byte](hashedKeccakEntries)
+	c.slotMemo, _ = lru.New[types.Hash, [32]byte](hashedKeccakEntries)
+	c.code, _ = lru.New[types.Hash, []byte](hashedCodeEntries)
 	return c
-}
-
-func envEntries(env string, def int) int {
-	v := os.Getenv(env)
-	if v == "" {
-		return def
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		return def
-	}
-	return n
 }
 
 // AddrHash returns keccak256(addr), memoized.
 func (c *HashedReadCache) AddrHash(addr types.Address) [32]byte {
-	if c != nil && c.addrMemo != nil {
+	if c != nil {
 		if h, ok := c.addrMemo.Get(addr); ok {
 			return h
 		}
 	}
 	var h [32]byte
 	copy(h[:], crypto.Keccak256(addr[:]))
-	if c != nil && c.addrMemo != nil {
+	if c != nil {
 		c.addrMemo.Add(addr, h)
 	}
 	return h
@@ -151,14 +127,14 @@ func (c *HashedReadCache) AddrHash(addr types.Address) [32]byte {
 
 // SlotHash returns keccak256(slot), memoized.
 func (c *HashedReadCache) SlotHash(slot types.Hash) [32]byte {
-	if c != nil && c.slotMemo != nil {
+	if c != nil {
 		if h, ok := c.slotMemo.Get(slot); ok {
 			return h
 		}
 	}
 	var h [32]byte
 	copy(h[:], crypto.Keccak256(slot[:]))
-	if c != nil && c.slotMemo != nil {
+	if c != nil {
 		c.slotMemo.Add(slot, h)
 	}
 	return h
@@ -167,7 +143,7 @@ func (c *HashedReadCache) SlotHash(slot types.Hash) [32]byte {
 // GetAccount returns (enc, present, cached). cached=false → caller must read
 // MDBX and PutAccount the result.
 func (c *HashedReadCache) GetAccount(addrHash [32]byte) ([]byte, bool, bool) {
-	if c == nil || c.acc == nil {
+	if c == nil {
 		return nil, false, false
 	}
 	e, ok := c.acc.Get(addrHash)
@@ -183,7 +159,7 @@ func (c *HashedReadCache) GetAccount(addrHash [32]byte) ([]byte, bool, bool) {
 // bytes are COPIED: MDBX GetOne returns a view into the B-tree page, which a
 // later Put rewrites in place — caching the raw slice would silently mutate.
 func (c *HashedReadCache) PutAccount(addrHash [32]byte, enc []byte) {
-	if c == nil || c.acc == nil {
+	if c == nil {
 		return
 	}
 	var cp []byte
@@ -196,7 +172,7 @@ func (c *HashedReadCache) PutAccount(addrHash [32]byte, enc []byte) {
 // GetStorage returns (val, present, cached). An entry whose owning account
 // was wiped since fill time (gen mismatch) reads as a miss.
 func (c *HashedReadCache) GetStorage(composite [64]byte) ([]byte, bool, bool) {
-	if c == nil || c.sto == nil {
+	if c == nil {
 		return nil, false, false
 	}
 	e, ok := c.sto.Get(composite)
@@ -217,7 +193,7 @@ func (c *HashedReadCache) GetStorage(composite [64]byte) ([]byte, bool, bool) {
 // PutStorage memoizes an MDBX storage read (val may be nil for absent slot).
 // Bytes copied — see PutAccount.
 func (c *HashedReadCache) PutStorage(composite [64]byte, val []byte) {
-	if c == nil || c.sto == nil {
+	if c == nil {
 		return
 	}
 	var cp []byte
@@ -231,7 +207,7 @@ func (c *HashedReadCache) PutStorage(composite [64]byte, val []byte) {
 
 // GetCode / PutCode cache raw deployed bytecode by codeHash (immutable).
 func (c *HashedReadCache) GetCode(codeHash types.Hash) ([]byte, bool) {
-	if c == nil || c.code == nil {
+	if c == nil {
 		return nil, false
 	}
 	raw, ok := c.code.Get(codeHash)
@@ -244,7 +220,7 @@ func (c *HashedReadCache) GetCode(codeHash types.Hash) ([]byte, bool) {
 }
 
 func (c *HashedReadCache) PutCode(codeHash types.Hash, raw []byte) {
-	if c == nil || c.code == nil || len(raw) == 0 {
+	if c == nil || len(raw) == 0 {
 		return
 	}
 	// Copy — raw may be an MDBX page view (see PutAccount).
@@ -254,7 +230,7 @@ func (c *HashedReadCache) PutCode(codeHash types.Hash, raw []byte) {
 // InvalidateAccount drops the cached account for addrHash. Call on every
 // forward Put/Delete of HashedAccounts.
 func (c *HashedReadCache) InvalidateAccount(addrHash [32]byte) {
-	if c == nil || c.acc == nil {
+	if c == nil {
 		return
 	}
 	c.acc.Remove(addrHash)
@@ -263,7 +239,7 @@ func (c *HashedReadCache) InvalidateAccount(addrHash [32]byte) {
 // InvalidateStorage drops one cached slot (64B addrHash||slotHash key). Call
 // on every forward Put/Delete of HashedStorage.
 func (c *HashedReadCache) InvalidateStorage(composite [64]byte) {
-	if c == nil || c.sto == nil {
+	if c == nil {
 		return
 	}
 	c.sto.Remove(composite)
@@ -274,7 +250,7 @@ func (c *HashedReadCache) InvalidateStorage(composite [64]byte) {
 // Called when an account is deleted/wiped — including the every-block EIP-158
 // empty-account cleanup, which is why this must not nuke the whole tier.
 func (c *HashedReadCache) PurgeAccountStorage(addrHash [32]byte) {
-	if c == nil || c.sto == nil {
+	if c == nil {
 		return
 	}
 	c.genMu.Lock()
@@ -297,12 +273,8 @@ func (c *HashedReadCache) PurgeAll() {
 	if c == nil {
 		return
 	}
-	if c.acc != nil {
-		c.acc.Purge()
-	}
-	if c.sto != nil {
-		c.sto.Purge()
-	}
+	c.acc.Purge()
+	c.sto.Purge()
 	c.genMu.Lock()
 	c.gens = make(map[[32]byte]uint64)
 	c.genMu.Unlock()
