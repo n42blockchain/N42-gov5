@@ -209,6 +209,15 @@ func (t *Tree) loadIncremental(g Getter, prev uint64, undos []*BlockUndo) error 
 		}
 	}
 
+	// A prefix index drops them before the scan: their rows are gone from the
+	// store, so it could not compare them with a key that is written again. An
+	// index of whole keys overwrites those, which is cheaper.
+	if _, ok := t.idx.(*truncIndex); ok {
+		for i := range killed {
+			t.unmap(killed[i].KeyHash, killed[i].Slot)
+		}
+	}
+
 	if numTwigs > len(t.twigs) {
 		grown := make([]*twig, numTwigs)
 		copy(grown, t.twigs)
@@ -270,9 +279,7 @@ func (t *Tree) loadIncremental(g Getter, prev uint64, undos []*BlockUndo) error 
 		if t.twigs[e.Slot/TwigSize].bit(e.Slot % TwigSize) {
 			return fmt.Errorf("%w: slot %d is live, its undo record says it died", ErrIndexReconcile, e.Slot)
 		}
-		if slot, ok := t.idx.Get(e.KeyHash); ok && slot == e.Slot {
-			t.idx.Delete(e.KeyHash)
-		}
+		t.unmap(e.KeyHash, e.Slot)
 	}
 	return nil
 }

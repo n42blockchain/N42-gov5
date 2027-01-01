@@ -130,9 +130,7 @@ func (t *Tree) ApplyUndo(u *BlockUndo) error {
 	for _, a := range appends {
 		id := int(a.slot / TwigSize)
 		tw := t.twigs[id]
-		if got, ok := t.idx.Get(a.keyHash); ok && got == a.slot {
-			t.idx.Delete(a.keyHash)
-		}
+		t.unmap(a.keyHash, a.slot)
 		tw.setBit(a.slot%TwigSize, false)
 		tw.live--
 		tw.metaDirty = true

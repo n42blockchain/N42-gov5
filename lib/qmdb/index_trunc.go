@@ -141,6 +141,21 @@ func (t *Tree) candidate(k Hash) (uint64, bool) {
 	return s, ok
 }
 
+// unmap drops k if it is at slot. A slot holds one key, so nothing is read.
+func (t *Tree) unmap(k Hash, slot uint64) {
+	if s, ok := t.candidate(k); !ok || s != slot {
+		return
+	}
+	ti, ok := t.idx.(*truncIndex)
+	if !ok {
+		t.idx.Delete(k)
+	} else if _, ok := ti.ovf[k]; ok {
+		delete(ti.ovf, k)
+	} else {
+		delete(ti.m, prefixOf(k))
+	}
+}
+
 func (t *truncIndex) Get(k Hash) (uint64, bool) {
 	if s, ok := t.ovf[k]; ok {
 		idxGetHit.Add(1)
