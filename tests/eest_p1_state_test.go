@@ -54,22 +54,7 @@ func TestEESTStateOnProfile1(t *testing.T) {
 	if out == "" {
 		t.Skipf("set %s and %s to run", eestP1OutEnv, eest.EnvDir)
 	}
-	raw, err := os.ReadFile("../internal/testdata/profile1/standard_genesis.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgs := map[string]*params.ChainConfig{}
-	for _, network := range []string{"Osaka", "Amsterdam"} {
-		var g conf.Genesis
-		if err := json.Unmarshal(raw, &g); err != nil {
-			t.Fatal(err)
-		}
-		g.Config.ChainID = big.NewInt(1) // the fixtures are signed for it
-		if network == "Osaka" {
-			g.Config.AmsterdamTime, g.Config.GlamsterdamTime = nil, nil
-		}
-		cfgs[network] = g.Config
-	}
+	cfgs := eestP1Configs(t)
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
 	db := memdb.NewTestDB(t)
@@ -117,6 +102,27 @@ func TestEESTStateOnProfile1(t *testing.T) {
 	}
 }
 
+// eestP1Configs returns the Profile 1 chain before and after Amsterdam.
+func eestP1Configs(t *testing.T) map[string]*params.ChainConfig {
+	raw, err := os.ReadFile("../internal/testdata/profile1/standard_genesis.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgs := map[string]*params.ChainConfig{}
+	for _, network := range []string{"Osaka", "Amsterdam"} {
+		var g conf.Genesis
+		if err := json.Unmarshal(raw, &g); err != nil {
+			t.Fatal(err)
+		}
+		g.Config.ChainID = big.NewInt(1) // the fixtures are signed for it
+		if network == "Osaka" {
+			g.Config.AmsterdamTime, g.Config.GlamsterdamTime = nil, nil
+		}
+		cfgs[network] = g.Config
+	}
+	return cfgs
+}
+
 // runEESTOnProfile1 returns the result line and how the case differs from the
 // fixture. envSlot and envRandom take that value from the fixture's environment.
 func runEESTOnProfile1(db kv.RwDB, cfg *params.ChainConfig, fx *eestStateFixture, post *eestStatePost, envSlot, envRandom bool) (string, error) {
@@ -135,29 +141,10 @@ func runEESTOnProfile1(db kv.RwDB, cfg *params.ChainConfig, fx *eestStateFixture
 		header.MixDigest = types.Hash{}
 	}
 
-	// The pre-state, written and committed to as a genesis is.
-	genesis := state.New(state.NewPlainStateReader(tx))
-	for addr, a := range fx.Pre {
-		balance, _ := uint256.FromBig(a.Balance.ToInt())
-		genesis.AddBalance(addr, balance)
-		genesis.SetCode(addr, a.Code)
-		genesis.SetNonce(addr, uint64(a.Nonce))
-		for k, v := range eestSlots(a) {
-			genesis.SetState(addr, &k, v)
-		}
-	}
-	if err := genesis.FinalizeTx(cfg.Rules(0), state.NewPlainStateWriter(tx, tx, 0)); err != nil {
+	tree, err := eestP1Genesis(tx, cfg, fx.Pre)
+	if err != nil {
 		return "", err
 	}
-	if _, err := internal.SeedQMDBGenesis(tx); err != nil {
-		return "", err
-	}
-
-	tree := commitment.NewQMDBRootComputer()
-	if err := tree.LoadFrom(tx); err != nil {
-		return "", err
-	}
-	tree.SetCold(tx)
 	ibs := state.New(state.NewPlainStateReader(tx))
 	ibs.SetRootComputer(tree)
 	ibs.ApplyUnchangedAccountRule(cfg, header.Time)
@@ -197,6 +184,33 @@ func runEESTOnProfile1(db kv.RwDB, cfg *params.ChainConfig, fx *eestStateFixture
 		return line, fmt.Errorf("logs hash %s, want %s", eestLogsHash(receipt.Logs), post.Logs)
 	}
 	return line, compareEESTPlainState(tx, post.State)
+}
+
+// eestP1Genesis writes pre and commits to it as a genesis is.
+func eestP1Genesis(tx kv.RwTx, cfg *params.ChainConfig, pre map[types.Address]eestAccount) (*commitment.QMDBRootComputer, error) {
+	genesis := state.New(state.NewPlainStateReader(tx))
+	for addr, a := range pre {
+		balance, _ := uint256.FromBig(a.Balance.ToInt())
+		genesis.AddBalance(addr, balance)
+		genesis.SetCode(addr, a.Code)
+		genesis.SetNonce(addr, uint64(a.Nonce))
+		for k, v := range eestSlots(a) {
+			genesis.SetState(addr, &k, v)
+		}
+	}
+	if err := genesis.FinalizeTx(cfg.Rules(0), state.NewPlainStateWriter(tx, tx, 0)); err != nil {
+		return nil, err
+	}
+	if _, err := internal.SeedQMDBGenesis(tx); err != nil {
+		return nil, err
+	}
+
+	tree := commitment.NewQMDBRootComputer()
+	if err := tree.LoadFrom(tx); err != nil {
+		return nil, err
+	}
+	tree.SetCold(tx)
+	return tree, nil
 }
 
 // eestSlots returns the nonzero slots of a fixture account.
