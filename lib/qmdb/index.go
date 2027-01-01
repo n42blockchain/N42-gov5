@@ -17,8 +17,6 @@
 package qmdb
 
 import (
-	"os"
-	"strconv"
 	"sync/atomic"
 )
 
@@ -85,11 +83,6 @@ func NewMapIndex() Index { return newMapIndex() }
 func reserve(idx Index, n int) (Index, bool) {
 	m, ok := idx.(mapIndex)
 	if !ok || len(m) != 0 || n <= 0 {
-		return idx, false
-	}
-	// N42_QMDB_INDEX_PRESIZE=0 keeps the grow-from-empty behaviour, so the two
-	// can be compared on one binary.
-	if v, err := strconv.ParseBool(os.Getenv("N42_QMDB_INDEX_PRESIZE")); err == nil && !v {
 		return idx, false
 	}
 	return newMapIndexSized(n), true
