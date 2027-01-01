@@ -84,11 +84,6 @@ var (
 	CommitRewrite = newSwitch("N42_SYNC_LEGACY_COMMIT_REWRITE",
 		"silent canonical rewrite on a conflicting commit at or below the committed height")
 
-	// PeerSelect (S0d): catch-up asks the first five connected peers in
-	// series with a fixed 30 s timeout and never scores or backs them off.
-	PeerSelect = newSwitch("N42_SYNC_LEGACY_PEER_SELECT",
-		"catch-up from Connected()[:5] with fixed 30 s timeouts and no peer scoring")
-
 	// InitialSync (Q7): the prysm-port initial sync runs on HotStuff chains
 	// again, next to the HotStuff range catch-up.
 	InitialSync = newSwitch("N42_SYNC_LEGACY_INITIAL_SYNC",

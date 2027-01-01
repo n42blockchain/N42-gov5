@@ -26,8 +26,6 @@
 //     a bare timeout for blocks above its claim, adds a bad response to the
 //     existing peer scorer. A peer whose claim is not backed by blocks it serves is
 //     thereby penalised and its claim stops steering the catch-up target.
-//
-// N42_SYNC_LEGACY_PEER_SELECT=1 restores Connected()[:5], 30 s and no scoring.
 
 package sync
 
@@ -43,7 +41,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	v11 "github.com/n42blockchain/N42/internal/sync/v11"
-	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
@@ -221,17 +218,10 @@ func (s *Service) catchUpBackedHeight(self *uint256.Int, connected int) uint64 {
 	return backed
 }
 
-// catchUpPeerSet returns the peers a catch-up round may draw from: the first
-// five connected peers on the legacy path, every connected peer that is not
-// classified bad otherwise (catchUpTo orders and caps them).
+// catchUpPeerSet returns the peers a catch-up round may draw from: every
+// connected peer that is not classified bad (catchUpTo orders and caps them).
 func (s *Service) catchUpPeerSet() []peer.ID {
 	connected := s.cfg.p2p.Peers().Connected()
-	if synclegacy.PeerSelect.On() {
-		if len(connected) > 5 {
-			connected = connected[:5]
-		}
-		return connected
-	}
 	out := make([]peer.ID, 0, len(connected))
 	for _, pid := range connected {
 		if s.cfg.p2p.Peers().IsBad(pid) {
@@ -253,9 +243,9 @@ type catchUpCandidate struct {
 }
 
 // orderCatchUpPeers orders peers for a round starting at start and caps the
-// list at catchUpMaxPeersPerRound. Legacy: unchanged.
+// list at catchUpMaxPeersPerRound.
 func (s *Service) orderCatchUpPeers(peers []peer.ID, start uint64) []peer.ID {
-	if synclegacy.PeerSelect.On() || len(peers) == 0 {
+	if len(peers) == 0 {
 		return peers
 	}
 	self := currentBlockNumber(s.cfg.chain)
@@ -319,9 +309,6 @@ func (s *Service) orderCatchUpPeers(peers []peer.ID, start uint64) []peer.ID {
 // CommitQC targets run ahead of them, and a peer serves the stored prefix of
 // a longer range.
 func (s *Service) catchUpPeerRequest(pid peer.ID, req *sync_pb.BodiesByRangeRequest, end uint64) (time.Duration, bool) {
-	if synclegacy.PeerSelect.On() {
-		return catchUpTimeoutMax, false
-	}
 	h := s.cfg.p2p.Peers().PeerHeight(pid)
 	withinClaim := h != nil && h.Uint64() >= end
 	return catchUpTimeout(s.catchUpBook.snapshot(pid), req.Count), withinClaim
@@ -340,9 +327,6 @@ func (s *Service) catchUpPenalise(pid peer.ID) {
 // failures only back the peer off for catch-up. So does a block of a listed member
 // that doesn't decode here, on profile 1.
 func (s *Service) noteCatchUpRequestFailed(pid peer.ID, err error, withinClaim bool) {
-	if synclegacy.PeerSelect.On() {
-		return
-	}
 	if isProtocolNotSupported(err) {
 		// Not speaking the protocol is legitimate (§3.5): no back-off and no
 		// score; sendBodiesByRange marked the peer, and catch-up skips it.
@@ -369,7 +353,7 @@ func (s *Service) noteCatchUpRequestFailed(pid peer.ID, err error, withinClaim b
 // whose execution layer lags its advertised (committed) height, or one
 // cutting replies to a byte budget, answers short or empty.
 func (s *Service) noteCatchUpEmpty(pid peer.ID, withinClaim bool) {
-	if synclegacy.PeerSelect.On() || !withinClaim {
+	if !withinClaim {
 		return
 	}
 	s.catchUpBook.fail(pid, time.Now())
@@ -378,9 +362,6 @@ func (s *Service) noteCatchUpEmpty(pid peer.ID, withinClaim bool) {
 // noteCatchUpInvalid records a response carrying a block that is known bad
 // or fails execution.
 func (s *Service) noteCatchUpInvalid(pid peer.ID) {
-	if synclegacy.PeerSelect.On() {
-		return
-	}
 	s.catchUpBook.fail(pid, time.Now())
 	s.catchUpPenalise(pid)
 }
@@ -389,17 +370,11 @@ func (s *Service) noteCatchUpInvalid(pid peer.ID) {
 // header commits to. The peer is asked last for a while; that is an order of
 // asking, not a score, so it is neither dropped nor limited for it.
 func (s *Service) noteCatchUpWrongCopy(pid peer.ID) {
-	if synclegacy.PeerSelect.On() {
-		return
-	}
 	s.catchUpBook.fail(pid, time.Now())
 }
 
 // noteCatchUpServed records a response of blocks blocks that took took.
 func (s *Service) noteCatchUpServed(pid peer.ID, blocks int, took time.Duration) {
-	if synclegacy.PeerSelect.On() {
-		return
-	}
 	s.catchUpBook.served(pid, blocks, took)
 }
 
@@ -409,7 +384,7 @@ func (s *Service) noteCatchUpServed(pid peer.ID, blocks int, took time.Duration)
 // claim, or with a claim at or below reached, cannot be shown to add
 // anything and end the round as before.
 func (s *Service) catchUpCanExtend(rest []peer.ID, reached, highest uint64) bool {
-	if synclegacy.PeerSelect.On() || reached >= highest {
+	if reached >= highest {
 		return false
 	}
 	for _, pid := range rest {

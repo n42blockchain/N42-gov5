@@ -20,7 +20,6 @@ import (
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/syncanchor"
-	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -114,20 +113,11 @@ const maxObservedBlockNumbers = 2048
 // hotstuff.BlockFetcher.CatchUp.
 func (s *Service) CatchUp() {
 	self := currentBlockNumber(s.cfg.chain)
-	if !synclegacy.PeerSelect.On() {
-		// Same highest-claim target, but a peer whose claim already failed to
-		// produce blocks (back-off) or that is classified bad no longer steers
-		// it (catchup_peers.go).
-		if highest, ok := s.catchUpHighestClaim(self); ok {
-			s.enqueueCatchUp(highest)
-		}
-		return
+	// A peer whose claim already failed to produce blocks (back-off) or that
+	// is classified bad does not steer the target (catchup_peers.go).
+	if highest, ok := s.catchUpHighestClaim(self); ok {
+		s.enqueueCatchUp(highest)
 	}
-	highest, peers := s.cfg.p2p.Peers().BestPeers(5, self)
-	if highest == nil || len(peers) == 0 || highest.Cmp(self) <= 0 {
-		return // nobody is ahead of us
-	}
-	s.enqueueCatchUp(highest.Uint64())
 }
 
 // CatchUpTo pulls through an authenticated consensus target without depending

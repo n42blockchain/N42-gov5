@@ -7,7 +7,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/block"
-	"github.com/n42blockchain/N42/internal/synclegacy"
 )
 
 func harnessBase(to uint64) []block.IBlock {
@@ -202,26 +201,6 @@ func TestCatchUpBackoffGrowsAndResets(t *testing.T) {
 	b.served(pid, 10, 100*time.Millisecond)
 	if st := b.snapshot(pid); st.failures != 0 || !st.until.IsZero() || st.perBlock != 10*time.Millisecond {
 		t.Fatalf("after serving: %+v", st)
-	}
-}
-
-// The escape hatch restores the first-five, unscored behaviour.
-func TestCatchUpPeerSelectLegacySwitch(t *testing.T) {
-	defer synclegacy.PeerSelect.SetForTest(true)()
-	all := harnessBase(120)
-	chain := newHarnessChain(all[:101]...)
-	net := newHarnessNet(t, chain)
-	for i := 0; i < 7; i++ {
-		net.addPeer(120, harnessEmpty)
-	}
-	if got := len(net.svc.catchUpPeerSet()); got != 5 {
-		t.Fatalf("legacy peer set = %d, want 5", got)
-	}
-	net.svc.catchUpTo(120, net.svc.catchUpPeerSet())
-	for _, p := range net.peers {
-		if net.badResponses(p) != 0 {
-			t.Fatal("legacy path scored a peer")
-		}
 	}
 }
 
