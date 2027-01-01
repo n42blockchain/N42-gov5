@@ -390,13 +390,17 @@ flags=(
   --publicrpc.host 0.0.0.0
   --publicrpc.port 8545
   --publicrpc.mode archive
-  --publicrpc.testing
   --eldevp2p.enabled
   --eldevp2p.listen :30303
   --eldevp2p.nat "extip:${container_ip%% *}"
   --eldevp2p.bootnodes-replace
   --eldevp2p.enode-file /n42-ethel.enode
 )
+
+# Only the execution-apis rpc-compat fixture needs the testing namespace.
+if [ "$(jq -r '.config.chainId' /genesis.json)" = "3503995874084926" ]; then
+  flags+=(--publicrpc.testing)
+fi
 
 if [ -n "${HIVE_BOOTNODE:-}" ]; then
   flags+=(--eldevp2p.bootnodes "$HIVE_BOOTNODE")
