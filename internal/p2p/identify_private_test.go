@@ -261,8 +261,9 @@ func TestIdentifyPrivateRedialUsesProxy(t *testing.T) {
 	}
 
 	// A stream-triggered redial (no address hint) also uses the proxy.
-	_ = b.host.Network().ClosePeer(aID)
+	// Counted before the close: the node may redial by itself right after it.
 	before = fwd.accepted.Load()
+	_ = b.host.Network().ClosePeer(aID)
 	if err := b.host.Connect(ctx, peer.AddrInfo{ID: aID}); err != nil {
 		t.Fatalf("redial without hint: %v", err)
 	}
