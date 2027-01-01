@@ -63,7 +63,6 @@ import (
 	"github.com/n42blockchain/N42/internal/zkverifier"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/layered"
-	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/log"
@@ -2625,7 +2624,7 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		}
 		defer tx.Rollback()
 
-		ibs, stateReader := bc.importState(ctx, db, tx, blockTime, nil)
+		ibs, stateReader := bc.importState(db, tx, blockTime, nil)
 		if bc.qmdbEnabled && bc.qmdbRootComputer != nil {
 			// importState pointed the live tree's cold reader at tx; detach
 			// before the deferred Rollback ends it (defers run LIFO), so no
@@ -2917,7 +2916,7 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 			fields := []interface{}{
 				"n", blockNumber.Uint64(), "txs", len(blk.Transactions()), "gas", usedGas,
 				"hdr", dHdr, "body", dBody, "align", dAlign,
-				"recov", procPhases.Recover, "prefetch", procPhases.Prefetch, "prep", procPhases.Prep,
+				"recov", procPhases.Recover, "prep", procPhases.Prep,
 				"exec", procPhases.Exec, "root", procPhases.Finalize,
 				"setup", procPhases.Setup, "collect", procPhases.Collect,
 				"proc", dProcess, "valid", dValidate, "write", dWrite, "total", dTotal,
@@ -3151,16 +3150,8 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 // the plain state of tx, the configured read wrappers, and the live root
 // computers. layers, when set, are unwritten ancestors' post-states laid
 // over the store (range catch-up pipelining); nil everywhere else.
-func (bc *BlockChain) importState(ctx context.Context, db kv.RwDB, tx kv.Tx, blockTime uint64, layers []*state.PostState) (*state.IntraBlockState, state.StateReader) {
-	plainReader := state.NewPlainStateReader(tx)
-	var stateReader state.StateReader = plainReader
-	// The optional batch reader is limited to a single MDBX database and the
-	// serial plain-state path; wrapper caches and the experimental shared-reader
-	// parallel executor retain their existing behavior.
-	if _, directMDBX := db.(*mdbx.MdbxKV); directMDBX && accountPrefetchWorkers > 0 &&
-		!bc.parallelEVM && !bc.prefetchEnabled && commitment.QMDBStateReadMode() == commitment.QMDBReadOff {
-		stateReader = &blockAccountPrefetchReader{PlainStateReader: plainReader, ctx: ctx, db: db, viewID: tx.ViewID(), workers: accountPrefetchWorkers}
-	}
+func (bc *BlockChain) importState(db kv.RwDB, tx kv.Tx, blockTime uint64, layers []*state.PostState) (*state.IntraBlockState, state.StateReader) {
+	var stateReader state.StateReader = state.NewPlainStateReader(tx)
 	if cache := layered.ExtractCache(db); cache != nil {
 		stateReader = state.NewCachedStateReader(stateReader, cache)
 	}

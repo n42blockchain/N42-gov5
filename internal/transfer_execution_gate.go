@@ -33,8 +33,8 @@ func tryTransferExecution(config *params.ChainConfig, engine consensus.Engine, h
 		return nil, false, nil
 	}
 	switch ibs.GetStateReader().(type) {
-	case *state.PlainStateReader, *blockAccountPrefetchReader:
-		// These readers are only accessed on the owner during capture. Workers
+	case *state.PlainStateReader:
+		// This reader is only accessed on the owner during capture. Workers
 		// receive AccountSnapshot, never their MDBX transaction or cursor.
 	default:
 		return nil, false, nil

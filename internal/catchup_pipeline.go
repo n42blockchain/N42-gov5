@@ -660,7 +660,7 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 			catchUpPipeLayered.Add(1)
 		}
 	}
-	ibs, sreader := bc.importState(bc.ctx, bc.ChainDB, roTx, blk.Time(), layers)
+	ibs, sreader := bc.importState(bc.ChainDB, roTx, blk.Time(), layers)
 	// Detach before the deferred Rollback ends roTx (defers run LIFO). A
 	// later join's EvictFlushed then skips until the next import re-points
 	// the tree; it evicts through the adopted cursor, so nothing is lost.
@@ -715,7 +715,7 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	fields := []interface{}{
 		"n", n, "txs", len(blk.Transactions()), "gas", res.usedGas, "mode", "pipe",
 		"hdr", dHdr, "body", dBody, "align", dAlign,
-		"recov", res.phases.Recover, "prefetch", res.phases.Prefetch, "prep", res.phases.Prep,
+		"recov", res.phases.Recover, "prep", res.phases.Prep,
 		"exec", res.phases.Exec, "root", res.phases.Finalize,
 		"setup", res.phases.Setup, "collect", res.phases.Collect,
 		"proc", res.dProcess, "valid", res.dValidate,

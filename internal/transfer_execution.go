@@ -18,6 +18,8 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
+const maxTransferExecutionTxs = 262144
+
 // transferExecution is a speculative result, not yet installed in canonical
 // state. Accounts contains the exact executed dirty set; nil means deleted.
 type transferExecution struct {
@@ -33,7 +35,7 @@ type transferExecution struct {
 // the caller must establish a transaction boundary without witness/BAL/hooks.
 // The opt-in import gate qualifies the reader and observer boundary separately.
 func speculateTransfers(config *params.ChainConfig, engine consensus.Engine, header *block.Header, blockHash types.Hash, txs transaction.Transactions, ibs *state.IntraBlockState, workers int) (*transferExecution, error) {
-	if config == nil || header == nil || header.Number == nil || engine == nil || engine.Type() != params.HotStuffConsensus || config.UsesParliaRules() || workers < 2 || workers > 32 || len(txs) < 2 || len(txs) > maxAccountPrefetchAddresses {
+	if config == nil || header == nil || header.Number == nil || engine == nil || engine.Type() != params.HotStuffConsensus || config.UsesParliaRules() || workers < 2 || workers > 32 || len(txs) < 2 || len(txs) > maxTransferExecutionTxs {
 		return nil, nil
 	}
 	rules := config.RulesWithTimestamp(header.Number.Uint64(), header.Time)

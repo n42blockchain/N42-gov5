@@ -11,7 +11,6 @@ import (
 // EnvSwitches are the N42_ environment variables n42 and eth-el read, sorted.
 // A test in internal/borders compares the list with the code.
 var EnvSwitches = []string{
-	"N42_ACCOUNT_PREFETCH_WORKERS",
 	"N42_ANCHOR_DIR",
 	"N42_ASYNC_MERKLE",
 	"N42_ATTEST_AGGREGATOR",

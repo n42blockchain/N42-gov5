@@ -108,7 +108,7 @@ func TestImportExecutedResultReadErrorIsNotTheBlocksFault(t *testing.T) {
 	b2 := f.b.child(b1.Header().(*block.Header), f.src.insert(t, b1), []*transaction.Transaction{f.b.sign(&sender, 1, nil)})
 	bc := f.src.bc
 	if err := f.src.db.View(context.Background(), func(tx kv.Tx) error {
-		ibs, r := bc.importState(context.Background(), f.src.db, tx, b2.Time(), nil)
+		ibs, r := bc.importState(f.src.db, tx, b2.Time(), nil)
 		_, err := bc.executeImportBlock(&brokenTx{tx, modules.ExecutedResult}, ibs, r, state.NewNoopWriter(), b2, b2.Header().(*block.Header), nil)
 		requireLocalError(t, bc, b2.Hash(), err)
 		return nil

@@ -60,7 +60,6 @@ import (
 // slower than the leader's fillTx for the very same transactions.
 type ProcessPhases struct {
 	TransferComponents bool          // restricted execution was installed (diagnostic only)
-	Prefetch           time.Duration // optional account preload, including snapshot checks
 	Recover            time.Duration // parallel sender recovery (see recoverBlockSenders)
 	Prep               time.Duration // start-of-block system calls (EIP-4788 / EIP-2935)
 	Exec               time.Duration // pure EVM: the per-transaction ApplyTransaction loop
@@ -229,14 +228,6 @@ func (p *StateProcessor) Process(b *block.Block, ibs *state.IntraBlockState, sta
 		}
 	}
 	phases.Recover = time.Since(tPhase)
-	if prefetched, ok := stateReader.(*blockAccountPrefetchReader); ok {
-		started := time.Now()
-		prefetched.prepare(b.Transactions())
-		phases.Prefetch = time.Since(started)
-		defer func() {
-			log.Info("account prefetch consumed", "n", blockNumber.Uint64(), "hits", prefetched.hits, "unused", len(prefetched.accounts))
-		}()
-	}
 	tPhase = time.Now()
 
 	if err := ProcessExecutionBlockStart(concreteHeader.ParentBeaconRoot, chainConfig, ibs, concreteHeader, p.engine); err != nil {
