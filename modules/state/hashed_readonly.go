@@ -22,23 +22,13 @@ package state
 
 import (
 	"bytes"
-	"os"
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/kv"
-	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 )
-
-// codeTrace, when N42_CODETRACE is set, logs any EVM code read where the account
-// carries a non-empty codeHash but modules.Code returns empty (missing bytecode)
-// or bytecode whose keccak ≠ codeHash (wrong bytecode). Such reads make a CALL
-// execute against empty code → under-counted gas + divergent state, while the
-// state root (which only commits the codeHash in the account leaf, not the code
-// bytes) still matches. Used to pin block-161-class gas under-counts.
-var codeTrace = os.Getenv("N42_CODETRACE") != ""
 
 // HashedCanonicalWriter is the commit writer for hashed-canonical mode. It does
 // two things on top of the forward state (which the incremental IntermediateRoot
@@ -174,18 +164,11 @@ func (r *HashedStateReader) ReadAccountCode(address types.Address, codeHash type
 		if srcErr != nil {
 			return nil, srcErr // the code may be there: not an empty account
 		}
-		if codeTrace {
-			log.Warn("CODETRACE MISSING code", "addr", address.Hex(), "codeHash", codeHash.Hex())
-		}
 		return nil, nil
 	}
 	// The migrated Code table may hold reth's Compact-wrapped bytecode; unwrap
 	// on read (like reth's code_by_hash) so the EVM gets the raw deployed code.
 	raw := codeFromTable(codeHash, code)
-	if codeTrace && crypto.Keccak256Hash(raw) != codeHash {
-		log.Warn("CODETRACE WRONG code", "addr", address.Hex(), "codeHash", codeHash.Hex(),
-			"gotKeccak", crypto.Keccak256Hash(raw).Hex(), "len", len(raw))
-	}
 	r.cache.PutCode(codeHash, raw)
 	return raw, nil
 }

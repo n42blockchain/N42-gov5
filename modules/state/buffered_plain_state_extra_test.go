@@ -4,7 +4,6 @@
 package state
 
 import (
-	"os"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -34,24 +33,6 @@ func TestPlainStateBufferStatsAndResetReadCache(t *testing.T) {
 	buf.ResetReadCache()
 	if _, ok := buf.LookupReadAccount(addr); ok {
 		t.Fatal("ResetReadCache did not clear the read account cache")
-	}
-}
-
-// TestAuditLogHelpers exercises ensureAuditLog/auditWrite/FlushAuditLog.
-// These write to ./audit_nil.log (relative to the test binary's working
-// directory); the file is removed afterward so the repo stays clean.
-func TestAuditLogHelpers(t *testing.T) {
-	t.Cleanup(func() { _ = os.Remove("audit_nil.log") })
-
-	auditWrite("test entry %d\n", 1)
-	FlushAuditLog()
-
-	data, err := os.ReadFile("audit_nil.log")
-	if err != nil {
-		t.Fatalf("expected audit_nil.log to exist after auditWrite+FlushAuditLog: %v", err)
-	}
-	if len(data) == 0 {
-		t.Fatal("audit_nil.log is empty after a write")
 	}
 }
 

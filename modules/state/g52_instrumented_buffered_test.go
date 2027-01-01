@@ -14,7 +14,6 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
-	"github.com/n42blockchain/N42/modules"
 )
 
 // TestG52InstrumentedReaderLogStatsAndReset drives LogStats (a thin
@@ -119,41 +118,5 @@ func TestG52BufferSnapshotStatsAndBufferStats(t *testing.T) {
 	}
 	if accounts, storage := snap.Stats(); accounts != 1 || storage != 1 {
 		t.Fatalf("BufferSnapshot.Stats() = (%d,%d), want (1,1)", accounts, storage)
-	}
-}
-
-// TestG52BufferedPlainStateReaderAuditStorageLRU exercises auditStorageLRU's
-// agree/disagree paths directly. It is unconditional (unlike auditNilReturn)
-// so no env var is needed to drive it; only the log side effect is skipped
-// because we never call ensureAuditLog's file open path is exercised but not
-// asserted (auditWrite is safe to call repeatedly in tests).
-func TestG52BufferedPlainStateReaderAuditStorageLRU(t *testing.T) {
-	db := memdb.NewTestDB(t)
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		addr := types.HexToAddress("0x00000000000000000000000000000000000000ee")
-		slot := types.HexToHash("0x02")
-		compositeKey := modules.PlainGenerateCompositeStorageKey(addr.Bytes(), slot.Bytes())
-		if err := tx.Put(modules.Storage, compositeKey, []byte{0x07}); err != nil {
-			return err
-		}
-
-		buf := NewPlainStateBuffer()
-		r := NewBufferedPlainStateReader(buf, tx)
-
-		var ck [storageCompositeKeyLen]byte
-		copy(ck[:], compositeKey)
-
-		// Agreeing values: no divergence, must not panic.
-		r.auditStorageLRU(addr, slot, ck, []byte{0x07})
-		// Disagreeing values: logs a divergence, must not panic or error.
-		r.auditStorageLRU(addr, slot, ck, []byte{0x08})
-		// Both "zero": nil vs MDBX-zero equivalents, must not panic.
-		if err := tx.Delete(modules.Storage, compositeKey); err != nil {
-			return err
-		}
-		r.auditStorageLRU(addr, slot, ck, nil)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 }
