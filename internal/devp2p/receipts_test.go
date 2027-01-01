@@ -3,6 +3,7 @@ package devp2p
 import (
 	"bytes"
 	"io"
+	"reflect"
 	"testing"
 
 	gethcommon "github.com/ethereum/go-ethereum/common"
@@ -141,6 +142,67 @@ func TestHandleGetReceipts(t *testing.T) {
 			want, _ := encode(r)
 			if !bytes.Equal(resp.Receipts[0][i], want) {
 				t.Fatalf("eth/%d receipt %d: got %x want %x", version, i, resp.Receipts[0][i], want)
+			}
+		}
+	}
+}
+
+// From eth/70 on the request names the first receipt wanted of its first block,
+// and an answer that reaches 10 MiB ends inside a block and says so. Asking on
+// from there gives every receipt once.
+func TestHandleGetReceiptsPartial(t *testing.T) {
+	small, _ := receiptPairs()
+	large := make(n42block.Receipts, 11)
+	for i := range large {
+		large[i] = &n42block.Receipt{Type: 2, CumulativeGasUsed: uint64(i), Logs: []*n42block.Log{{Data: make([]byte, 1<<20)}}}
+	}
+	blocks := []n42block.Receipts{small, large, small}
+	hashes := []types.Hash{{1}, {2}, {3}}
+	h := &EthHandler{provider: &receiptTestProvider{receipts: map[types.Hash]n42block.Receipts{
+		hashes[0]: blocks[0], hashes[1]: blocks[1], hashes[2]: blocks[2],
+	}}}
+	got := make([][]rlp.RawValue, len(blocks))
+	var answers []int
+	for first := 0; first < len(blocks); {
+		req, err := rlp.EncodeToBytes(&getReceiptsPacket70{RequestID: 7, FirstBlockReceiptIndex: uint64(len(got[first])), Hashes: hashes[first:]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rw := newCaptureRW()
+		if err := h.handleMessage(dispatchTestPeer(), rw, rawMsg(eth69.GetReceiptsMsg, req), eth69.ETH71, nil); err != nil {
+			t.Fatal(err)
+		}
+		_, payload := rw.last(t)
+		if len(payload) > 10<<20 {
+			t.Fatalf("answer of %d bytes", len(payload))
+		}
+		var resp blockReceiptsPacket70
+		if err := rlp.DecodeBytes(payload, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.RequestID != 7 || len(resp.Receipts) == 0 || len(answers) == 5 {
+			t.Fatalf("answer %d: id %d, %d blocks", len(answers), resp.RequestID, len(resp.Receipts))
+		}
+		for i, list := range resp.Receipts {
+			got[first+i] = append(got[first+i], list...)
+		}
+		first += len(resp.Receipts)
+		if resp.LastBlockIncomplete {
+			first--
+		}
+		answers = append(answers, len(resp.Receipts))
+	}
+	// The 9 receipts that fit, then the other 2, which reach the soft limit.
+	if want := []int{2, 1, 1}; !reflect.DeepEqual(answers, want) {
+		t.Fatalf("blocks per answer %v, want %v", answers, want)
+	}
+	for b, receipts := range blocks {
+		if len(got[b]) != len(receipts) {
+			t.Fatalf("block %d: %d receipts, want %d", b, len(got[b]), len(receipts))
+		}
+		for i, r := range receipts {
+			if want, _ := encodeReceipt69(r); !bytes.Equal(got[b][i], want) {
+				t.Fatalf("block %d receipt %d differs", b, i)
 			}
 		}
 	}

@@ -35,6 +35,10 @@ const (
 	maxReceiptsServe  = 1024
 	softResponseLimit = 2 * 1024 * 1024
 
+	// maxReceiptsAnswer is the eth/70 limit of 10 MiB for a Receipts message,
+	// less the room for the list headers.
+	maxReceiptsAnswer = 10<<20 - 8<<10
+
 	// maxBlockAccessListsServe bounds the lists in one BlockAccessLists.
 	maxBlockAccessListsServe = 1024
 
@@ -54,6 +58,22 @@ type receiptServer interface {
 type getReceiptsPacket struct {
 	RequestID uint64
 	Hashes    []types.Hash
+}
+
+// getReceiptsPacket70 is the GetReceipts request from eth/70 on (EIP-7975).
+// FirstBlockReceiptIndex skips receipts of the first block.
+type getReceiptsPacket70 struct {
+	RequestID              uint64
+	FirstBlockReceiptIndex uint64
+	Hashes                 []types.Hash
+}
+
+// blockReceiptsPacket70 is the Receipts response from eth/70 on.
+// LastBlockIncomplete says that the last block has more receipts.
+type blockReceiptsPacket70 struct {
+	RequestID           uint64
+	LastBlockIncomplete bool
+	Receipts            [][]rlp.RawValue
 }
 
 // wireReceiptLog is a log as the receipt encodings carry it.
@@ -116,19 +136,27 @@ func encodeReceipt69(r *n42block.Receipt) (rlp.RawValue, error) {
 // negotiated version's form, in request order, stopping at the first block
 // whose receipts the provider does not hold.
 func (h *EthHandler) handleGetReceipts(rw gethp2p.MsgReadWriter, msg gethp2p.Msg, version uint) error {
-	var req getReceiptsPacket
-	if err := msg.Decode(&req); err != nil {
+	var req getReceiptsPacket70
+	var err error
+	if version >= eth69.ETH70 {
+		err = msg.Decode(&req)
+	} else {
+		var old getReceiptsPacket
+		err = msg.Decode(&old)
+		req.RequestID, req.Hashes = old.RequestID, old.Hashes
+	}
+	if err != nil {
 		return fmt.Errorf("decode GetReceipts: %w", err)
 	}
-	resp := blockReceiptsPacket{RequestID: req.RequestID, Receipts: [][]rlp.RawValue{}}
+	resp := blockReceiptsPacket70{RequestID: req.RequestID, Receipts: [][]rlp.RawValue{}}
 	if srv, ok := h.provider.(receiptServer); ok {
 		encode := encodeReceipt68
 		if version >= 69 {
 			encode = encodeReceipt69
 		}
 		size := 0
-		for _, hash := range req.Hashes {
-			if len(resp.Receipts) >= maxReceiptsServe || size >= softResponseLimit {
+		for i, hash := range req.Hashes {
+			if resp.LastBlockIncomplete || len(resp.Receipts) >= maxReceiptsServe || size >= softResponseLimit {
 				break
 			}
 			receipts, err := srv.GetReceiptsByHash(hash)
@@ -138,15 +166,31 @@ func (h *EthHandler) handleGetReceipts(rw gethp2p.MsgReadWriter, msg gethp2p.Msg
 			if receipts == nil {
 				break
 			}
-			list := make([]rlp.RawValue, len(receipts))
-			for i, r := range receipts {
-				if list[i], err = encode(r); err != nil {
-					return fmt.Errorf("encode receipt %d of %x: %w", i, hash, err)
+			if i == 0 {
+				receipts = receipts[min(req.FirstBlockReceiptIndex, uint64(len(receipts))):]
+			}
+			list := make([]rlp.RawValue, 0, len(receipts))
+			for _, r := range receipts {
+				raw, err := encode(r)
+				if err != nil {
+					return fmt.Errorf("encode a receipt of %x: %w", hash, err)
 				}
-				size += len(list[i])
+				if version >= eth69.ETH70 && size+len(raw) > maxReceiptsAnswer {
+					resp.LastBlockIncomplete = true
+					break
+				}
+				list = append(list, raw)
+				size += len(raw)
+			}
+			if resp.LastBlockIncomplete && len(list) == 0 {
+				resp.LastBlockIncomplete = false // the block starts the next answer
+				break
 			}
 			resp.Receipts = append(resp.Receipts, list)
 		}
 	}
-	return gethp2p.Send(rw, eth69.ReceiptsMsg, &resp)
+	if version >= eth69.ETH70 {
+		return gethp2p.Send(rw, eth69.ReceiptsMsg, &resp)
+	}
+	return gethp2p.Send(rw, eth69.ReceiptsMsg, &blockReceiptsPacket{RequestID: resp.RequestID, Receipts: resp.Receipts})
 }
