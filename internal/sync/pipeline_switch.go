@@ -21,7 +21,6 @@ package sync
 
 import (
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -63,30 +62,12 @@ func defaultPipelineConfig() pipelineConfig {
 	}
 }
 
-func envUint(name string, def uint64, lo, hi uint64) uint64 {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return def
-	}
-	n, err := strconv.ParseUint(v, 10, 64)
-	if err != nil || n < lo || n > hi {
-		log.Warn("sync pipeline: ignoring an invalid setting", "env", name, "value", v, "default", def)
-		return def
-	}
-	return n
-}
-
 func loadPipelineConfig() pipelineConfig {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(pipelineEnvVar))) {
 	case "1", "true", "yes", "on":
 		pipelineOn.Store(true)
 	}
 	c := defaultPipelineConfig()
-	c.slotBlocks = envUint("N42_SYNC_PIPELINE_SLOT_BLOCKS", c.slotBlocks, 1, maxRequestBlocks)
-	c.slotBytes = envUint("N42_SYNC_PIPELINE_SLOT_MB", c.slotBytes>>20, 1, 128) << 20
-	c.bufferBlocks = int(envUint("N42_SYNC_PIPELINE_BUFFER_BLOCKS", uint64(c.bufferBlocks), 8, 1<<16))
-	c.bufferBytes = envUint("N42_SYNC_PIPELINE_BUFFER_MB", c.bufferBytes>>20, 64, 1<<20) << 20
-	c.peerInflight = int(envUint("N42_SYNC_PIPELINE_PEER_INFLIGHT", uint64(c.peerInflight), 1, 4))
 	if pipelineOn.Load() {
 		log.Info("sync pipeline enabled (S2 parallel range fetch + S5 sync modes)",
 			"env", pipelineEnvVar, "slotBlocks", c.slotBlocks, "slotMB", c.slotBytes>>20,

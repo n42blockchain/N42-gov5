@@ -29,12 +29,10 @@ import (
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
-// defaultCatchUpWindowBlocks caps the blocks of one catch-up range request.
+// catchUpWindow caps the blocks of one catch-up range request.
 // At ~140 KB / ~1,200 transactions a block a window decodes to ~90 MB and
 // imports in ~2 s, against ~0.3 s to transfer it.
-const defaultCatchUpWindowBlocks = 128
-
-var catchUpWindow = envUint("N42_CATCHUP_WINDOW_BLOCKS", defaultCatchUpWindowBlocks, 1, maxRequestBlocks)
+var catchUpWindow uint64 = 128
 
 func catchUpWindowBlocks() uint64 { return catchUpWindow }
 
