@@ -521,16 +521,22 @@ func run(c *cli.Context) error {
 
 	// After devp2p, whose peers it reports.
 	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
+		refuse := func(err error) ethel.Service {
+			if c.Bool("publicrpc.enabled") {
+				n.Refuse(err)
+			} else {
+				log.Error("eth-el: public RPC is off, and its options are wrong", "err", err)
+			}
+			return publicrpc.Disabled()
+		}
 		var testing interface{}
 		if c.Bool("publicrpc.testing") {
 			if engineService == nil {
-				log.Error("eth-el: --publicrpc.testing needs --engine.enabled")
-				return publicrpc.Disabled()
+				return refuse(errors.New("--publicrpc.testing needs --engine.enabled"))
 			}
 			t, err := engineService.Testing()
 			if err != nil {
-				log.Error("eth-el: --publicrpc.testing refused", "err", err)
-				return publicrpc.Disabled()
+				return refuse(fmt.Errorf("--publicrpc.testing refused: %w", err))
 			}
 			testing = t
 		}
@@ -548,8 +554,7 @@ func run(c *cli.Context) error {
 			Admin:           c.Bool("publicrpc.admin"),
 		}, n.ChainConfig(), n.Engine(), n.RwDB(), txPool)
 		if err != nil {
-			log.Error("eth-el: public RPC init failed", "err", err)
-			return publicrpc.Disabled()
+			return refuse(fmt.Errorf("public RPC: %w", err))
 		}
 		return svc
 	})

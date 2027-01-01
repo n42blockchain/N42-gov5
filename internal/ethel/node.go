@@ -59,6 +59,7 @@ type Node struct {
 
 	services  []Service
 	factories []ServiceFactory
+	refused   error // set by Refuse
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -134,6 +135,9 @@ func (n *Node) RegisterFactory(f ServiceFactory) {
 	n.factories = append(n.factories, f)
 }
 
+// Refuse lets a factory end the node's start with err, before any service runs.
+func (n *Node) Refuse(err error) { n.refused = errors.Join(n.refused, err) }
+
 // RwDB returns the writable chaindata handle. Valid only after Start has
 // run openStorage. Used by ServiceFactory implementations that need
 // write access (e.g. the engineAPI plug-in's EngineStateAdapter).
@@ -189,6 +193,9 @@ func (n *Node) start(ctx context.Context) error {
 	factoryServices := make([]Service, 0, len(n.factories))
 	for _, f := range n.factories {
 		factoryServices = append(factoryServices, f(n))
+	}
+	if n.refused != nil {
+		return n.refused
 	}
 
 	all := append([]Service{}, factoryServices...)
