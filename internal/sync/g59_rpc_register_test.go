@@ -29,8 +29,7 @@ func TestRegisterRPCHandlersInstallsAllProtocols(t *testing.T) {
 	want := []string{
 		p2p.RPCStatusTopicV1, p2p.RPCGoodByeTopicV1, p2p.RPCPingTopicV1,
 		p2p.RPCBodiesDataTopicV1, p2p.RPCBlobSidecarsByRangeTopicV1,
-		p2p.RPCBlobSidecarsByRootTopicV1,
-		p2p.RPCGetBlockWitnessTopicV1, p2p.RPCGetSnapshotInfoTopicV1,
+		p2p.RPCBlobSidecarsByRootTopicV1, p2p.RPCGetSnapshotInfoTopicV1,
 		p2p.RPCGetSnapshotAccountRangeTopicV1, p2p.RPCGetSnapshotStorageRangeTopicV1,
 		p2p.RPCBlockPushTopicV1, p2p.RPCBlockByHashTopicV1,
 	}

@@ -335,7 +335,6 @@ Together these reduce MDBX reads by 50-80% during steady-state operation.
 - `CodeCache`: LRU cache for contract bytecodes (~10GB for mainnet)
 - Witness infrastructure: `modules/state/witness/` provides `BlockWitness`,
   `WitnessStateReader`, proof generation and verification
-- P2P witness protocol: `internal/sync/rpc_witness.go`
 
 ## High-Performance Pipeline
 

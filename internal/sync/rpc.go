@@ -36,9 +36,6 @@ func (s *Service) registerRPCHandlers() {
 	s.registerRPC(p2p.RPCBlobSidecarsByRangeTopicV1, s.blobSidecarsByRangeRPCHandler)
 	s.registerRPC(p2p.RPCBlobSidecarsByRootTopicV1, s.blobSidecarsByRootRPCHandler)
 
-	// Witness protocol handler.
-	s.registerRPC(p2p.RPCGetBlockWitnessTopicV1, s.witnessRPCHandler)
-
 	// Snapshot protocol handlers.
 	s.registerRPC(p2p.RPCGetSnapshotInfoTopicV1, s.snapshotInfoRPCHandler)
 	s.registerRPC(p2p.RPCGetSnapshotAccountRangeTopicV1, s.snapshotAccountRangeRPCHandler)
@@ -71,7 +68,6 @@ func (s *Service) unregisterHandlers() {
 		p2p.RPCStatusTopicV1,
 		p2p.RPCGoodByeTopicV1,
 		p2p.RPCPingTopicV1,
-		p2p.RPCGetBlockWitnessTopicV1,
 		p2p.RPCGetSnapshotInfoTopicV1,
 		p2p.RPCGetSnapshotAccountRangeTopicV1,
 		p2p.RPCGetSnapshotStorageRangeTopicV1,

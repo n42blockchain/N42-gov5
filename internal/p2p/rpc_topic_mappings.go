@@ -35,9 +35,6 @@ const (
 	// HotStuff consensus direct messaging.
 	HotStuffDirectMessageName = "/hotstuff_direct"
 
-	// Witness protocol message name.
-	GetBlockWitnessMessageName = "/get_block_witness"
-
 	// Block push protocol: a HotStuff leader directly pushes its produced block
 	// to each peer over a reliable stream (single-publisher gossip is unreliable
 	// because the topic mesh doesn't form), so followers receive the block data
@@ -70,9 +67,6 @@ const (
 	// HotStuff direct message topic.
 	RPCHotStuffDirectTopicV1 = protocolPrefix + HotStuffDirectMessageName + SchemaVersionV1
 
-	// Witness protocol topic.
-	RPCGetBlockWitnessTopicV1 = protocolPrefix + GetBlockWitnessMessageName + SchemaVersionV1
-
 	// Block push protocol topic (leader → peers reliable block delivery).
 	RPCBlockPushTopicV1 = protocolPrefix + BlockPushMessageName + SchemaVersionV1
 
@@ -98,9 +92,6 @@ var RPCTopicMappings = map[string]interface{}{
 
 	// HotStuff direct message mapping.
 	RPCHotStuffDirectTopicV1: new(sync_pb.HotStuffConsensusMsg),
-
-	// Witness protocol mapping.
-	RPCGetBlockWitnessTopicV1: new(sync_pb.GetBlockWitnessRequest),
 
 	// V14-1 signed view report (the body is not SSZ; see view_report.go).
 	RPCViewReportTopicV1: new(ViewReportRequest),
@@ -131,7 +122,6 @@ var (
 		GetSnapshotAccountRangeMessageName: true,
 		GetSnapshotStorageRangeMessageName: true,
 		HotStuffDirectMessageName:          true,
-		GetBlockWitnessMessageName:         true,
 		ViewReportMessageName:              true,
 		ViewCertMessageName:                true,
 		ConsensusMsgMessageName:            true,
