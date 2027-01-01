@@ -179,6 +179,9 @@ func ReadRangeV2(r io.Reader, req syncwire.RangeRequest, beforeChunk func()) (*R
 			if chunks >= req.Count {
 				return fault("more chunks than the count %d", req.Count)
 			}
+			if chunks >= 2 && bytes+uint64(len(c.Payload)) > syncwire.MaxRangeReplyBytes {
+				return res, nil // more than a server may send: keep what fits
+			}
 			want := req.Start + chunks
 			var number uint64
 			var hash, parent [32]byte

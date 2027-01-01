@@ -123,3 +123,17 @@ func TestCatchUpImportsPrefixOfReplyEndingInErrorChunk(t *testing.T) {
 		t.Fatalf("peer scored %d times for a usable prefix", n)
 	}
 }
+
+// A reply above the byte cap is cut; the first two blocks always pass.
+func TestSendBodiesByRangeRequestStopsAtTheByteCap(t *testing.T) {
+	defer func(n uint64) { rangeReplyByteCap = n }(rangeReplyByteCap)
+	rangeReplyByteCap = 1
+	fp, server := syncTNewSendRequestFixture(t)
+	defer server.Close()
+	go serveThenError(server, fp, syncTSmallBlock(1), syncTSmallBlock(2), syncTSmallBlock(3))
+
+	blocks, err := SendBodiesByRangeRequest(context.Background(), nil, fp, fp.self, rangeReq(1, 5, 1), nil)
+	if err != nil || len(blocks) != 2 {
+		t.Fatalf("got %d blocks, err %v; want 2", len(blocks), err)
+	}
+}

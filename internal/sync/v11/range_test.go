@@ -11,6 +11,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/transaction"
 	comtypes "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/lib/rlp"
@@ -219,5 +220,23 @@ func TestRangeV2ClientFaults(t *testing.T) {
 	}
 	if _, err := ReadRangeV2(bytes.NewReader(good), req, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A reply longer than a server may send is cut where the limit is reached.
+func TestRangeV2ReaderStopsAtTheReplyLimit(t *testing.T) {
+	data := make([]byte, 30<<20)
+	var wire []byte
+	for _, b := range v11Chain(6)[1:] {
+		tx := transaction.NewTransaction(0, comtypes.Address{1}, &comtypes.Address{2}, uint256.NewInt(0), 1, uint256.NewInt(1), data)
+		enc, err := rlp.EncodeToBytes(block.NewBlockFromStorage(b.Hash(), b.Header().(*block.Header), &block.Body{Txs: []*transaction.Transaction{tx}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire = syncwire.AppendChunk(wire, syncwire.CodeSuccess, &[4]byte{}, enc)
+	}
+	res, err := ReadRangeV2(bytes.NewReader(wire), syncwire.RangeRequest{Start: 1, Count: 64}, nil)
+	if err != nil || len(res.Blocks) != 4 || res.End != nil {
+		t.Fatalf("got %+v, err %v; want the 4 blocks below 128 MiB", res, err)
 	}
 }

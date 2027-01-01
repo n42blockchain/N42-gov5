@@ -113,6 +113,7 @@ func readBodiesByRange(ctx context.Context, p2pProvider p2p.SenderEncoder, pid p
 	}
 
 	var prevBlockNr *uint256.Int
+	var size uint64
 
 	for i := uint64(0); ; i++ {
 		isFirstChunk := i == 0
@@ -139,6 +140,17 @@ func readBodiesByRange(ctx context.Context, p2pProvider p2p.SenderEncoder, pid p
 		// MAX_REQUEST_BLOCKS blocks.
 		if i >= req.Count || i >= maxRequestBlocks {
 			return nil, ErrInvalidFetchedData
+		}
+
+		// A server sends no more than this, but for the first two blocks.
+		n, err := blk.EncodedSize()
+		if err != nil {
+			return nil, err
+		}
+		if size += n; i >= 2 && size > rangeReplyByteCap {
+			log.Debug("Range reply above the byte cap, keeping the blocks that fit",
+				"blocks", len(blocks), "start", blockStart.Uint64(), "peer", pid.String())
+			break
 		}
 
 		blockNr := blk.Number64()
