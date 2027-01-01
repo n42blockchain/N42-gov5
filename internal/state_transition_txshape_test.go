@@ -27,9 +27,10 @@ func applyShapeTestTx(t *testing.T, config *params.ChainConfig, build func() tra
 	coinbase := types.HexToAddress("0x1111111111111111111111111111111111111111")
 
 	tx := sign(transaction.NewTx(build()))
-	sender := *tx.From()
-	ibs.CreateAccount(sender, false)
-	ibs.AddBalance(sender, uint256.NewInt(1_000_000_000_000_000_000))
+	if sender := tx.From(); sender != nil {
+		ibs.CreateAccount(*sender, false)
+		ibs.AddBalance(*sender, uint256.NewInt(1_000_000_000_000_000_000))
+	}
 
 	excessBlobGas := uint64(0)
 	header := &block.Header{
