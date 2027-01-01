@@ -542,7 +542,6 @@ func (e *Executor) Run(ctx context.Context) error {
 			// Flush diagnostic logs so a crash inside the bg flusher
 			// doesn't lose recent history. No-op when not initialized.
 			state.FlushDeletesLog()
-			state.FlushAuditLog()
 
 			// 4. Hand the buffer + changeset remainder to the bg
 			// flusher. The remainder is saved to MDBX atomically

@@ -12,8 +12,6 @@ package state
 
 import (
 	"errors"
-	"fmt"
-	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -159,38 +157,6 @@ func ExecuteBlockParallelF(
 	}
 	if err := reconcileCommittedViews(numTxs, mv, base, executor, txViews, txWrittenKeys, txResults, txMu); err != nil {
 		return txResults, mv, err
-	}
-
-	// Per-failing-tx diagnostics for convergence debugging: logs how many times
-	// each failed tx executed (incarnations), how many times its validation
-	// failed, and its final status/incarnation. Lets us tell apart "scheduler
-	// never re-triggered" (execCount==1, valFails==0) from "kept re-executing
-	// but always read stale" (execCount>>1).
-	if os.Getenv("N42_PEVM_TRACE") != "" {
-		fires, skips := sched.RewindStats()
-		nFail := 0
-		totalWrittenKeys := 0
-		nTxsWithWrites := 0
-		for i, r := range txResults {
-			if r.Err != nil {
-				nFail++
-			}
-			if k := len(txWrittenKeys[i]); k > 0 {
-				totalWrittenKeys += k
-				nTxsWithWrites++
-			}
-		}
-		fmt.Fprintf(os.Stderr,
-			"PEVM_TRACE_BLOCK nTx=%d nFail=%d rewindFires=%d rewindSkips=%d nTxsWithWrites=%d totalKeys=%d\n",
-			len(txResults), nFail, fires, skips, nTxsWithWrites, totalWrittenKeys)
-		for i, r := range txResults {
-			if r.Err != nil {
-				st, inc := sched.FinalStatus(i)
-				fmt.Fprintf(os.Stderr,
-					"PEVM_TRACE failed tx=%d execCount=%d valFails=%d status=%d inc=%d err=%v\n",
-					i, sched.ExecCount(i), sched.ValFailCount(i), st, inc, r.Err)
-			}
-		}
 	}
 
 	return txResults, mv, nil

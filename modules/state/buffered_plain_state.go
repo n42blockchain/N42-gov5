@@ -1156,55 +1156,6 @@ func (b *PlainStateBuffer) Stats() (accounts, storage int) {
 // BufferedPlainStateReader: write buffer → read cache → MDBX
 // -----------------------------------------------------------------------
 
-// auditNilAccount, when set via env N42_AUDIT_NIL_ACCT=1, makes
-// bufReader.ReadAccountData cross-check every nil-or-empty-codeHash
-// account return against MDBX. If MDBX has the account with a
-// non-empty CodeHash but the cache returned nil/empty, the divergence
-// is recorded to ./audit_nil.log with which tier returned the wrong
-// answer. Default off (zero overhead). Enable to diagnose the
-// non-deterministic "contract treated as EOA" gas-mismatch bug.
-var auditNilAccount = os.Getenv("N42_AUDIT_NIL_ACCT") == "1"
-
-var (
-	auditLogOnce sync.Once
-	auditLogBuf  *bufio.Writer
-	auditLogFile *os.File
-	auditLogMu   sync.Mutex
-)
-
-func ensureAuditLog() {
-	auditLogOnce.Do(func() {
-		f, err := os.OpenFile("audit_nil.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			return
-		}
-		auditLogFile = f
-		auditLogBuf = bufio.NewWriterSize(f, 64*1024)
-	})
-}
-
-func auditWrite(format string, args ...interface{}) {
-	ensureAuditLog()
-	if auditLogBuf == nil {
-		return
-	}
-	auditLogMu.Lock()
-	defer auditLogMu.Unlock()
-	fmt.Fprintf(auditLogBuf, format, args...)
-}
-
-// FlushAuditLog forces the nil-audit diagnostic file to disk.
-func FlushAuditLog() {
-	auditLogMu.Lock()
-	defer auditLogMu.Unlock()
-	if auditLogBuf != nil {
-		_ = auditLogBuf.Flush()
-	}
-	if auditLogFile != nil {
-		_ = auditLogFile.Sync()
-	}
-}
-
 type BufferedPlainStateReader struct {
 	buf     *PlainStateBuffer
 	db      kv.Getter
@@ -1222,65 +1173,6 @@ func (r *BufferedPlainStateReader) SetCodeSource(src CodeSource) {
 	r.codeSrc = src
 }
 
-// auditStorageLRU cross-checks a storage value returned from the LRU
-// against MDBX. The two MUST agree because LRU is fed exclusively from
-// RefreshLRUForSnapshot (post-flush canonical values) and bufReader's
-// own MDBX miss path (executor's stable RoTx). A divergence is a
-// smoking gun: either the LRU was poisoned, or some path bypassed
-// MDBX. Logs to audit_nil.log when divergence detected. No-op when
-// auditNilAccount is false.
-func (r *BufferedPlainStateReader) auditStorageLRU(addr types.Address, slot types.Hash, ck [storageCompositeKeyLen]byte, lruValue []byte) {
-	mdbxValue, err := r.db.GetOne(modules.Storage, ck[:])
-	if err != nil {
-		return
-	}
-	// Normalize: deletedSentinel ([]byte{}) and nil and (len=0) all
-	// represent "slot is zero" for our purposes.
-	lruZero := len(lruValue) == 0
-	mdbxZero := len(mdbxValue) == 0
-	if lruZero && mdbxZero {
-		return
-	}
-	if !lruZero && !mdbxZero && bytes.Equal(lruValue, mdbxValue) {
-		return
-	}
-	auditWrite("AUDIT_STO addr=%x slot=%x lru_zero=%v lru_val=%x mdbx_zero=%v mdbx_val=%x\n",
-		addr[:], slot[:], lruZero, lruValue, mdbxZero, mdbxValue)
-}
-
-// auditNilReturn cross-checks a "nil or empty-CodeHash" cache return
-// against MDBX. Logs to audit_nil.log if MDBX shows the account has
-// a non-empty CodeHash (i.e., the cache lied). Caller passes the tier
-// that produced the result (e.g. "buf.accounts/deletedSentinel",
-// "inFlight.accounts", "LRU/negative", "MDBX") for diagnostic context.
-// No-op when auditing isn't enabled.
-func (r *BufferedPlainStateReader) auditNilReturn(addr types.Address, tier string, returned *account.StateAccount) {
-	if !auditNilAccount {
-		return
-	}
-	mdbxEnc, err := r.db.GetOne(modules.Account, addr[:])
-	if err != nil || len(mdbxEnc) == 0 {
-		return
-	}
-	var mdbxAcct account.StateAccount
-	if err := mdbxAcct.DecodeForStorage(mdbxEnc); err != nil {
-		return
-	}
-	if mdbxAcct.IsEmptyCodeHash() {
-		// MDBX agrees this is EOA / no code. No divergence.
-		return
-	}
-	// MDBX has a real contract; cache returned EOA-shaped result.
-	var retNonce uint64
-	var retCH types.Hash
-	if returned != nil {
-		retNonce = returned.Nonce
-		retCH = returned.CodeHash
-	}
-	auditWrite("AUDIT_NIL addr=%x tier=%s ret_nil=%v ret_nonce=%d ret_ch=%x mdbx_nonce=%d mdbx_ch=%x\n",
-		addr[:], tier, returned == nil, retNonce, retCH[:], mdbxAcct.Nonce, mdbxAcct.CodeHash[:])
-}
-
 func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*account.StateAccount, error) {
 	tracked := isTracked(address)
 	// 1. Active write buffer.
@@ -1292,7 +1184,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 			if tracked {
 				fmt.Printf("[TRACK] ReadAccountData addr=%x src=buf.accounts return_nil (deletedSentinel)\n", address[:])
 			}
-			r.auditNilReturn(address, "buf.accounts/deletedSentinel", nil)
 			return nil, nil
 		}
 		var a account.StateAccount
@@ -1301,9 +1192,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 		}
 		if tracked {
 			fmt.Printf("[TRACK] ReadAccountData addr=%x src=buf.accounts nonce=%d codeHash=%x\n", address[:], a.Nonce, a.CodeHash[:])
-		}
-		if a.IsEmptyCodeHash() {
-			r.auditNilReturn(address, "buf.accounts/empty-codeHash", &a)
 		}
 		return &a, nil
 	}
@@ -1317,7 +1205,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 				if tracked {
 					fmt.Printf("[TRACK] ReadAccountData addr=%x src=inFlight.accounts return_nil (deletedSentinel)\n", address[:])
 				}
-				r.auditNilReturn(address, "inFlight.accounts/deletedSentinel", nil)
 				return nil, nil
 			}
 			var a account.StateAccount
@@ -1326,9 +1213,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 			}
 			if tracked {
 				fmt.Printf("[TRACK] ReadAccountData addr=%x src=inFlight.accounts nonce=%d codeHash=%x\n", address[:], a.Nonce, a.CodeHash[:])
-			}
-			if a.IsEmptyCodeHash() {
-				r.auditNilReturn(address, "inFlight.accounts/empty-codeHash", &a)
 			}
 			return &a, nil
 		}
@@ -1341,7 +1225,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 			if tracked {
 				fmt.Printf("[TRACK] ReadAccountData addr=%x src=LRU return_nil (negative cache)\n", address[:])
 			}
-			r.auditNilReturn(address, "LRU/negative", nil)
 			return nil, nil
 		}
 		var a account.StateAccount
@@ -1350,9 +1233,6 @@ func (r *BufferedPlainStateReader) ReadAccountData(address types.Address) (*acco
 		}
 		if tracked {
 			fmt.Printf("[TRACK] ReadAccountData addr=%x src=LRU nonce=%d codeHash=%x\n", address[:], a.Nonce, a.CodeHash[:])
-		}
-		if a.IsEmptyCodeHash() {
-			r.auditNilReturn(address, "LRU/empty-codeHash", &a)
 		}
 		return &a, nil
 	}
@@ -1552,16 +1432,6 @@ func (r *BufferedPlainStateReader) ReadAccountStorage(address types.Address, key
 	if v, present := r.buf.readStorage.Get(ck); present {
 		r.buf.hits.Add(1)
 		r.buf.stoHits.Add(1)
-		// Audit: cross-check LRU value against MDBX. They MUST agree
-		// because LRU is fed exclusively from RefreshLRUForSnapshot
-		// (post-flush canonical snap values) and bufReader's own MDBX
-		// miss path (executor's stable RoTx). Any divergence is a
-		// smoking-gun bug — either LRU was poisoned by a stale-RoTx
-		// prefetcher write, or there's a path that overwrites LRU
-		// without going through MDBX. See ensureAuditLog comment.
-		if auditNilAccount {
-			r.auditStorageLRU(address, *key, ck, v)
-		}
 		if len(v) == 0 {
 			return nil, nil
 		}
@@ -1883,37 +1753,6 @@ func (w *BufferedPlainStateWriter) UpdateAccountData(address types.Address, orig
 		}
 		fmt.Printf("[TRACK] UpdateAccountData blk=%d addr=%x orig_nonce=%d orig_ch=%x → new_nonce=%d new_ch=%x\n",
 			bn, address[:], origNonce, origCH[:], acct.Nonce, acct.CodeHash[:])
-	}
-	// WRITE-SIDE AUDIT: catch the moment a real contract gets buf-ified
-	// with empty/zero CodeHash. This is the SOURCE of the "contract
-	// treated as EOA" gas-mismatch bug — IBS computed wrong state for
-	// this addr (almost certainly because bufReader earlier returned
-	// nil for it, leading IBS to createObject with zero CodeHash data).
-	// Cross-check against MDBX (via csw.db) — if MDBX has the contract
-	// with non-empty CodeHash, this UpdateAccountData call is poisoning
-	// the buffer. Log it. Volume bounded — only fires for "writing zero
-	// codeHash" cases AND only when MDBX disagrees.
-	if auditNilAccount && acct.IsEmptyCodeHash() && w.csw != nil && w.csw.db != nil {
-		mdbxEnc, err := w.csw.db.GetOne(modules.Account, address[:])
-		if err == nil && len(mdbxEnc) > 0 {
-			var mdbxAcct account.StateAccount
-			if dErr := mdbxAcct.DecodeForStorage(mdbxEnc); dErr == nil && !mdbxAcct.IsEmptyCodeHash() {
-				bn := uint64(0)
-				if w.csw != nil {
-					bn = w.csw.blockNumber
-				}
-				var origNonce uint64
-				var origCH types.Hash
-				origNil := true
-				if original != nil {
-					origNil = false
-					origNonce = original.Nonce
-					origCH = original.CodeHash
-				}
-				auditWrite("AUDIT_WRITE blk=%d addr=%x orig_nil=%v orig_nonce=%d orig_ch=%x acct_nonce=%d acct_balance=%s acct_ch=%x mdbx_nonce=%d mdbx_ch=%x\n",
-					bn, address[:], origNil, origNonce, origCH[:], acct.Nonce, acct.Balance.Hex(), acct.CodeHash[:], mdbxAcct.Nonce, mdbxAcct.CodeHash[:])
-			}
-		}
 	}
 	w.buf.accounts[address] = acct.MarshalV2()
 	w.markTouchedAcct(address)
