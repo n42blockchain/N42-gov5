@@ -111,10 +111,10 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 	if err != nil {
 		return nil, err
 	}
-	// known error codes, just remove the peer
 	responseCode := ResponseCode(code)
 	if !responseCode.Success() {
-		if shouldBanOnFail {
+		// A server error does not invalidate the peer. Keep it for the by-root fallback.
+		if shouldBanOnFail && responseCode != 2 {
 			s.sentinel.Peers().RemovePeer(pid)
 			s.sentinel.Host().Peerstore().RemovePeer(pid)
 			s.sentinel.Host().Network().ClosePeer(pid)
