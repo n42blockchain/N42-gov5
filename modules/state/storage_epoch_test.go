@@ -90,7 +90,7 @@ func TestStorageEpochCommittedViewAcrossTransactions(t *testing.T) {
 		t.Fatalf("tx1 committed after revert = %d, want 11", got)
 	}
 	// The slot stays in the block-dirty set after the revert, as before.
-	if slots := sdb.DirtyStorageSlots(addr); len(slots) != 1 || slots[0] != slot {
+	if slots := sdb.stateObjects[addr].dirtyKeys; len(slots) != 1 || slots[0] != slot {
 		t.Fatalf("dirty slots after revert = %v, want [%x]", slots, slot)
 	}
 	// Write again and finalize.

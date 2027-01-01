@@ -1628,9 +1628,6 @@ func (d *Downloader) executeRange(ctx context.Context, local uint64, headers []*
 				"computedRoot", root.Hex(), "declaredRoot", hdr.Root.Hex(),
 				"parentHash", hdr.ParentHash.Hex(), "uncleHash", hdr.UncleHash.Hex(),
 				"bloomZero", hdr.Bloom == (block.Bloom{}), "hdrHash", hdr.Hash().Hex())
-			if os.Getenv("N42_RCPTDIFF") != "" {
-				d.dumpMainnetReceipts(ctx, n, hdr.Hash())
-			}
 			d.reportInvalidAncestor(rejectedBranchTip(headers, headerIndex), hdr.ParentHash)
 			tx.Rollback()
 			d.adapter.DiscardReorgJournal()
@@ -2313,33 +2310,6 @@ func (d *Downloader) requestBodies(ctx context.Context, peerID string, rw gethp2
 	}
 }
 
-func (d *Downloader) requestReceipts(ctx context.Context, peerID string, rw gethp2p.MsgReadWriter, hashes []types.Hash) ([][]rlp.RawValue, error) {
-	reqID := d.reqSeq.Add(1)
-	key := fmt.Sprintf("%s:r:%d", peerID, reqID)
-	ch := make(chan inflightResp, 1)
-	d.mu.Lock()
-	d.inflight[key] = ch
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		delete(d.inflight, key)
-		d.mu.Unlock()
-	}()
-
-	req := eth69.GetReceiptsPacket{RequestID: reqID, Hashes: hashes}
-	if err := gethp2p.Send(rw, eth69.GetReceiptsMsg, &req); err != nil {
-		return nil, fmt.Errorf("send GetReceipts: %w", err)
-	}
-	select {
-	case resp := <-ch:
-		return resp.receipts, nil
-	case <-time.After(requestTimeout):
-		return nil, errors.New("receipts timeout")
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
 // requestBlockAccessLists fetches the out-of-band EIP-7928 BALs for the given
 // block hashes from a peer (eth/71-style GetBlockAccessLists 0x12). Returns the
 // raw BAL RLP per requested hash, in request order (nil where the peer has none),
@@ -2394,40 +2364,6 @@ func (d *Downloader) FetchBlockAccessLists(ctx context.Context, atHeight uint64,
 	}
 	defer d.releasePeer(pp)
 	return d.requestBlockAccessLists(ctx, pp.id, pp.rw, hashes)
-}
-
-// dumpMainnetReceipts (N42_RCPTDIFF diag) fetches block n's canonical receipts
-// from a peer and logs each tx's status + cumulativeGasUsed, so it can be diffed
-// against N42's per-tx gas (GAS161 logs) to pin the first divergent tx. eth/69
-// receipt wire form is [txType, status, cumulativeGasUsed, logs]; cumGas is the
-// second-to-last field (logs is last), which also handles a 3-field legacy form.
-func (d *Downloader) dumpMainnetReceipts(ctx context.Context, n uint64, blockHash types.Hash) {
-	pp := d.pickPeer(n)
-	if pp == nil {
-		log.Warn("RCPTDIFF no peer", "block", n)
-		return
-	}
-	defer d.releasePeer(pp)
-	res, err := d.requestReceipts(ctx, pp.id, pp.rw, []types.Hash{blockHash})
-	if err != nil {
-		log.Warn("RCPTDIFF fetch err", "block", n, "err", err)
-		return
-	}
-	if len(res) == 0 {
-		log.Warn("RCPTDIFF empty response", "block", n)
-		return
-	}
-	for i, raw := range res[0] {
-		var fields []rlp.RawValue
-		if err := rlp.DecodeBytes(raw, &fields); err != nil || len(fields) < 2 {
-			log.Warn("RCPTDIFF decode err", "block", n, "i", i, "err", err, "nfields", len(fields))
-			continue
-		}
-		var status, cum uint64
-		_ = rlp.DecodeBytes(fields[len(fields)-3], &status)
-		_ = rlp.DecodeBytes(fields[len(fields)-2], &cum)
-		log.Warn("RCPTDIFF mainnet tx", "block", n, "i", i, "status", status, "cumGas", cum)
-	}
 }
 
 // --- block assembly ------------------------------------------------------
