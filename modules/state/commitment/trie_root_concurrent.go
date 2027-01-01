@@ -146,10 +146,9 @@ func (t *TrieRootComputer) flushTrieRootConcurrent(rl *trie.RetainList) (types.H
 	// Gold-check the concurrent root against the caller-supplied expected (header)
 	// root. A mismatch means the parallel read path (per-worker RoTx ⊕ overlay
 	// merged cursors) diverged from what the serial loader sees — a data shape the
-	// equivalence tests don't cover. N42_CROOT_DEBUG forces the same diagnostic on
-	// every window regardless of the expected value.
+	// equivalence tests don't cover.
 	mismatch := t.expectRootSet && root != t.expectRoot
-	if mismatch || os.Getenv("N42_CROOT_DEBUG") != "" {
+	if mismatch {
 		// Read-only serial root on the SAME overlay state (t.tx = committed ⊕
 		// overlay). If it differs from the concurrent combine, the shards read the
 		// overlay wrong; the per-nibble compare localizes which subtree, isolating
