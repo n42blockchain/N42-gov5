@@ -1804,3 +1804,21 @@ or Decides, and nobody hears it. `hotstuff_consensus_peers` is 0 then, and
   topic.
 
 All three clients have to do the same, so it is a matter for the standard.
+
+## `ethexec --parallel-evm` does not stop at Prague (2027-01-01, open; read from the code, not run)
+
+`executeBlockParallel` (`internal/ethel/executor_parallel.go`) means to refuse
+blocks from Prague on, because it has no receipts for the block-end requests.
+It asks for the rules with `Rules(number)`, which takes the number for the
+timestamp as well, so forks set by time are never seen: the refusal does not
+fire, and the state commits run with the older rules. The mend is
+`RulesWithTimestamp(header.Number.Uint64(), header.Time)`.
+
+From Amsterdam on, the path also sums the receipts' gas where the header
+carries `max(execution gas, state gas)` (EIP-8037). Such a block ends with
+"gas mismatch", unless errors are skipped.
+
+Only the offline replay tool has this path; it is experimental and off by
+default. The node's own parallel executor is not affected: it runs Amsterdam
+blocks serial (`parallelRulesUnsupported`). `TestEESTBlocksOnProfile1` in
+`tests/` compares both of the node's paths, should that ever be lifted.
