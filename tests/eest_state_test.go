@@ -70,28 +70,54 @@ type eestAccount struct {
 }
 
 type eestStatePost struct {
-	Hash            types.Hash    `json:"hash"`
-	Logs            types.Hash    `json:"logs"`
-	TxBytes         hexutil.Bytes `json:"txbytes"`
-	ExpectException string        `json:"expectException"`
-	Indexes         struct {
+	Hash            types.Hash                    `json:"hash"`
+	Logs            types.Hash                    `json:"logs"`
+	TxBytes         hexutil.Bytes                 `json:"txbytes"`
+	ExpectException string                        `json:"expectException"`
+	State           map[types.Address]eestAccount `json:"state"`
+	Receipt         struct {
+		GasUsed eest.Uint64 `json:"cumulativeGasUsed"`
+		Status  bool        `json:"status"`
+	} `json:"receipt"`
+	Indexes struct {
 		Data  int `json:"data"`
 		Gas   int `json:"gas"`
 		Value int `json:"value"`
 	} `json:"indexes"`
 }
 
-func TestEESTStateTests(t *testing.T) {
-	dir := eest.Dir()
-	if dir == "" {
-		t.Skipf("set %s to an extracted EEST fixtures directory to run", eest.EnvDir)
-	}
-	root, files, err := eest.FixtureFiles(dir, "state_tests")
+// eachEESTState calls fn with every post entry of the state tests.
+func eachEESTState(t *testing.T, fn func(rel, network, name string, i int, fx *eestStateFixture)) {
+	root, files, err := eest.FixtureFiles(eest.Dir(), "state_tests")
 	if err != nil {
 		t.Fatalf("list state_tests: %v", err)
 	}
 	if len(files) == 0 {
 		t.Fatalf("no state_tests fixtures under %s", root)
+	}
+	for _, rel := range files {
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		var fixtures map[string]eestStateFixture
+		if err := json.Unmarshal(raw, &fixtures); err != nil {
+			t.Errorf("decode %s: %v", rel, err)
+			continue
+		}
+		for name, fx := range fixtures {
+			for network, posts := range fx.Post {
+				for i := range posts {
+					fn(rel, network, name, i, &fx)
+				}
+			}
+		}
+	}
+}
+
+func TestEESTStateTests(t *testing.T) {
+	if eest.Dir() == "" {
+		t.Skipf("set %s to an extracted EEST fixtures directory to run", eest.EnvDir)
 	}
 	forks := eest.SelectedForks()
 	report, err := eest.OpenReporter()
@@ -101,43 +127,26 @@ func TestEESTStateTests(t *testing.T) {
 	defer report.Close()
 
 	var pass, fail, skip int
-	for _, rel := range files {
-		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-		if err != nil {
-			t.Fatalf("read %s: %v", rel, err)
+	eachEESTState(t, func(rel, network, name string, i int, fx *eestStateFixture) {
+		if !forks[network] {
+			return
 		}
-		var fixtures map[string]eestStateFixture
-		if err := json.Unmarshal(raw, &fixtures); err != nil {
-			t.Errorf("decode %s: %v", rel, err)
+		id := fmt.Sprintf("%s/%d", name, i)
+		err := eest.Guard(func() error { return runEESTStatePost(fx, network, &fx.Post[network][i]) })
+		var skipErr eestSkip
+		switch {
+		case errors.As(err, &skipErr):
+			skip++
+			report.Record("state", network, rel, id, "skip", err.Error())
+		case err != nil:
 			fail++
-			continue
+			report.Record("state", network, rel, id, "fail", err.Error())
+			t.Errorf("%s %s [%s]: %v", rel, id, network, err)
+		default:
+			pass++
+			report.Record("state", network, rel, id, "pass", "")
 		}
-		for name, fx := range fixtures {
-			for network, posts := range fx.Post {
-				if !forks[network] {
-					continue
-				}
-				for i := range posts {
-					post := &posts[i]
-					id := fmt.Sprintf("%s/%d", name, i)
-					err := eest.Guard(func() error { return runEESTStatePost(&fx, network, post) })
-					var skipErr eestSkip
-					switch {
-					case errors.As(err, &skipErr):
-						skip++
-						report.Record("state", network, rel, id, "skip", err.Error())
-					case err != nil:
-						fail++
-						report.Record("state", network, rel, id, "fail", err.Error())
-						t.Errorf("%s %s [%s]: %v", rel, id, network, err)
-					default:
-						pass++
-						report.Record("state", network, rel, id, "pass", "")
-					}
-				}
-			}
-		}
-	}
+	})
 	t.Logf("EEST state tests: %d passed, %d failed, %d skipped", pass, fail, skip)
 }
 
