@@ -241,11 +241,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 	// goroutine that already owns bc.lock, so no lock or ordering is added.
 	// The aggregate commit cost is derived from Update wall time minus the
 	// BeginRw wait and closure time. It includes page reclamation, writes and
-	// sync, not just fsync. Optional native traces separate those stages.
+	// sync, not just fsync.
 	_, directMDBX := bc.ChainDB.(*mdbx.MdbxKV)
-	traceNativeCommit := directMDBX && mdbx.CommitTraceEnabled()
 	earlyWriteback := directMDBX && mdbx.EarlyWritebackEnabled() && len(concreteBlock.Transactions()) >= 2048
-	var writeTxID uint64
 	var dEarlyWriteback time.Duration
 	var earlyWritebackRequests int
 	var (
@@ -310,9 +308,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 				g = qmdbWriteGetterForTest(g)
 			}
 			bc.qmdbRootComputer.SetCold(g)
-		}
-		if traceNativeCommit {
-			writeTxID = tx.ViewID()
 		}
 		startWriteback := func() error {
 			if !earlyWriteback {
@@ -806,10 +801,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			"root2", dRoot2,
 			"qflush", dQMDBFlush, "qmeta", dQMDBMeta, "snap", dSnapshot,
 			"commit", dCommit, "post", dPost, "total", dTotal,
-		}
-		if traceNativeCommit {
-			// Join native stage timings to this exact block and write transaction.
-			fields = append(fields, "mdbxTxID", writeTxID, "hash", blk.Hash().Hex())
 		}
 		if earlyWriteback {
 			fields = append(fields, "earlyWriteback", dEarlyWriteback, "earlyWritebackRequests", earlyWritebackRequests)
