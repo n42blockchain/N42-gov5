@@ -375,6 +375,8 @@ if [ -d /blocks ]; then
 fi
 set -e
 
+# Advertise the Hive interface in the ENR instead of the loopback fallback.
+container_ip=$(hostname -i)
 flags=(
   --datadir "$datadir"
   --genesis /genesis.json
@@ -388,8 +390,10 @@ flags=(
   --publicrpc.host 0.0.0.0
   --publicrpc.port 8545
   --publicrpc.mode archive
+  --publicrpc.testing
   --eldevp2p.enabled
   --eldevp2p.listen :30303
+  --eldevp2p.nat "extip:${container_ip%% *}"
   --eldevp2p.bootnodes-replace
   --eldevp2p.enode-file /n42-ethel.enode
 )
