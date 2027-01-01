@@ -31,6 +31,7 @@
 package eldevp2p
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
@@ -444,6 +445,17 @@ func (p *chaindataProvider) GetReceiptsByHash(hash types.Hash) (block.Receipts, 
 		return block.Receipts{}, nil
 	}
 	return rawdb.ReadReceipts(tx, b, nil), nil
+}
+
+// BlockAccessList returns the block access list stored when the block was
+// imported, or nil when none is held.
+func (p *chaindataProvider) BlockAccessList(hash types.Hash) []byte {
+	tx, err := p.db.BeginRo(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer tx.Rollback()
+	return bytes.Clone(rawdb.ReadBlockAccessList(tx, hash)) // the value dies with tx
 }
 
 func (p *chaindataProvider) GetBlockBodyByHash(hash types.Hash) (*devp2p.BlockBody, error) {

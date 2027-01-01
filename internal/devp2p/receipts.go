@@ -35,6 +35,9 @@ const (
 	maxReceiptsServe  = 1024
 	softResponseLimit = 2 * 1024 * 1024
 
+	// maxBlockAccessListsServe bounds the lists in one BlockAccessLists.
+	maxBlockAccessListsServe = 1024
+
 	// maxPooledTransactionsServe bounds the hashes looked up for one
 	// GetPooledTransactions; it is the size of eth-el's pool.
 	maxPooledTransactionsServe = 4096

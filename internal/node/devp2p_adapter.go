@@ -9,6 +9,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -119,7 +120,7 @@ func (p *devp2pBlockProvider) BlockAccessList(hash n42types.Hash) []byte {
 		return nil
 	}
 	defer tx.Rollback()
-	return rawdb.ReadBlockAccessList(tx, hash)
+	return bytes.Clone(rawdb.ReadBlockAccessList(tx, hash)) // the value dies with tx
 }
 
 func (n *Node) startEthereumDevP2P() error {

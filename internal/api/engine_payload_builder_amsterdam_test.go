@@ -520,6 +520,11 @@ func TestAmsterdamPayloadBodiesReopen(t *testing.T) {
 	require.NotNil(t, bodies[0])
 	require.NotNil(t, bodies[0].BlockAccessList)
 	require.Equal(t, payload.BlockAccessList, *bodies[0].BlockAccessList)
+	// The list is held under the hash peers ask for.
+	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		require.Equal(t, []byte(payload.BlockAccessList), rawdb.ReadBlockAccessList(tx, payload.BlockHash))
+		return nil
+	}))
 	require.Equal(t, payload.Withdrawals, bodies[0].Withdrawals)
 	require.Equal(t, payload.Transactions, bodies[0].Transactions)
 	byRange, err := v4.GetPayloadBodiesByRangeV2(ctx, payload.BlockNumber, 2)

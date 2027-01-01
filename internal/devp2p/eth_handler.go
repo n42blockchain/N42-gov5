@@ -880,24 +880,28 @@ func (h *EthHandler) handleGetBlockBodies(rw gethp2p.MsgReadWriter, msg gethp2p.
 	return gethp2p.Send(rw, 6, &resp)
 }
 
-// handleGetBlockAccessLists serves the out-of-band EIP-7928 BALs a peer requested
-// by block hash. Answers with the stored raw BAL per hash (empty when the provider
-// does not implement BAL serving or does not hold that block's BAL), preserving
-// request order so the requester can pair by index.
+// handleGetBlockAccessLists serves the stored block access lists, bounded as
+// block bodies are. The answer ends early at a bound, never with a gap.
 func (h *EthHandler) handleGetBlockAccessLists(rw gethp2p.MsgReadWriter, msg gethp2p.Msg) error {
 	var req getBlockAccessListsPacket
 	if err := msg.Decode(&req); err != nil {
 		return err
 	}
-	n := len(req.Hashes)
-	if n > maxBlockAccessListsRequest {
-		n = maxBlockAccessListsRequest
-	}
-	resp := blockAccessListsPacket{RequestID: req.RequestID, BALs: make([][]byte, n)}
-	if srv, ok := h.provider.(balServer); ok {
-		for i, hash := range req.Hashes[:n] {
-			resp.BALs[i] = srv.BlockAccessList(hash) // nil -> empty entry
+	resp := blockAccessListsPacket{RequestID: req.RequestID}
+	srv, _ := h.provider.(balServer)
+	size := 0
+	for _, hash := range req.Hashes {
+		if len(resp.BALs) >= maxBlockAccessListsServe || size >= softResponseLimit {
+			break
 		}
+		entry := rlp.RawValue(rlp.EmptyString)
+		if srv != nil {
+			if list := srv.BlockAccessList(hash); len(list) > 0 {
+				entry = list
+			}
+		}
+		resp.BALs = append(resp.BALs, entry)
+		size += len(entry)
 	}
-	return gethp2p.Send(rw, 19, &resp)
+	return gethp2p.Send(rw, eth69.BlockAccessListsMsg, &resp)
 }

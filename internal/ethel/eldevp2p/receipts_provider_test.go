@@ -6,6 +6,7 @@
 package eldevp2p
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -66,6 +67,9 @@ func TestChaindataProviderGetReceiptsByHash(t *testing.T) {
 		if err := rawdb.WriteCanonicalHash(tx, empty.Hash(), 8); err != nil {
 			return err
 		}
+		if err := rawdb.WriteBlockAccessList(tx, full.Hash(), []byte{0xc1, 0x05}); err != nil {
+			return err
+		}
 		return rawdb.WriteReceipts(tx, 7, receipts)
 	}); err != nil {
 		t.Fatal(err)
@@ -97,5 +101,12 @@ func TestChaindataProviderGetReceiptsByHash(t *testing.T) {
 	got, err = p.GetReceiptsByHash(types.Hash{0xff})
 	if err != nil || got != nil {
 		t.Fatalf("unknown block: %v, err %v", got, err)
+	}
+
+	if list := p.BlockAccessList(full.Hash()); !bytes.Equal(list, []byte{0xc1, 0x05}) {
+		t.Fatalf("block access list = %x", list)
+	}
+	if list := p.BlockAccessList(empty.Hash()); list != nil {
+		t.Fatalf("block access list that is not held = %x", list)
 	}
 }

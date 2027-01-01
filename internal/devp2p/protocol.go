@@ -18,8 +18,6 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-const maxBlockAccessListsRequest = 256
-
 type forkID struct {
 	Hash [4]byte
 	Next uint64
@@ -157,21 +155,19 @@ type blockBodiesPacket struct {
 	Bodies    []BlockBody
 }
 
-// getBlockAccessListsPacket is the eth/71-style GetBlockAccessLists (0x12)
-// request: the block hashes whose full EIP-7928 BAL is wanted (out of band; the
-// header only carries the BAL hash).
+// getBlockAccessListsPacket is the eth/71 GetBlockAccessLists (0x12) request.
 type getBlockAccessListsPacket struct {
 	RequestID uint64
 	Hashes    []types.Hash
 }
 
-// blockAccessListsPacket is the BlockAccessLists (0x13) response: the raw BAL RLP
-// per requested hash, in request order, each carried as a byte string (an empty
-// string = "not held", encoded as 0x80 — avoids the malformed-RawValue decode
-// break geth hit in 3006c4411).
+// blockAccessListsPacket is the eth/71 BlockAccessLists (0x13) response: one
+// entry per requested hash, in request order. An entry is the RLP of the list,
+// or the RLP empty string for a list that is not available (EIP-8159); an empty
+// RLP list is a valid access list.
 type blockAccessListsPacket struct {
 	RequestID uint64
-	BALs      [][]byte
+	BALs      []rlp.RawValue
 }
 
 // blockReceiptsPacket is the eth/68-69 Receipts (0x10) response. Each receipt is
