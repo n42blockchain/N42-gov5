@@ -36,7 +36,7 @@ import (
 // receiptsCacheBudget bounds the cache by receipt count, not by block count:
 // a profile-1 block carries ~1.2k receipts, a bench block 160k+, so a block
 // count alone would let a few huge blocks pin gigabytes.
-var receiptsCacheBudget = envInt("N42_RECEIPTS_CACHE_RECEIPTS", 131072)
+const receiptsCacheBudget = 131072
 
 // receiptsCache is an LRU of derived receipts keyed by block hash, bounded by
 // the total number of receipts it holds. Cached slices are shared between

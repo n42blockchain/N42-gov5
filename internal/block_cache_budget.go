@@ -23,11 +23,11 @@ import (
 // transactions is ~25 MB of decoded transactions, and still covers dozens of
 // ordinary blocks for the readers that need them (commit-to-canonical two
 // views later, GetBlock on the recent head).
-var blockCacheMaxTxs = envInt("N42_BLOCK_CACHE_TXS", 1<<16)
+const blockCacheMaxTxs = 1 << 16
 
 // blockCacheMaxBytes bounds bc.blockCache by the memory of the blocks in it (blockBytes).
 // Transactions differ in size, so their number does not give it.
-var blockCacheMaxBytes = envInt("N42_BLOCK_CACHE_BYTES", 128<<20)
+const blockCacheMaxBytes = 128 << 20
 
 // blockCacheMinBlocks is the number of most recent blocks kept regardless of
 // the two budgets: commit-to-canonical looks up the block it imported
