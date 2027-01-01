@@ -15,13 +15,12 @@ import (
 )
 
 // dispatchFakeResponseHandler records every callback handleMessage routes to it,
-// including the optional newBlockHashesHandler and balResponseHandler capabilities.
+// including the optional newBlockHashesHandler capability.
 type dispatchFakeResponseHandler struct {
 	newBlockHashes []eth69.NewBlockHashesPacket
 	headers        [][][]byte
 	bodies         [][]BlockBody
 	receipts       [][][]rlp.RawValue
-	bals           [][][]byte
 }
 
 func (f *dispatchFakeResponseHandler) OnPeerHandshake(string, gethp2p.MsgReadWriter, uint64, types.Hash, uint) {
@@ -39,9 +38,6 @@ func (f *dispatchFakeResponseHandler) OnReceipts(_ string, _ uint64, receipts []
 func (f *dispatchFakeResponseHandler) OnNewBlock(string, *n42block.Header, [][]byte) {}
 func (f *dispatchFakeResponseHandler) OnNewBlockHashes(_ string, entries eth69.NewBlockHashesPacket) {
 	f.newBlockHashes = append(f.newBlockHashes, entries)
-}
-func (f *dispatchFakeResponseHandler) OnBlockAccessLists(_ string, _ uint64, bals [][]byte) {
-	f.bals = append(f.bals, bals)
 }
 
 func dispatchTestPeer() *gethp2p.Peer {
@@ -103,18 +99,6 @@ func TestHandleMessageReceiptsRoutesToResponseHandler(t *testing.T) {
 	}
 	if len(rh.receipts) != 1 {
 		t.Fatalf("receipts not routed: %+v", rh.receipts)
-	}
-}
-
-func TestHandleMessageBlockAccessListsRoutesToResponseHandler(t *testing.T) {
-	rh := &dispatchFakeResponseHandler{}
-	h := &EthHandler{rh: rh}
-	resp := blockAccessListsPacket{RequestID: 2, BALs: [][]byte{{0x01}}}
-	if err := dispatchSendMessage(t, h, eth69.BlockAccessListsMsg, &resp); err != nil {
-		t.Fatal(err)
-	}
-	if len(rh.bals) != 1 {
-		t.Fatalf("bals not routed: %+v", rh.bals)
 	}
 }
 

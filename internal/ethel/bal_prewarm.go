@@ -42,9 +42,8 @@ type BALPrewarmReader interface {
 // The production reader must satisfy the prewarm contract.
 var _ BALPrewarmReader = (*state.BufferedPlainStateReader)(nil)
 
-// VerifyAndPrewarmBAL decodes a raw out-of-band BAL (fetched via
-// eldevp2p.FetchBlockAccessLists), verifies it against the header's
-// BlockAccessListHash, and prewarms the reader from it before execution. Returns
+// VerifyAndPrewarmBAL decodes a raw out-of-band BAL, verifies it against the
+// header's BlockAccessListHash, and prewarms the reader from it before execution. Returns
 // an error if the BAL is empty, malformed, or does not match the expected hash —
 // the caller then executes without prefetch (correctness is unaffected; only the
 // prefetch speedup is lost). This is the import-side consumer of the out-of-band

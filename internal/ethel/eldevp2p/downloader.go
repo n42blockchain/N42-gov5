@@ -330,7 +330,6 @@ type peerState struct {
 	rw          gethp2p.MsgReadWriter
 	head        uint64
 	headHash    types.Hash
-	version     uint
 	connectedAt time.Time
 	inflightN   int // concurrent requests currently dispatched to this peer
 }
@@ -351,18 +350,7 @@ type inflightResp struct {
 	headers  [][]byte
 	bodies   []devp2p.BlockBody
 	receipts [][]rlp.RawValue
-	bals     [][]byte
 }
-
-// getBlockAccessListsRequest is the eth/71-style GetBlockAccessLists (0x12)
-// request; its RLP shape matches the server-side getBlockAccessListsPacket so a
-// plain gethp2p.Send round-trips.
-type getBlockAccessListsRequest struct {
-	RequestID uint64
-	Hashes    []types.Hash
-}
-
-const maxBlockAccessListsRequest = 256
 
 // NewDownloader builds the orchestrator without starting it.
 func NewDownloader(exec executionProvider, hashedCanonical bool, snapshotCold state.StateReader, freezerDir string) *Downloader {
@@ -467,9 +455,9 @@ func (d *Downloader) writeLocalHead(ctx context.Context, head uint64) error {
 
 // OnPeerHandshake registers a peer into the shared pool and ensures the
 // single coordinator goroutine is running.
-func (d *Downloader) OnPeerHandshake(peerID string, rw gethp2p.MsgReadWriter, peerHead uint64, peerHash types.Hash, version uint) {
+func (d *Downloader) OnPeerHandshake(peerID string, rw gethp2p.MsgReadWriter, peerHead uint64, peerHash types.Hash, _ uint) {
 	d.mu.Lock()
-	d.peers[peerID] = &peerState{rw: rw, head: peerHead, headHash: peerHash, version: version, connectedAt: time.Now()}
+	d.peers[peerID] = &peerState{rw: rw, head: peerHead, headHash: peerHash, connectedAt: time.Now()}
 	d.mu.Unlock()
 	d.ensureCoordinator()
 }
@@ -504,12 +492,6 @@ func (d *Downloader) OnBlockBodies(peerID string, reqID uint64, bodies []devp2p.
 // OnReceipts forwards to the matching inflight request.
 func (d *Downloader) OnReceipts(peerID string, reqID uint64, receipts [][]rlp.RawValue) {
 	d.dispatch(peerID, reqID, "r", inflightResp{receipts: receipts})
-}
-
-// OnBlockAccessLists routes an out-of-band BlockAccessLists (0x13) response to the
-// matching in-flight request. Satisfies the devp2p balResponseHandler interface.
-func (d *Downloader) OnBlockAccessLists(peerID string, reqID uint64, bals [][]byte) {
-	d.dispatch(peerID, reqID, "a", inflightResp{bals: bals})
 }
 
 // OnNewBlockHashes refreshes the handshake-frozen peer tip. This is also kept
@@ -1179,18 +1161,11 @@ func (d *Downloader) liveProbeWait(now time.Time) time.Duration {
 // in-flight count is under the per-peer cap, incrementing its count. Returns
 // nil if none is available; the caller skips that batch this round.
 func (d *Downloader) pickPeer(needHead uint64) *pickedPeer {
-	return d.pickPeerWithMinVersion(needHead, 0)
-}
-
-func (d *Downloader) pickPeerWithMinVersion(needHead uint64, minVersion uint) *pickedPeer {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var bestID string
 	var best *peerState
 	for id, p := range d.peers {
-		if p.version < minVersion {
-			continue
-		}
 		// head==0 means the peer's tip number is unknown — an eth/68 peer, whose
 		// Status carries the head hash but no number. Treat it as pickable: a
 		// mainnet full node serves any historical range, and the first header
@@ -2308,62 +2283,6 @@ func (d *Downloader) requestBodies(ctx context.Context, peerID string, rw gethp2
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-// requestBlockAccessLists fetches the out-of-band EIP-7928 BALs for the given
-// block hashes from a peer (eth/71-style GetBlockAccessLists 0x12). Returns the
-// raw BAL RLP per requested hash, in request order (nil where the peer has none),
-// so a consumer can decode + verify against the header hash and drive prefetch.
-func (d *Downloader) requestBlockAccessLists(ctx context.Context, peerID string, rw gethp2p.MsgReadWriter, hashes []types.Hash) ([][]byte, error) {
-	if len(hashes) > maxBlockAccessListsRequest {
-		return nil, fmt.Errorf("too many block access lists requested: %d > %d", len(hashes), maxBlockAccessListsRequest)
-	}
-	reqID := d.reqSeq.Add(1)
-	key := fmt.Sprintf("%s:a:%d", peerID, reqID)
-	ch := make(chan inflightResp, 1)
-	d.mu.Lock()
-	d.inflight[key] = ch
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		delete(d.inflight, key)
-		d.mu.Unlock()
-	}()
-
-	req := getBlockAccessListsRequest{RequestID: reqID, Hashes: hashes}
-	if err := gethp2p.Send(rw, eth69.GetBlockAccessListsMsg, &req); err != nil {
-		return nil, fmt.Errorf("send GetBlockAccessLists: %w", err)
-	}
-	select {
-	case resp := <-ch:
-		if len(resp.bals) > len(hashes) {
-			return nil, fmt.Errorf("block access lists response has %d entries for %d requested hashes", len(resp.bals), len(hashes))
-		}
-		out := make([][]byte, len(resp.bals))
-		for i, b := range resp.bals {
-			out[i] = []byte(b)
-		}
-		return out, nil
-	case <-time.After(requestTimeout):
-		return nil, errors.New("block access lists timeout")
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-// FetchBlockAccessLists fetches the out-of-band EIP-7928 BALs for the given block
-// hashes from any available peer at atHeight. Public entry for the BAL
-// prefetch/verify path: the caller decodes each raw BAL (bal.DecodeBAL), verifies
-// it against the header's BlockAccessListHash, and can prewarm state from it.
-// It needs an eth/71 peer; N42 does not advertise eth/71 (its BAL format is
-// not the spec's), so this finds no peer until spec eth/71 lands.
-func (d *Downloader) FetchBlockAccessLists(ctx context.Context, atHeight uint64, hashes []types.Hash) ([][]byte, error) {
-	pp := d.pickPeerWithMinVersion(atHeight, eth69.ETH71)
-	if pp == nil {
-		return nil, errors.New("no peer for block access lists")
-	}
-	defer d.releasePeer(pp)
-	return d.requestBlockAccessLists(ctx, pp.id, pp.rw, hashes)
 }
 
 // --- block assembly ------------------------------------------------------

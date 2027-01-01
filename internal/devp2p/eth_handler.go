@@ -80,13 +80,6 @@ type balServer interface {
 	BlockAccessList(hash types.Hash) []byte
 }
 
-// balResponseHandler is the optional capability a ResponseHandler may also
-// implement to receive BlockAccessLists (0x13) responses. The eldevp2p downloader
-// implements it to route full-BAL replies to the matching in-flight request.
-type balResponseHandler interface {
-	OnBlockAccessLists(peerID string, reqID uint64, bals [][]byte)
-}
-
 type newBlockHashesHandler interface {
 	OnNewBlockHashes(peerID string, entries eth69.NewBlockHashesPacket)
 }
@@ -579,17 +572,6 @@ func (h *EthHandler) handleMessage(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter,
 	case eth69.GetBlockAccessListsMsg:
 		// 0x12 GetBlockAccessLists — serve the out-of-band EIP-7928 BALs.
 		return h.handleGetBlockAccessLists(rw, msg)
-
-	case eth69.BlockAccessListsMsg:
-		// 0x13 BlockAccessLists — full-BAL response; route to the downloader.
-		var resp blockAccessListsPacket
-		if err := msg.Decode(&resp); err != nil {
-			return fmt.Errorf("decode BlockAccessLists: %w", err)
-		}
-		if bh, ok := h.rh.(balResponseHandler); ok {
-			bh.OnBlockAccessLists(peerID, resp.RequestID, resp.BALs)
-		}
-		return nil
 
 	default:
 		// Unknown / not-yet-handled codes must NOT disconnect — that's

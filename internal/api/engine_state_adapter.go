@@ -70,8 +70,7 @@ type EngineStateAdapter struct {
 
 	// balPrefetch, when set, returns the raw EIP-7928 BAL for a block hash so
 	// executePayloadDetailed can prewarm state before executing (out-of-band BAL
-	// consume side). nil = no prewarm. Wire it to eldevp2p.FetchBlockAccessLists on
-	// the sync path, or leave nil and fall back to the locally stored BAL.
+	// consume side). When nil, the locally stored BAL is used.
 	balPrefetch func(hash types.Hash) []byte
 
 	// hashedCanonical selects the reth-2.2-style hashed-canonical state
@@ -158,9 +157,8 @@ func (a *EngineStateAdapter) SetCSFreezerSink(s *ethel.CSFreezerSink) { a.csFree
 
 // SetBALPrefetch wires the out-of-band BAL source used to prewarm state before
 // executing a block (EIP-7928 consume side). The func returns the raw BAL for a
-// block hash, or nil if unavailable; typically eldevp2p.FetchBlockAccessLists on
-// the sync path. nil disables the fetch-based prefetch (the locally stored BAL is
-// still used when present).
+// block hash, or nil if unavailable. nil disables the fetch-based prefetch (the
+// locally stored BAL is still used when present).
 func (a *EngineStateAdapter) SetBALPrefetch(fn func(hash types.Hash) []byte) { a.balPrefetch = fn }
 
 // headerHashReader reads a block header carrying its stored canonical hash — the
