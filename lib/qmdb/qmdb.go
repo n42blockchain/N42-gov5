@@ -650,7 +650,7 @@ func (t *Tree) Get(keyHash Hash) ([]byte, bool) {
 // (found=false, evicted=false), so a reader holding a lagging transaction can
 // retry with a fresh one.
 func (t *Tree) GetVia(keyHash Hash, cold ColdReader) (value []byte, found bool, evicted bool) {
-	slot, ok := t.idx.Get(keyHash)
+	slot, ok := t.candidate(keyHash)
 	if !ok {
 		return nil, false, false
 	}
@@ -658,7 +658,7 @@ func (t *Tree) GetVia(keyHash Hash, cold ColdReader) (value []byte, found bool, 
 		i := slot - t.entriesBase
 		if i < uint64(len(t.entries)) {
 			noteResidentHit(slot)
-			return t.entries[i].value, true, false
+			return t.entries[i].value, t.entries[i].keyHash == keyHash, false
 		}
 		return nil, false, false
 	}
@@ -670,12 +670,12 @@ func (t *Tree) GetVia(keyHash Hash, cold ColdReader) (value []byte, found bool, 
 	}
 	coldReads.Add(1)
 	t0 := time.Now()
-	_, v, ok := cold.ColdEntry(slot)
+	kh, v, ok := cold.ColdEntry(slot)
 	coldNanos.Add(int64(time.Since(t0)))
-	if !ok {
+	if !ok || prefixOf(kh) != prefixOf(keyHash) {
 		return nil, false, true
 	}
-	return v, true, false
+	return v, kh == keyHash, false
 }
 
 // markUpperDirty records that twig id's root changed, so the next Root() folds

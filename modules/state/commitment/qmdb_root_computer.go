@@ -917,11 +917,15 @@ func (r *QMDBRootComputer) ComputeRoot(
 	// follower's 220 ms finalize (round 35zzf's profile). It ends with the
 	// tree folded, so Root below is a cached read.
 	tApply := time.Now()
+	_ = r.t.TakeIndexError() // of an earlier reload, which has its own checks
 	r.t.ApplyOps(ops)
 	if r.undoRecording {
 		r.lastUndo = r.t.StopUndoRecording()
 	}
 	r.indexTrusted = trusted
+	if err := r.t.TakeIndexError(); err != nil {
+		return types.Hash{}, err
+	}
 	dApply := time.Since(tApply)
 	tFold := time.Now()
 	root := types.Hash(r.t.Root())

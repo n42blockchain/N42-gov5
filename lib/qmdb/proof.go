@@ -27,10 +27,14 @@ type Proof struct {
 
 // GetProof produces a membership proof for a live key, or false if absent.
 func (t *Tree) GetProof(keyHash Hash) (*Proof, bool) {
-	slot, ok := t.idx.Get(keyHash)
+	value, ok, err := t.GetChecked(keyHash) // faults from cold if evicted
+	if err != nil {
+		panic(err) // unreadable is not absent
+	}
 	if !ok {
 		return nil, false
 	}
+	slot, _ := t.candidate(keyHash)
 	t.Root() // ensure twig/upper roots are current
 
 	twigID := slot / TwigSize
@@ -40,8 +44,7 @@ func (t *Tree) GetProof(keyHash Hash) (*Proof, bool) {
 	}
 	tw := t.twigs[twigID]
 
-	pe, _ := t.entryAt(slot) // faults from cold if the slot was evicted
-	p := &Proof{KeyHash: keyHash, Value: pe.value, Slot: slot}
+	p := &Proof{KeyHash: keyHash, Value: value, Slot: slot}
 
 	// Collect siblings inside the twig — read straight from the resident node
 	// heap (kept current by setLeaf / recompute), no re-hashing needed.

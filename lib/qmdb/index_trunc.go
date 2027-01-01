@@ -30,6 +30,7 @@
 package qmdb
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 )
@@ -56,6 +57,11 @@ type truncIndex struct {
 
 	collisions int // holder resolved to a different key
 	unverified int // holder could not be read
+
+	// unread is the first slot whose entry could not be read for a comparison.
+	// Get, Put and Delete have no error result: whoever runs them over a batch
+	// clears it before and checks it after (see Tree.TakeIndexError).
+	unread error
 }
 
 // NewTruncIndex returns an index that stores 16-byte key prefixes and confirms
@@ -93,7 +99,10 @@ const (
 func (t *truncIndex) holderStatus(slot uint64, k Hash) holderVerdict {
 	kh, ok := t.resolve(slot)
 	switch {
-	case !ok:
+	case !ok || prefixOf(kh) != prefixOf(k): // missing, or damaged: no other prefix is filed here
+		if t.unread == nil {
+			t.unread = fmt.Errorf("QMDB index: entry at slot %d cannot be read or is damaged", slot)
+		}
 		return holderUnknown
 	case kh == k:
 		return holderIsKey
@@ -102,8 +111,34 @@ func (t *truncIndex) holderStatus(slot uint64, k Hash) holderVerdict {
 	}
 }
 
+// TakeIndexError returns and clears the first entry the index could not read for
+// a comparison. What it answered since then cannot be trusted.
+func (t *Tree) TakeIndexError() error {
+	ti, ok := t.idx.(*truncIndex)
+	if !ok {
+		return nil
+	}
+	err := ti.unread
+	ti.unread = nil
+	return err
+}
+
 func (t *truncIndex) holderMatches(slot uint64, k Hash) bool {
 	return t.holderStatus(slot, k) == holderIsKey
+}
+
+// candidate returns the only slot k can be at. The caller compares the entry's
+// key itself, through a reader of its own.
+func (t *Tree) candidate(k Hash) (uint64, bool) {
+	ti, ok := t.idx.(*truncIndex)
+	if !ok {
+		return t.idx.Get(k)
+	}
+	s, ok := ti.ovf[k]
+	if !ok {
+		s, ok = ti.m[prefixOf(k)]
+	}
+	return s, ok
 }
 
 func (t *truncIndex) Get(k Hash) (uint64, bool) {
