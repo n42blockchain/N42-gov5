@@ -36,11 +36,6 @@ func (s *Service) registerRPCHandlers() {
 	s.registerRPC(p2p.RPCBlobSidecarsByRangeTopicV1, s.blobSidecarsByRangeRPCHandler)
 	s.registerRPC(p2p.RPCBlobSidecarsByRootTopicV1, s.blobSidecarsByRootRPCHandler)
 
-	// Snap sync protocol handlers.
-	s.registerRPC(p2p.RPCGetAccountRangeTopicV1, s.accountRangeRPCHandler)
-	s.registerRPC(p2p.RPCGetStorageRangeTopicV1, s.storageRangeRPCHandler)
-	s.registerRPC(p2p.RPCGetCodeTopicV1, s.codeRPCHandler)
-
 	// Witness protocol handler.
 	s.registerRPC(p2p.RPCGetBlockWitnessTopicV1, s.witnessRPCHandler)
 
@@ -48,7 +43,6 @@ func (s *Service) registerRPCHandlers() {
 	s.registerRPC(p2p.RPCGetSnapshotInfoTopicV1, s.snapshotInfoRPCHandler)
 	s.registerRPC(p2p.RPCGetSnapshotAccountRangeTopicV1, s.snapshotAccountRangeRPCHandler)
 	s.registerRPC(p2p.RPCGetSnapshotStorageRangeTopicV1, s.snapshotStorageRangeRPCHandler)
-	s.registerRPC(p2p.RPCGetChangeSetRangeTopicV1, s.changeSetRangeRPCHandler)
 
 	// Block push: reliable leader→peer block delivery. Not via registerRPC (which
 	// SSZ-decodes a request message); this is a raw chunked-block stream handled
@@ -77,14 +71,10 @@ func (s *Service) unregisterHandlers() {
 		p2p.RPCStatusTopicV1,
 		p2p.RPCGoodByeTopicV1,
 		p2p.RPCPingTopicV1,
-		p2p.RPCGetAccountRangeTopicV1,
-		p2p.RPCGetStorageRangeTopicV1,
-		p2p.RPCGetCodeTopicV1,
 		p2p.RPCGetBlockWitnessTopicV1,
 		p2p.RPCGetSnapshotInfoTopicV1,
 		p2p.RPCGetSnapshotAccountRangeTopicV1,
 		p2p.RPCGetSnapshotStorageRangeTopicV1,
-		p2p.RPCGetChangeSetRangeTopicV1,
 		p2p.RPCBlockPushTopicV1,
 		p2p.RPCBlockByHashTopicV1,
 	}

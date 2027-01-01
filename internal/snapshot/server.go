@@ -17,7 +17,6 @@
 package snapshot
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -119,79 +118,6 @@ func ReadStorageRange(tx kv.Tx, snapshotHeight uint64, address types.Address, st
 	}
 
 	return entries, nextLoc, nil
-}
-
-// ReadChangeSetRange reads account changesets in the block range [from, to).
-// This enables incremental sync: a peer that already has state at `from`
-// can apply these changesets to advance to `to`.
-type ChangeSetEntry struct {
-	BlockNumber uint64
-	Address     []byte
-	Data        []byte // old account value at that block
-}
-
-// ReadAccountChangeSets returns all account change entries in [from, to).
-func ReadAccountChangeSets(tx kv.Tx, from, to uint64, limit int) ([]ChangeSetEntry, error) {
-	if from >= to {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 10000
-	}
-
-	c, err := tx.CursorDupSort(modules.AccountChangeSet)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-
-	var entries []ChangeSetEntry
-	startKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(startKey, from)
-
-	for k, v, err := c.Seek(startKey); k != nil; k, v, err = c.NextDup() {
-		if err != nil {
-			return nil, err
-		}
-		blockNum := binary.BigEndian.Uint64(k[:8])
-		if blockNum >= to {
-			break
-		}
-		if len(entries) >= limit {
-			break
-		}
-		// v = address(20) + account_data
-		if len(v) < types.AddressLength {
-			continue
-		}
-		entries = append(entries, ChangeSetEntry{
-			BlockNumber: blockNum,
-			Address:     v[:types.AddressLength],
-			Data:        v[types.AddressLength:],
-		})
-
-		// When all dups for this key are exhausted, move to the next key.
-		if k2, v2, err2 := c.NextNoDup(); err2 != nil {
-			return nil, err2
-		} else if k2 != nil {
-			blockNum2 := binary.BigEndian.Uint64(k2[:8])
-			if blockNum2 >= to || len(entries) >= limit {
-				break
-			}
-			// Process first dup of the new key.
-			if len(v2) >= types.AddressLength {
-				entries = append(entries, ChangeSetEntry{
-					BlockNumber: blockNum2,
-					Address:     v2[:types.AddressLength],
-					Data:        v2[types.AddressLength:],
-				})
-			}
-		} else {
-			break
-		}
-	}
-
-	return entries, nil
 }
 
 // validateSnapshotExists checks that a snapshot at the given height is registered.

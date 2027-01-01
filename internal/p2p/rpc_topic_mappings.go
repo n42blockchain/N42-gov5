@@ -23,11 +23,6 @@ const (
 	BodiesByRangeMessageName  = "/bodies_by_range"
 	HeadersByRangeMessageName = "/headers_by_range"
 
-	// Snap sync protocol message names.
-	GetAccountRangeMessageName = "/get_account_range"
-	GetStorageRangeMessageName = "/get_storage_range"
-	GetCodeMessageName         = "/get_code"
-
 	// Blob sidecar protocol message names.
 	BlobSidecarsByRangeMessageName = "/blob_sidecars_by_range"
 	BlobSidecarsByRootMessageName  = "/blob_sidecars_by_root"
@@ -36,7 +31,6 @@ const (
 	GetSnapshotInfoMessageName         = "/get_snapshot_info"
 	GetSnapshotAccountRangeMessageName = "/get_snapshot_account_range"
 	GetSnapshotStorageRangeMessageName = "/get_snapshot_storage_range"
-	GetChangeSetRangeMessageName       = "/get_changeset_range"
 
 	// HotStuff consensus direct messaging.
 	HotStuffDirectMessageName = "/hotstuff_direct"
@@ -68,16 +62,10 @@ const (
 	RPCBlobSidecarsByRangeTopicV1 = protocolPrefix + BlobSidecarsByRangeMessageName + SchemaVersionV1
 	RPCBlobSidecarsByRootTopicV1  = protocolPrefix + BlobSidecarsByRootMessageName + SchemaVersionV1
 
-	// Snap sync protocol topics.
-	RPCGetAccountRangeTopicV1 = protocolPrefix + GetAccountRangeMessageName + SchemaVersionV1
-	RPCGetStorageRangeTopicV1 = protocolPrefix + GetStorageRangeMessageName + SchemaVersionV1
-	RPCGetCodeTopicV1         = protocolPrefix + GetCodeMessageName + SchemaVersionV1
-
 	// Snapshot protocol topics.
 	RPCGetSnapshotInfoTopicV1         = protocolPrefix + GetSnapshotInfoMessageName + SchemaVersionV1
 	RPCGetSnapshotAccountRangeTopicV1 = protocolPrefix + GetSnapshotAccountRangeMessageName + SchemaVersionV1
 	RPCGetSnapshotStorageRangeTopicV1 = protocolPrefix + GetSnapshotStorageRangeMessageName + SchemaVersionV1
-	RPCGetChangeSetRangeTopicV1       = protocolPrefix + GetChangeSetRangeMessageName + SchemaVersionV1
 
 	// HotStuff direct message topic.
 	RPCHotStuffDirectTopicV1 = protocolPrefix + HotStuffDirectMessageName + SchemaVersionV1
@@ -103,16 +91,10 @@ var RPCTopicMappings = map[string]interface{}{
 	RPCBlobSidecarsByRangeTopicV1: new(sync_pb.BlobSidecarsByRangeRequest),
 	RPCBlobSidecarsByRootTopicV1:  new(sync_pb.BlobSidecarsByRootRequest),
 
-	// Snap sync protocol mappings.
-	RPCGetAccountRangeTopicV1: new(sync_pb.GetAccountRangeRequest),
-	RPCGetStorageRangeTopicV1: new(sync_pb.GetStorageRangeRequest),
-	RPCGetCodeTopicV1:         new(sync_pb.GetCodeRequest),
-
 	// Snapshot protocol mappings.
 	RPCGetSnapshotInfoTopicV1:         new(sync_pb.GetSnapshotInfoRequest),
 	RPCGetSnapshotAccountRangeTopicV1: new(sync_pb.GetSnapshotAccountRangeRequest),
 	RPCGetSnapshotStorageRangeTopicV1: new(sync_pb.GetSnapshotStorageRangeRequest),
-	RPCGetChangeSetRangeTopicV1:       new(sync_pb.GetChangeSetRangeRequest),
 
 	// HotStuff direct message mapping.
 	RPCHotStuffDirectTopicV1: new(sync_pb.HotStuffConsensusMsg),
@@ -144,14 +126,10 @@ var (
 		HeadersByRangeMessageName:      true,
 		BlobSidecarsByRangeMessageName: true,
 		BlobSidecarsByRootMessageName:  true,
-		GetAccountRangeMessageName:     true,
-		GetStorageRangeMessageName:     true,
-		GetCodeMessageName:             true,
 
 		GetSnapshotInfoMessageName:         true,
 		GetSnapshotAccountRangeMessageName: true,
 		GetSnapshotStorageRangeMessageName: true,
-		GetChangeSetRangeMessageName:       true,
 		HotStuffDirectMessageName:          true,
 		GetBlockWitnessMessageName:         true,
 		ViewReportMessageName:              true,

@@ -73,18 +73,6 @@ func TestSnapshotServingDuringHistoryGap(t *testing.T) {
 		}
 		return len(resp.Snapshots)
 	}
-	changeSets := func() (uint8, string) {
-		client, server := newSnapshotStreamPair(t, fp)
-		defer client.Close()
-		go func() {
-			_ = svc.changeSetRangeRPCHandler(ctx, &sync_pb.GetChangeSetRangeRequest{FromBlock: 1, ToBlock: 10}, server)
-		}()
-		code, msg, err := ReadStatusCode(client, fp.Encoding())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return code, msg
-	}
 	accounts := func() (uint8, string) {
 		client, server := newSnapshotStreamPair(t, fp)
 		defer client.Close()
@@ -102,9 +90,6 @@ func TestSnapshotServingDuringHistoryGap(t *testing.T) {
 	if n := info(); n != 0 {
 		t.Fatalf("advertised %d snapshots during the history gap", n)
 	}
-	if code, msg := changeSets(); code == responseCodeSuccess || !strings.Contains(msg, "history not yet available") {
-		t.Fatalf("changeset range during the gap: code %d %q", code, msg)
-	}
 	if code, msg := accounts(); code == responseCodeSuccess || !strings.Contains(msg, "history not yet available") {
 		t.Fatalf("account range during the gap: code %d %q", code, msg)
 	}
@@ -120,9 +105,6 @@ func TestSnapshotServingDuringHistoryGap(t *testing.T) {
 	}
 	if n := info(); n != 1 {
 		t.Fatalf("advertised %d snapshots after the backfill, want 1", n)
-	}
-	if code, msg := changeSets(); code != responseCodeSuccess {
-		t.Fatalf("changeset range after the backfill: code %d %q", code, msg)
 	}
 	if code, msg := accounts(); code != responseCodeSuccess {
 		t.Fatalf("account range after the backfill: code %d %q", code, msg)

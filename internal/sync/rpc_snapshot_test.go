@@ -109,39 +109,3 @@ func TestSnapshotStorageRangeRPCHandlerRejectsBadAccountLength(t *testing.T) {
 		t.Fatal("expected error for a bad account length")
 	}
 }
-
-func TestChangeSetRangeRPCHandlerWrongMessageType(t *testing.T) {
-	svc, fp := newSnapshotTestService(t)
-	client, server := newSnapshotStreamPair(t, fp)
-	defer client.Close()
-	defer server.Close()
-
-	wrong := 3.14
-	if err := svc.changeSetRangeRPCHandler(context.Background(), &wrong, server); err == nil {
-		t.Fatal("expected error for wrong message type")
-	}
-}
-
-func TestChangeSetRangeRPCHandlerRejectsInvertedRange(t *testing.T) {
-	svc, fp := newSnapshotTestService(t)
-	client, server := newSnapshotStreamPair(t, fp)
-	defer client.Close()
-	go func() { _, _, _ = ReadStatusCode(client, fp.Encoding()) }()
-
-	req := &sync_pb.GetChangeSetRangeRequest{FromBlock: 10, ToBlock: 5}
-	if err := svc.changeSetRangeRPCHandler(context.Background(), req, server); err == nil {
-		t.Fatal("expected error when fromBlock >= toBlock")
-	}
-}
-
-func TestChangeSetRangeRPCHandlerRejectsEqualRange(t *testing.T) {
-	svc, fp := newSnapshotTestService(t)
-	client, server := newSnapshotStreamPair(t, fp)
-	defer client.Close()
-	go func() { _, _, _ = ReadStatusCode(client, fp.Encoding()) }()
-
-	req := &sync_pb.GetChangeSetRangeRequest{FromBlock: 5, ToBlock: 5}
-	if err := svc.changeSetRangeRPCHandler(context.Background(), req, server); err == nil {
-		t.Fatal("expected error when fromBlock == toBlock")
-	}
-}

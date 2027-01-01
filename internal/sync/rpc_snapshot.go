@@ -22,11 +22,11 @@ package sync
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 
 	libp2pcore "github.com/libp2p/go-libp2p/core"
 	"github.com/pkg/errors"
+	ssz "github.com/prysmaticlabs/fastssz"
 	"go.opencensus.io/trace"
 
 	"github.com/n42blockchain/N42/proto/sync_pb"
@@ -34,8 +34,18 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/p2ptypes"
 	"github.com/n42blockchain/N42/internal/snapshot"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
+)
+
+const (
+	// maxSnapResponseBytes is the soft limit for snap sync responses (512KB).
+	maxSnapResponseBytes = 512 * 1024
+	// maxSnapAccountEntries is the hard limit on account entries per response.
+	maxSnapAccountEntries = 4096
+	// maxSnapStorageEntries is the hard limit on storage entries per response.
+	maxSnapStorageEntries = 4096
 )
 
 // snapshotInfoRPCHandler returns available snapshot heights to the requesting peer.
@@ -269,76 +279,6 @@ func (s *Service) snapshotStorageRangeRPCHandler(ctx context.Context, msg interf
 	return nil
 }
 
-// changeSetRangeRPCHandler serves account changesets in a block range for incremental sync.
-// Changesets are batch-compressed with zstd. Each batch entry key = blockNumber(8) + address(20),
-// value = old account data.
-func (s *Service) changeSetRangeRPCHandler(ctx context.Context, msg interface{}, stream libp2pcore.Stream) error {
-	ctx, span := trace.StartSpan(ctx, "sync.ChangeSetRangeHandler")
-	defer span.End()
-	ctx, cancel := context.WithTimeout(ctx, respTimeout)
-	defer cancel()
-	SetRPCStreamDeadlines(stream)
-
-	req, ok := msg.(*sync_pb.GetChangeSetRangeRequest)
-	if !ok {
-		return errors.New("message is not type *sync_pb.GetChangeSetRangeRequest")
-	}
-
-	if req.FromBlock >= req.ToBlock {
-		s.writeErrorResponseToStream(responseCodeInvalidRequest, "fromBlock must be < toBlock", stream)
-		return p2ptypes.ErrInvalidRequest
-	}
-
-	resp := &sync_pb.CompressedBatchResponse{}
-	// Profile 1: ranges are committed-only (committedServeCeiling). ToBlock
-	// is exclusive; an executed but uncommitted block's changes stay local.
-	toBlock := req.ToBlock
-	if ceiling, capped := s.committedServeCeiling(); capped && toBlock > ceiling+1 {
-		toBlock = ceiling + 1
-	}
-
-	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
-		// Staged (deferred) changesets are not in AccountChangeSet yet.
-		if sFrom, sTo, ok, err := changeset.StagedRange(tx); err != nil {
-			return err
-		} else if ok && req.FromBlock <= sTo && toBlock > sFrom {
-			return fmt.Errorf("%w: changesets %d-%d are being backfilled", changeset.ErrHistoryNotYetAvailable, sFrom, sTo)
-		}
-		entries, err := snapshot.ReadAccountChangeSets(tx, req.FromBlock, toBlock, 8192)
-		if err != nil {
-			return err
-		}
-
-		batch := make([]snapshot.BatchEntry, len(entries))
-		for i, e := range entries {
-			// key = blockNumber(8 bytes BE) + address
-			key := make([]byte, 8+len(e.Address))
-			binary.BigEndian.PutUint64(key[:8], e.BlockNumber)
-			copy(key[8:], e.Address)
-			batch[i] = snapshot.BatchEntry{Key: key, Value: e.Data}
-		}
-
-		compressed, err := snapshot.EncodeBatch(batch)
-		if err != nil {
-			return err
-		}
-
-		resp.EntryCount = uint32(len(entries))
-		resp.Data = compressed
-		resp.Completed = len(entries) < 8192
-		return nil
-	}); err != nil {
-		s.writeErrorResponseToStream(responseCodeServerError, err.Error(), stream)
-		return err
-	}
-
-	if err := s.writeSnapResponse(stream, resp); err != nil {
-		return err
-	}
-	closeStream(stream)
-	return nil
-}
-
 // refuseDuringHistoryGap refuses a snapshot range while deferred catch-up
 // history is being backfilled: the as-of walk would read an incomplete index
 // and serve wrong values.
@@ -351,4 +291,20 @@ func refuseDuringHistoryGap(tx kv.Tx) error {
 		return fmt.Errorf("%w: blocks %d-%d are being backfilled", changeset.ErrHistoryNotYetAvailable, gap.From, gap.To)
 	}
 	return nil
+}
+
+// writeSnapResponse writes a snap sync response to the stream.
+func (s *Service) writeSnapResponse(stream libp2pcore.Stream, msg ssz.Marshaler) error {
+	SetStreamWriteDeadline(stream, defaultWriteDuration)
+
+	if _, err := stream.Write([]byte{responseCodeSuccess}); err != nil {
+		log.Debug("Failed to write snap response status", "err", err)
+		return err
+	}
+
+	_, err := s.cfg.p2p.Encoding().EncodeWithMaxLength(stream, msg)
+	if err != nil {
+		log.Debug("Failed to encode snap response", "err", err)
+	}
+	return err
 }
