@@ -237,7 +237,7 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	require.NotNil(t, payload.SlotNumber)
 	require.Equal(t, slot, *payload.SlotNumber)
 	require.NotEmpty(t, payload.BlockAccessList)
-	_, err = bal.Decode(payload.BlockAccessList)
+	list, err := bal.Decode(payload.BlockAccessList)
 	require.NoError(t, err)
 	require.Len(t, payload.Transactions, 2)
 	require.NotNil(t, got.BlobsBundle)
@@ -269,18 +269,22 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	// An access list that is not valid RLP, in a payload whose block hash
 	// commits to it: INVALID with a null latestValidHash, though the parent is
 	// known. A child of that payload names the last valid ancestor.
-	malformed := *payload
-	malformed.BlockAccessList = hexutil.Bytes{0xc1}
-	blk, err := executionPayloadV4ToBlock(&malformed.ExecutionPayloadV4)
-	require.NoError(t, err)
-	blk = applyExecutionPayloadForkFields(blk, nil, nil, nil, &beaconRoot, got.ExecutionRequests)
-	blk = (&amsterdamPayloadFields{blockAccessList: malformed.BlockAccessList, slotNumber: uint64(slot)}).apply(blk)
-	requestsHash := executionRequestsHash(got.ExecutionRequests)
-	malformed.BlockHash = ethCompatibleEngineBlockHash(blk, bt.api.chainConfig, enginePayloadHashOptions{
-		includeWithdrawals: true, withdrawals: malformed.Withdrawals, includeBlobFields: true,
-		parentBeaconRoot: &beaconRoot, requestsHash: &requestsHash,
-	})
-	status, err = v4.NewPayloadV5(ctx, &malformed, []types.Hash{}, &beaconRoot, got.ExecutionRequests)
+	withList := func(raw []byte) *ExecutionPayloadAmsterdam {
+		p := *payload
+		p.BlockAccessList = raw
+		blk, err := executionPayloadV4ToBlock(&p.ExecutionPayloadV4)
+		require.NoError(t, err)
+		blk = applyExecutionPayloadForkFields(blk, nil, nil, nil, &beaconRoot, got.ExecutionRequests)
+		blk = (&amsterdamPayloadFields{blockAccessList: raw, slotNumber: uint64(slot)}).apply(blk)
+		requestsHash := executionRequestsHash(got.ExecutionRequests)
+		p.BlockHash = ethCompatibleEngineBlockHash(blk, bt.api.chainConfig, enginePayloadHashOptions{
+			includeWithdrawals: true, withdrawals: p.Withdrawals, includeBlobFields: true,
+			parentBeaconRoot: &beaconRoot, requestsHash: &requestsHash,
+		})
+		return &p
+	}
+	malformed := withList([]byte{0xc1})
+	status, err = v4.NewPayloadV5(ctx, malformed, []types.Hash{}, &beaconRoot, got.ExecutionRequests)
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusInvalid, status.Status)
 	require.Contains(t, statusString(status), "invalid block access list")
@@ -288,6 +292,19 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	latestValid, rejected := v4.v1.rejectedAncestorLatestValidHash(malformed.BlockHash)
 	require.True(t, rejected)
 	require.Equal(t, bt.headHash, *latestValid)
+
+	// Accounts out of order, or one listed twice.
+	require.GreaterOrEqual(t, len(list), 2)
+	swapped := append(bal.BlockAccessList{list[1], list[0]}, list[2:]...)
+	for _, bad := range []bal.BlockAccessList{swapped, append(bal.BlockAccessList{list[0]}, list...)} {
+		raw, err := bad.Encode()
+		require.NoError(t, err)
+		status, err = v4.NewPayloadV5(ctx, withList(raw), []types.Hash{}, &beaconRoot, got.ExecutionRequests)
+		require.NoError(t, err)
+		require.Equal(t, PayloadStatusInvalid, status.Status)
+		require.Contains(t, statusString(status), "invalid block access list: accounts not in strictly ascending order")
+		require.Equal(t, bt.headHash, *status.LatestValidHash)
+	}
 
 	// A different access list breaks the block hash.
 	tampered := *payload

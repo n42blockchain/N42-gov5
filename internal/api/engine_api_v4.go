@@ -20,6 +20,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -346,12 +347,18 @@ func (e *EngineAPIv4) newPayloadV4(
 	}
 	if amsterdam != nil && amsterdam.blockAccessListHash == nil {
 		body.blockAccessList = amsterdam.blockAccessList
-		if _, err := bal.Decode(amsterdam.blockAccessList); err != nil {
+		list, err := bal.Decode(amsterdam.blockAccessList)
+		if err != nil {
 			// engine_newPayloadV5 rule 3: null for this payload, while a
 			// descendant is still answered with the last valid ancestor.
 			status := e.v1.invalidPayloadStatus("invalid block access list: "+err.Error(), blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body)
 			status.LatestValidHash = nil
 			return status, nil
+		}
+		for i := 1; i < len(list); i++ {
+			if bytes.Compare(list[i-1].Address[:], list[i].Address[:]) >= 0 {
+				return e.v1.invalidPayloadStatus("invalid block access list: accounts not in strictly ascending order", blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body), nil
+			}
 		}
 	}
 	if err := validateExecutionPayloadBlobHeader(blockHeader(blk), parent, e.v1.chainConfig()); err != nil {
