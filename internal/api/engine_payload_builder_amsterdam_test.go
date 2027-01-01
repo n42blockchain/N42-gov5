@@ -18,10 +18,14 @@ import (
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/crypto"
 	internalcore "github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	logv3 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 	"github.com/n42blockchain/N42/tests/eest"
@@ -41,6 +45,11 @@ type amsterdamBuildTest struct {
 
 func newAmsterdamBuildTest(t *testing.T) *amsterdamBuildTest {
 	t.Helper()
+	return newAmsterdamBuildTestDB(t, memdb.NewTestDB)
+}
+
+func newAmsterdamBuildTestDB(t *testing.T, open func(testing.TB) kv.RwDB) *amsterdamBuildTest {
+	t.Helper()
 	modules.N42Init()
 	prevTables := kv.ChaindataTablesCfg
 	kv.ChaindataTablesCfg = modules.N42TableCfg
@@ -50,7 +59,7 @@ func newAmsterdamBuildTest(t *testing.T) *amsterdamBuildTest {
 
 	cfg, err := eest.ChainConfig("Amsterdam", nil)
 	require.NoError(t, err)
-	db := memdb.NewTestDB(t)
+	db := open(t)
 
 	keys := make([]*amsterdamBuildKey, 3)
 	alloc := conf.GenesisAlloc{}
@@ -412,4 +421,101 @@ func TestEthereumBlockEndRemovesEmptySystemAddress(t *testing.T) {
 			return err
 		}))
 	}
+}
+
+type failingAccessListDB struct{ kv.RwDB }
+type failingAccessListTx struct{ kv.RwTx }
+
+func (db failingAccessListDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	tx, err := db.RwDB.BeginRw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return failingAccessListTx{tx}, nil
+}
+
+func (tx failingAccessListTx) Put(table string, key, value []byte) error {
+	if table == modules.BlockAccessLists {
+		return fmt.Errorf("injected access list write failure")
+	}
+	return tx.RwTx.Put(table, key, value)
+}
+
+func TestAmsterdamPayloadBodiesReopen(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir()
+	open := func(t testing.TB) kv.RwDB {
+		db, err := mdbx.NewMDBX(logv3.New()).Path(path).Label(kv.ChainDB).WithTableCfg(ethel.ChainTableCfg).Open(ctx)
+		require.NoError(t, err)
+		return db
+	}
+	bt := newAmsterdamBuildTestDB(t, open)
+	db := bt.api.db
+	defer func() { db.Close() }()
+	builder := NewEngineAPIv4(NewBlockChainAPI(bt.api))
+	root, slot := types.Hash{0x42}, hexutil.Uint64(5)
+	build, err := builder.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: bt.headHash}, &PayloadAttributesV4{
+		Timestamp: 2, PrevRandao: types.Hash{0x11}, SuggestedFeeRecipient: bt.coinbase,
+		Withdrawals:           []*Withdrawal{{Index: 1, ValidatorIndex: 2, Address: bt.coinbase, Amount: 3}},
+		ParentBeaconBlockRoot: &root, SlotNumber: &slot,
+	}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, build.PayloadID)
+	got, err := builder.GetPayloadV6(ctx, *build.PayloadID)
+	require.NoError(t, err)
+	payload := got.ExecutionPayload
+	engine := func() *EngineAPIv4 {
+		core := NewAPI(nil, db, bt.api.engine, nil, nil, bt.cfg)
+		v4 := NewEngineAPIv4(NewBlockChainAPI(core))
+		v4.SetStateAdapter(NewEngineStateAdapter(db, nil, bt.cfg, bt.api.engine).WithHeadMarker(true))
+		return v4
+	}
+	v4 := engine()
+	status, err := v4.NewPayloadV5(ctx, payload, []types.Hash{}, &root, got.ExecutionRequests)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, status.Status, statusString(status))
+	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		c, err := tx.Cursor(modules.BlockAccessLists)
+		require.NoError(t, err)
+		defer c.Close()
+		n, err := c.Count()
+		require.Zero(t, n)
+		return err
+	}))
+	// A failed list write must roll back the block and leave the staged payload retryable.
+	v4.v1.stateAdapter.db = failingAccessListDB{db}
+	require.ErrorContains(t, v4.v1.persistForkchoiceHead(payload.BlockHash), "injected access list write failure")
+	v4.v1.stateAdapter.db = db
+	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		hash, err := rawdb.ReadCanonicalHash(tx, uint64(payload.BlockNumber))
+		require.Zero(t, hash)
+		return err
+	}))
+	resp, err := v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: payload.BlockHash}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
+	db.Close()
+	db = open(t)
+	v4 = engine()
+	bodies, err := v4.GetPayloadBodiesByHashV2(ctx, []types.Hash{payload.BlockHash, {0xff}})
+	require.NoError(t, err)
+	require.Nil(t, bodies[1])
+	require.NotNil(t, bodies[0])
+	require.NotNil(t, bodies[0].BlockAccessList)
+	require.Equal(t, payload.BlockAccessList, *bodies[0].BlockAccessList)
+	require.Equal(t, payload.Withdrawals, bodies[0].Withdrawals)
+	require.Equal(t, payload.Transactions, bodies[0].Transactions)
+	byRange, err := v4.GetPayloadBodiesByRangeV2(ctx, payload.BlockNumber, 2)
+	require.NoError(t, err)
+	require.Equal(t, bodies[:1], byRange)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		hash, err := rawdb.ReadCanonicalHash(tx, uint64(payload.BlockNumber))
+		require.NoError(t, err)
+		return rawdb.DeleteBlockAccessList(tx, hash)
+	}))
+	missing, err := v4.GetPayloadBodiesByRangeV2(ctx, payload.BlockNumber, 1)
+	require.NoError(t, err)
+	require.Len(t, missing, 1)
+	require.Nil(t, missing[0].BlockAccessList)
+	require.Equal(t, payload.Transactions, missing[0].Transactions)
 }

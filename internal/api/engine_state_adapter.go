@@ -994,8 +994,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	if actualRequests, err = processEthereumBlockEnd(receipts, a.chainCfg, ibs, header, a.engine); err != nil {
 		return nil, executionError(ibs, err)
 	}
+	var accessList []byte
 	if specBAL {
-		if err := validateBlockAccessList(ibs.BlockAccessList(), header); err != nil {
+		accessList, err = checkedBlockAccessList(ibs.BlockAccessList(), header)
+		if err != nil {
 			return &enginePayloadExecutionResult{validationError: err}, nil
 		}
 	}
@@ -1181,6 +1183,11 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	storedHash, err := writeEnginePayloadBlock(tx, blk, receipts, withdrawals)
 	if err != nil {
 		return nil, err
+	}
+	if accessList != nil {
+		if err := rawdb.WriteBlockAccessList(tx, storedHash, accessList); err != nil {
+			return nil, fmt.Errorf("write block access list: %w", err)
+		}
 	}
 	engineHash := ethCompatibleBlockHash(blk, a.chainCfg)
 	if err := rawdb.WriteHeaderNumber(tx, engineHash, blockNum); err != nil {

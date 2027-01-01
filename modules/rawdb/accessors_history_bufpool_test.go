@@ -64,6 +64,7 @@ func TestDeleteBlockData(t *testing.T) {
 		{modules.Headers, blockKey},
 		{modules.HeaderTD, blockKey},
 		{modules.BlockBody, blockKey},
+		{modules.BlockAccessLists, hash[:]},
 		{modules.Receipts, numKey},
 		{modules.Senders, blockKey},
 	} {
@@ -98,6 +99,7 @@ func TestDeleteBlockData(t *testing.T) {
 		{modules.Headers, blockKey},
 		{modules.HeaderTD, blockKey},
 		{modules.BlockBody, blockKey},
+		{modules.BlockAccessLists, hash[:]},
 		{modules.Receipts, numKey},
 		{modules.Senders, blockKey},
 	} {

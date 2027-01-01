@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/bal"
@@ -33,6 +34,8 @@ import (
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // =============================================================================
@@ -635,6 +638,45 @@ func computeVersionedHash(commitment []byte) types.Hash {
 	return types.Hash(h)
 }
 
+// Standalone eth-el has no BlockChain backend. Resolve the Engine hash
+// through its height index and read the canonical body in the same snapshot.
+func (a *EngineStateAdapter) storedPayloadBody(ctx context.Context, number uint64, hash *types.Hash) (*ExecutionPayloadBodyV1, error) {
+	var body *ExecutionPayloadBodyV1
+	err := a.db.View(ctx, func(tx kv.Tx) error {
+		if hash != nil {
+			height := rawdb.ReadHeaderNumber(tx, *hash)
+			if height == nil {
+				return nil
+			}
+			number = *height
+		}
+		stored, err := rawdb.ReadCanonicalHash(tx, number)
+		if err != nil || stored == (types.Hash{}) {
+			return err
+		}
+		blk := rawdb.ReadBlock(tx, stored, number)
+		if blk == nil || (hash != nil && *hash != stored && *hash != ethCompatibleBlockHash(blk, a.chainCfg)) {
+			return nil
+		}
+		var withdrawals []*Withdrawal
+		raw, err := rawdb.ReadEngineWithdrawalsRLP(tx, stored, number)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			if err := rlp.DecodeBytes(raw, &withdrawals); err != nil {
+				return err
+			}
+		}
+		body = payloadBodyFromBlock(blk, withdrawals)
+		if a.chainCfg.UsesEIP7928AccessList(blockHeader(blk).Time) {
+			body.blockAccessList = append(hexutil.Bytes(nil), rawdb.ReadBlockAccessList(tx, stored)...)
+		}
+		return nil
+	})
+	return body, err
+}
+
 // GetPayloadBodiesByHashV1 returns execution payload bodies for the given block hashes.
 // engine_getPayloadBodiesByHashV1
 func (e *EngineAPIv4) GetPayloadBodiesByHashV1(ctx context.Context, hashes []types.Hash) ([]*ExecutionPayloadBodyV1, error) {
@@ -647,6 +689,16 @@ func (e *EngineAPIv4) GetPayloadBodiesByHashV1(ctx context.Context, hashes []typ
 	for i, hash := range hashes {
 		if overlay != nil {
 			if body := overlay.payloadBodyByHash(hash); body != nil {
+				results[i] = body
+				continue
+			}
+		}
+		if adapter := e.v1.stateAdapter; adapter != nil {
+			body, err := adapter.storedPayloadBody(ctx, 0, &hash)
+			if err != nil {
+				return nil, err
+			}
+			if body != nil {
 				results[i] = body
 				continue
 			}
@@ -681,6 +733,13 @@ func (e *EngineAPIv4) GetPayloadBodiesByRangeV1(ctx context.Context, start hexut
 		var body *ExecutionPayloadBodyV1
 		if overlay != nil {
 			body = overlay.payloadBodyByNumber(num)
+		}
+		if adapter := e.v1.stateAdapter; body == nil && adapter != nil {
+			var err error
+			body, err = adapter.storedPayloadBody(ctx, num, nil)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if body == nil {
 			if e.api == nil || e.api.api == nil || e.api.api.BlockChain() == nil {

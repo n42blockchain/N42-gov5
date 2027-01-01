@@ -21,21 +21,28 @@ import (
 
 	"github.com/n42blockchain/N42/common/bal"
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/crypto"
 )
 
 // validateBlockAccessList checks the EIP-7928 access list built by executing
 // an Amsterdam block: it must fit the size constraint of the block gas limit
 // and hash to the header's block access list hash.
 func validateBlockAccessList(list bal.BlockAccessList, header *block.Header) error {
+	_, err := checkedBlockAccessList(list, header)
+	return err
+}
+
+func checkedBlockAccessList(list bal.BlockAccessList, header *block.Header) ([]byte, error) {
 	if err := list.ValidateSize(header.GasLimit); err != nil {
-		return err
+		return nil, err
 	}
-	got, err := list.Hash()
+	raw, err := list.Encode()
 	if err != nil {
-		return fmt.Errorf("encode block access list: %w", err)
+		return nil, fmt.Errorf("encode block access list: %w", err)
 	}
+	got := crypto.Keccak256Hash(raw)
 	if want := header.BlockAccessListHash; want == nil || *want != got {
-		return fmt.Errorf("block access list hash mismatch: header %v, computed %s", want, got.Hex())
+		return nil, fmt.Errorf("block access list hash mismatch: header %v, computed %s", want, got.Hex())
 	}
-	return nil
+	return raw, nil
 }
