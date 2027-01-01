@@ -600,7 +600,8 @@ func (st *StateTransition) checkSetCodeTxShape() error {
 		return fmt.Errorf("%w (sender %v)", ErrSetCodeTxCreate, st.msg.From().Hex())
 	}
 	if len(st.msg.AuthList()) == 0 {
-		return fmt.Errorf("%w (sender %v)", ErrEmptyAuthList, st.msg.From().Hex())
+		// The words before %w are go-ethereum's.
+		return fmt.Errorf("EIP-7702 transaction with empty auth list: %w (sender %v)", ErrEmptyAuthList, st.msg.From().Hex())
 	}
 	return nil
 }

@@ -26,7 +26,6 @@ var (
 	errBlobTxMissingHashes       = errors.New("blob transaction missing blob hashes")
 	errBlobTxTooManyBlobs        = errors.New("blob transaction has too many blobs")
 	errBlobTxFeeCapTooLow        = errors.New("max fee per blob gas less than block blob gas fee")
-	errSetCodeTxEmptyAuthList    = errors.New("EIP-7702 transaction with empty auth list")
 	errBlobTxContractCreation    = errors.New("input string too short for common.Address, decoding into (types.BlobTx).To")
 	errSetCodeTxContractCreation = errors.New("input string too short for common.Address, decoding into (types.SetCodeTx).To")
 	errTxGasLimitTooHigh         = errors.New("transaction gas limit too high")
@@ -355,9 +354,8 @@ func validateExecutionPayloadTransaction(tx *transaction.Transaction, rules *par
 		if isContractCreation {
 			return errSetCodeTxContractCreation
 		}
-		if len(tx.AuthList()) == 0 {
-			return errSetCodeTxEmptyAuthList
-		}
+		// The state transition refuses an empty authorization list, after the
+		// chain id and the signature.
 	default:
 		return internalcore.ErrTxTypeNotSupported
 	}

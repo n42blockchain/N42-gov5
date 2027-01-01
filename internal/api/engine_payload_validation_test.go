@@ -84,32 +84,6 @@ func TestEnginePayloadRLPHeaderRespectsShanghaiCancunTimeTransitions(t *testing.
 	require.NotNil(t, postForkHeader.ExcessBlobGas)
 }
 
-func TestValidateExecutionPayloadTransactionsRejectsSetCodeEmptyAuthList(t *testing.T) {
-	t.Parallel()
-
-	to := types.HexToAddress("0x1234567890123456789012345678901234567890")
-	cfg := &params.ChainConfig{
-		ChainID:     big.NewInt(1),
-		LondonBlock: big.NewInt(0),
-		PragueTime:  big.NewInt(0),
-	}
-	tx := transaction.NewTx(&transaction.SetCodeTx{
-		ChainID:   uint256.NewInt(1),
-		Nonce:     1,
-		GasTipCap: uint256.NewInt(1),
-		GasFeeCap: uint256.NewInt(2),
-		Gas:       21000,
-		To:        &to,
-		Value:     uint256.NewInt(0),
-		V:         uint256.NewInt(0),
-		R:         uint256.NewInt(1),
-		S:         uint256.NewInt(1),
-	})
-
-	err := validateExecutionPayloadTransactions([]hexutil.Bytes{mustEncodeEthereumTx(t, tx)}, cfg, 1, 1, 1, 0, 30_000_000)
-	require.ErrorIs(t, err, errSetCodeTxEmptyAuthList)
-}
-
 func TestValidateExecutionPayloadTransactionsAllowsSetCodeInvalidMaxAuthorizationChainID(t *testing.T) {
 	t.Parallel()
 

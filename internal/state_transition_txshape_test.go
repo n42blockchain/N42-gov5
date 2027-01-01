@@ -123,6 +123,20 @@ func TestApplyTransactionRejectsMalformedSetCodeTx(t *testing.T) {
 			}
 		})
 	}
+
+	// The chain id comes before the empty list.
+	otherChain := func(tx *transaction.Transaction) *transaction.Transaction {
+		signed, err := transaction.SignTx(tx, transaction.LatestSignerForChainID(big.NewInt(1)), senderKey)
+		if err != nil {
+			t.Fatalf("SignTx: %v", err)
+		}
+		return signed
+	}
+	cfg := testStateTransitionChainConfig()
+	cfg.ChainID = big.NewInt(2)
+	if err := applyShapeTestTx(t, cfg, setCode(&recipient, nil), otherChain); !errors.Is(err, transaction.ErrInvalidChainId) {
+		t.Fatalf("err = %v, want %v", err, transaction.ErrInvalidChainId)
+	}
 }
 
 // A creation transaction's initcode is capped from Shanghai (EIP-3860) on
