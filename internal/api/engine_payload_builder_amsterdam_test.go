@@ -244,6 +244,19 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, status.Status, statusString(status))
 
+	bodies, err := v4.GetPayloadBodiesByHashV2(ctx, []types.Hash{payload.BlockHash})
+	require.NoError(t, err)
+	require.Len(t, bodies, 1)
+	require.NotNil(t, bodies[0])
+	require.NotNil(t, bodies[0].BlockAccessList)
+	require.Equal(t, payload.BlockAccessList, *bodies[0].BlockAccessList)
+	require.Equal(t, payload.Transactions, bodies[0].Transactions)
+	_, err = v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: payload.BlockHash}, nil, nil)
+	require.NoError(t, err)
+	byRange, err := v4.GetPayloadBodiesByRangeV2(ctx, payload.BlockNumber, 1)
+	require.NoError(t, err)
+	require.Equal(t, bodies, byRange)
+
 	// An access list that is not valid RLP, in a payload whose block hash
 	// commits to it: INVALID with a null latestValidHash, though the parent is
 	// known. A child of that payload names the last valid ancestor.

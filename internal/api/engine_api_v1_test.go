@@ -54,6 +54,8 @@ func TestSupportedEngineMethodsContainLegacyAndExchangeEndpoints(t *testing.T) {
 		"engine_forkchoiceUpdatedV4",
 		"engine_getPayloadBodiesByHashV1",
 		"engine_getPayloadBodiesByRangeV1",
+		"engine_getPayloadBodiesByHashV2",
+		"engine_getPayloadBodiesByRangeV2",
 		"engine_getBlobsBundleV1",
 		"engine_getBlobsV1",
 		"engine_getBlobsV2",

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
@@ -389,4 +390,34 @@ func TestBlobAndProofV1JSONMatchesEngineSchema(t *testing.T) {
 	if want := `{"blob":"0x01","proof":"0x02"}`; string(got) != want {
 		t.Fatalf("BlobAndProofV1 JSON = %s, want %s", got, want)
 	}
+}
+
+func TestPayloadBodiesV2WithoutAccessList(t *testing.T) {
+	cfg := &params.ChainConfig{ChainID: big.NewInt(7743)}
+	genesis := makePayloadBodiesTestBlock(types.Hash{}, 0, 1)
+	blk := makePayloadBodiesTestBlock(ethCompatibleBlockHash(genesis, cfg), 1, 2)
+	engine := NewEngineAPIv4(NewBlockChainAPI(&API{
+		bc: newPreciseChainStub(cfg, nil, genesis, blk), chainConfig: cfg, engineOverlay: newEngineOverlay(),
+	}))
+	ctx := context.Background()
+	unknown, err := engine.GetPayloadBodiesByHashV2(ctx, []types.Hash{{0xff}})
+	require.NoError(t, err)
+	require.Equal(t, []*ExecutionPayloadBodyV2{nil}, unknown)
+	got, err := engine.GetPayloadBodiesByRangeV2(ctx, 1, 2)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	data, err := json.Marshal(got[0])
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"blockAccessList":null`)
+	v1, err := engine.GetPayloadBodiesByRangeV1(ctx, 1, 1)
+	require.NoError(t, err)
+	data, err = json.Marshal(v1[0])
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "blockAccessList")
+	_, err = engine.GetPayloadBodiesByHashV2(ctx, make([]types.Hash, 1025))
+	requireEngineErrorCode(t, err, -38004)
+	_, err = engine.GetPayloadBodiesByRangeV2(ctx, 1, 1025)
+	requireEngineErrorCode(t, err, -38004)
+	_, err = engine.GetPayloadBodiesByRangeV2(ctx, 0, 1)
+	requireEngineErrorCode(t, err, -32602)
 }

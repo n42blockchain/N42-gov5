@@ -342,6 +342,7 @@ func (e *EngineAPIv4) newPayloadV4(
 		return e.v1.invalidPayloadStatus(engineRejectedAncestorReason, blk, blockHash, latestValidHash, body), nil
 	}
 	if amsterdam != nil && amsterdam.blockAccessListHash == nil {
+		body.blockAccessList = amsterdam.blockAccessList
 		if _, err := bal.Decode(amsterdam.blockAccessList); err != nil {
 			// engine_newPayloadV5 rule 3: null for this payload, while a
 			// descendant is still answered with the last valid ancestor.
@@ -701,6 +702,38 @@ type ExecutionPayloadBodyV1 struct {
 	Transactions      []hexutil.Bytes `json:"transactions"`
 	Withdrawals       []*Withdrawal   `json:"withdrawals"`
 	executionRequests []hexutil.Bytes
+	blockAccessList   hexutil.Bytes
+}
+
+// ExecutionPayloadBodyV2 includes the RLP list when retained. Before Amsterdam
+// and after pruning the field must be present as JSON null.
+type ExecutionPayloadBodyV2 struct {
+	*ExecutionPayloadBodyV1
+	BlockAccessList *hexutil.Bytes `json:"blockAccessList"`
+}
+
+func (e *EngineAPIv4) GetPayloadBodiesByHashV2(ctx context.Context, hashes []types.Hash) ([]*ExecutionPayloadBodyV2, error) {
+	return payloadBodiesV2(e.GetPayloadBodiesByHashV1(ctx, hashes))
+}
+
+func (e *EngineAPIv4) GetPayloadBodiesByRangeV2(ctx context.Context, start, count hexutil.Uint64) ([]*ExecutionPayloadBodyV2, error) {
+	return payloadBodiesV2(e.GetPayloadBodiesByRangeV1(ctx, start, count))
+}
+
+func payloadBodiesV2(bodies []*ExecutionPayloadBodyV1, err error) ([]*ExecutionPayloadBodyV2, error) {
+	if err != nil {
+		return nil, err
+	}
+	results := make([]*ExecutionPayloadBodyV2, len(bodies))
+	for i, body := range bodies {
+		if body != nil {
+			results[i] = &ExecutionPayloadBodyV2{ExecutionPayloadBodyV1: body}
+			if body.blockAccessList != nil {
+				results[i].BlockAccessList = &body.blockAccessList
+			}
+		}
+	}
+	return results, nil
 }
 
 func cloneExecutionPayloadBody(body *ExecutionPayloadBodyV1) *ExecutionPayloadBodyV1 {
@@ -711,6 +744,7 @@ func cloneExecutionPayloadBody(body *ExecutionPayloadBodyV1) *ExecutionPayloadBo
 		Transactions:      cloneHexutilBytesList(body.Transactions),
 		Withdrawals:       clonePayloadBodyWithdrawals(body.Withdrawals),
 		executionRequests: cloneHexutilBytesList(body.executionRequests),
+		blockAccessList:   append(hexutil.Bytes(nil), body.blockAccessList...),
 	}
 }
 
