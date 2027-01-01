@@ -18,6 +18,9 @@ import (
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
+// rangePlaceWait is how long a bodies_by_range/1 request waits for a place.
+const rangePlaceWait = 2 * time.Second
+
 // bodiesByRangeRPCHandler looks up the requested blocks from the database from a given start block.
 func (s *Service) bodiesByRangeRPCHandler(ctx context.Context, msg interface{}, stream libp2pcore.Stream) error {
 	ctx, span := trace.StartSpan(ctx, "sync.BodiesByRangeHandler")
@@ -44,6 +47,20 @@ func (s *Service) bodiesByRangeRPCHandler(ctx context.Context, msg interface{}, 
 		}
 		return err
 	}
+
+	// The answers have the places of /2, one count for both. A requester that asks for
+	// its next range at once may come before the place of its last one is free.
+	pid := stream.Conn().RemotePeer()
+	release, ok := v11RangeQuota.acquire(pid, s.ListedMember(pid))
+	for end := time.Now().Add(rangePlaceWait); !ok; release, ok = v11RangeQuota.acquire(pid, s.ListedMember(pid)) {
+		if time.Now().After(end) || ctx.Err() != nil {
+			// Other clients go by the word "busy" to ask again later: keep it.
+			s.writeErrorResponseToStream(responseCodeServerError, "server busy", stream)
+			return nil
+		}
+		time.Sleep(fetchRoomRetry)
+	}
+	defer release()
 
 	// Check if requested range is within available history (EIP-4444).
 	if s.cfg.earliestBlock != nil {

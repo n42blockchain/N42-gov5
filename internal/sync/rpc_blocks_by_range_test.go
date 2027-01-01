@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/libp2p/go-libp2p/core/protocol"
@@ -243,5 +244,51 @@ func TestBodiesByRangeAheadRequestIsRefusedWithoutScoring(t *testing.T) {
 				t.Fatalf("bad responses = %d, scored=%v want %v", n, scored, tc.wantScored)
 			}
 		})
+	}
+}
+
+// Both versions of the range protocol take their places from one count: a peer that has
+// its places on /2 gets none on /1, and one that waits gets the next that is free.
+func TestBodiesByRangeSharesThePlacesOfV2(t *testing.T) {
+	for _, free := range []bool{false, true} {
+		svc, fp := newRangeTestService(t, 100)
+		chain := newRangeChainStub(100)
+		chain.byNumber[1] = syncTSmallBlock(1)
+		svc.cfg.chain = chain
+		client, server := connectedStreamServer(t, fp)
+		defer client.Close()
+		defer server.Close()
+		if err := server.SetProtocol(protocol.ID(p2p.RPCBodiesDataTopicV1 + fp.Encoding().ProtocolSuffix())); err != nil {
+			t.Fatal(err)
+		}
+		pid := server.Conn().RemotePeer()
+		for i := 0; i < 2; i++ {
+			release, ok := v11RangeQuota.acquire(pid, true)
+			if !ok {
+				t.Fatal("no place on /2")
+			}
+			if free && i == 0 {
+				time.AfterFunc(200*time.Millisecond, release)
+			} else {
+				defer release()
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- svc.bodiesByRangeRPCHandler(context.Background(), rangeReq(1, 1, 1), server) }()
+		code, msg, err := ReadStatusCode(client, fp.Encoding())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !free && msg != "server busy" {
+			t.Fatalf("refused with %q", msg)
+		}
+		if served := code == responseCodeSuccess; served != free {
+			t.Fatalf("code %d with a place free: %v", code, free)
+		}
+		client.Close()
+		<-done
+		if n, _ := fp.Peers().Scorers().BadResponsesScorer().Count(pid); n != 0 {
+			t.Fatalf("the requester is scored: %d", n)
+		}
 	}
 }
