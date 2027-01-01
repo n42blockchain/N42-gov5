@@ -43,7 +43,6 @@ import (
 	jmtstore "github.com/n42blockchain/N42/lib/jmt/store"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/layered"
-	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/lthash"
 	"github.com/n42blockchain/N42/lib/qmdb"
 	verklestore "github.com/n42blockchain/N42/lib/verkle/store"
@@ -242,10 +241,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 	// The aggregate commit cost is derived from Update wall time minus the
 	// BeginRw wait and closure time. It includes page reclamation, writes and
 	// sync, not just fsync.
-	_, directMDBX := bc.ChainDB.(*mdbx.MdbxKV)
-	earlyWriteback := directMDBX && mdbx.EarlyWritebackEnabled() && len(concreteBlock.Transactions()) >= 2048
-	var dEarlyWriteback time.Duration
-	var earlyWritebackRequests int
 	var (
 		tUpdateStart  = time.Now()
 		tClosureStart time.Time
@@ -308,25 +303,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 				g = qmdbWriteGetterForTest(g)
 			}
 			bc.qmdbRootComputer.SetCold(g)
-		}
-		startWriteback := func() error {
-			if !earlyWriteback {
-				return nil
-			}
-			native, ok := tx.(*mdbx.MdbxTx)
-			if !ok {
-				return nil
-			}
-			started := time.Now()
-			requested, err := native.StartWriteback()
-			dEarlyWriteback += time.Since(started)
-			if requested {
-				earlyWritebackRequests++
-			}
-			if err != nil {
-				return fmt.Errorf("early data writeback for block %d: %w", blockNumber.Uint64(), err)
-			}
-			return nil
 		}
 		// Reject an in-flight leader candidate before touching receipts, logs,
 		// changesets, or any other append-only table. The applied head can move
@@ -419,9 +395,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			}
 			dState = time.Since(tPhase)
 			nAccts, nSlots = plainWriter.ChangedCounts()
-			if err := startWriteback(); err != nil {
-				return err
-			}
 			tPhase = time.Now()
 			// A prior attempt at this height (hotstuff view-change re-production,
 			// a competing same-height proposal, or a reorg re-import) may have
@@ -475,9 +448,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			}
 			dChgHistory = time.Since(tSub)
 			dChangeset = time.Since(tPhase)
-			if err := startWriteback(); err != nil {
-				return err
-			}
 		}
 
 		// Flush JMT dirty nodes into the current MDBX transaction and persist root.
@@ -622,9 +592,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 				return fmt.Errorf("flushing QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dQMDBFlush = time.Since(tPhase)
-			if err := startWriteback(); err != nil {
-				return err
-			}
 			tPhase = time.Now()
 			// EvictFlushed / TakeUndo / CommitFlushed run AFTER this tx commits
 			// (below, outside the Update): running them here consumed the undo
@@ -801,9 +768,6 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			"root2", dRoot2,
 			"qflush", dQMDBFlush, "qmeta", dQMDBMeta, "snap", dSnapshot,
 			"commit", dCommit, "post", dPost, "total", dTotal,
-		}
-		if earlyWriteback {
-			fields = append(fields, "earlyWriteback", dEarlyWriteback, "earlyWritebackRequests", earlyWritebackRequests)
 		}
 		// Distinct accounts and slots the block changed. The commit cost is set
 		// by this COUNT, not by the byte volume: every account update is keyed
