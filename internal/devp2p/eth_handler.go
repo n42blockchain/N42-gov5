@@ -212,10 +212,9 @@ func (h *EthHandler) currentForkID(head *n42block.Header) forkID {
 }
 
 // runPeer is called by the p2p server for each new peer connection. version is
-// the negotiated eth protocol version (68 or 69) — it selects the Status wire
-// layout for the handshake; all other messages (GetBlockHeaders/Bodies etc.) are
-// identical across eth/68-69 since eth/66's request-id wrapping, so they need no
-// branching.
+// the negotiated eth protocol version — it selects the Status wire layout for the
+// handshake and the form of the receipts; the other messages are identical from
+// eth/68 to eth/71.
 func (h *EthHandler) runPeer(peer *gethp2p.Peer, rw gethp2p.MsgReadWriter, version uint) error {
 	log.Info("devp2p peer connected", "id", peer.ID().String()[:16], "name", peer.Name(), "eth", version)
 

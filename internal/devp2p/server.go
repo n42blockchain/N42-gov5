@@ -82,11 +82,8 @@ func NewServer(cfg ServerConfig, handler *EthHandler) *Server {
 
 // Start starts the devp2p server.
 func (s *Server) Start() error {
-	// Advertise eth/68 and eth/69 (eth69.ProtocolVersions). eth/70 (EIP-7975
-	// partial receipts) and eth/71 (EIP-7928 BALs) are not implemented to spec
-	// and are not offered; geth, reth and erigon all speak eth/69.
-	// A large share of mainnet peers still speak
-	// only older versions; advertising only the latest drops them at the
+	// Advertise eth/71, eth/69 and eth/68 (eth69.ProtocolVersions). A large share
+	// of mainnet peers still speak only older versions; advertising only the latest drops them at the
 	// Status handshake (their eth/68 Status mis-decodes as eth/69), starving block
 	// download. RLPx negotiates the highest COMMON eth version per peer and runs
 	// that Protocol's Run; runPeer receives the negotiated version and encodes/

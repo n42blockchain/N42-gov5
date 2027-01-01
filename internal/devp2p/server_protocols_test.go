@@ -19,7 +19,7 @@ func TestServerAdvertisesEth69And68Only(t *testing.T) {
 		version uint
 		length  uint64
 	}
-	want := []cap{{"eth", 69, 18}, {"eth", 68, 17}}
+	want := []cap{{"eth", 71, 20}, {"eth", 69, 18}, {"eth", 68, 17}}
 	if len(protos) != len(want) {
 		t.Fatalf("got %d eth protocols, want %d", len(protos), len(want))
 	}
@@ -28,9 +28,9 @@ func TestServerAdvertisesEth69And68Only(t *testing.T) {
 		if got != want[i] {
 			t.Fatalf("protocol %d = %+v, want %+v", i, got, want[i])
 		}
-		// Codes at or above Length are rejected by the p2p layer, so no
-		// advertised version can carry the eth/71 BAL messages.
-		if uint64(eth69.GetBlockAccessListsMsg) < p.Length {
+		// Codes at or above Length are rejected by the p2p layer, so only
+		// eth/71 can carry the block access list messages.
+		if p.Version < eth69.ETH71 && uint64(eth69.GetBlockAccessListsMsg) < p.Length {
 			t.Fatalf("eth/%d admits GetBlockAccessLists", p.Version)
 		}
 	}
