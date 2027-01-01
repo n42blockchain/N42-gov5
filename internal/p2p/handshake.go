@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,6 +14,13 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/internal/p2p/peers/peerdata"
+)
+
+const (
+	// leftLinkSettle is how long a link may outlive another one of its peer.
+	leftLinkSettle = time.Second
+	// leftLinkInterval is the least time between two such closes for one peer.
+	leftLinkInterval = 20 * time.Second
 )
 
 // timeForStatus is the maximum time to wait for a status request from an inbound peer.
@@ -170,6 +179,7 @@ func (s *Service) AddDisconnectionHandler(handler func(ctx context.Context, id p
 			go func() {
 				// Exit early if we are still connected to the peer.
 				if net.Connectedness(conn.RemotePeer()) == network.Connected {
+					s.closeLeftLinks(net, conn.RemotePeer())
 					return
 				}
 				priorState, err := s.peers.ConnectionState(conn.RemotePeer())
@@ -189,4 +199,61 @@ func (s *Service) AddDisconnectionHandler(handler func(ctx context.Context, id p
 			}()
 		},
 	})
+}
+
+// leftLinks is what closeLeftLinks keeps of a peer.
+type leftLinks struct {
+	conns []network.Conn // left when a link closed; nil when no close waits
+	next  time.Time      // earliest time of the next close
+}
+
+// closeLeftLinks closes the links that pid still has after one of them closed,
+// so that it is dialed again and both sides start anew. Pubsub forgets the
+// topics a peer announced when a link that carried them closes, and the peer
+// announces them only once a link. It acts once in leftLinkInterval for each
+// peer: a call inside it waits, one at a time, and does nothing if the links
+// that were left are gone by then.
+func (s *Service) closeLeftLinks(net network.Network, pid peer.ID) {
+	conns := net.ConnsToPeer(pid)
+	if len(conns) == 0 {
+		return
+	}
+	now := time.Now()
+	s.leftLinksLock.Lock()
+	maps.DeleteFunc(s.leftLinks, func(_ peer.ID, l *leftLinks) bool { return l.conns == nil && now.After(l.next) })
+	l := s.leftLinks[pid]
+	if l == nil {
+		l = new(leftLinks)
+		if s.leftLinks == nil {
+			s.leftLinks = make(map[peer.ID]*leftLinks)
+		}
+		s.leftLinks[pid] = l
+	}
+	waits := l.conns != nil
+	l.conns = conns
+	wait := max(leftLinkSettle, l.next.Sub(now))
+	s.leftLinksLock.Unlock()
+	if waits {
+		return
+	}
+
+	select {
+	case <-time.After(wait):
+	case <-s.ctx.Done():
+		return
+	}
+	s.leftLinksLock.Lock()
+	conns, l.conns = l.conns, nil
+	stands := slices.ContainsFunc(conns, func(c network.Conn) bool { return !c.IsClosed() })
+	if stands {
+		l.next = time.Now().Add(leftLinkInterval)
+	}
+	s.leftLinksLock.Unlock()
+	if !stands {
+		return
+	}
+	log.Info("Closing the other links of a peer that lost one, to start anew", "peer", pid, "links", len(conns))
+	if err := s.Disconnect(pid); err != nil {
+		log.Debug("Could not close the links of a peer", "peer", pid, "err", err)
+	}
 }
