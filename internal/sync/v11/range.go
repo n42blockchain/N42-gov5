@@ -29,6 +29,13 @@ type RangeSource interface {
 	Digest() [4]byte
 }
 
+// ByteCounter is a RangeSource that bounds the bytes to one peer: Room reports
+// whether a further block may be read, Count takes the length of one.
+type ByteCounter interface {
+	Room() bool
+	Count(bytes uint64)
+}
+
 // EncodeBlockPayload RLP-encodes a block for a chunk and enforces the
 // block cap.
 func EncodeBlockPayload(b block.IBlock) ([]byte, error) {
@@ -46,7 +53,8 @@ func EncodeBlockPayload(b block.IBlock) ([]byte, error) {
 // is gone) and returns the END it sent: committed canonical blocks (or
 // headers) contiguous and parent-linked from req.Start, stopping before a
 // payload that would exceed the byte budget (the first is always sent), at
-// the committed head (CANONICAL_END) or at a missing or unlinked block or a
+// the committed head (CANONICAL_END), when a ByteCounter has no more room after
+// the first (RATE_LIMITED), or at a missing or unlinked block or a
 // body below the earliest held (NOT_AVAILABLE).
 func ServeRangeV2(src RangeSource, req syncwire.RangeRequest, write func([]byte) bool) syncwire.RangeEnd {
 	return ServeRangeV2Within(src, req, syncwire.MaxRangeReplyBytes, write)
@@ -61,11 +69,16 @@ func ServeRangeV2Within(src RangeSource, req syncwire.RangeRequest, own uint64, 
 	budget := req.MaxBytesOrDefault()
 	head := src.CommittedHead()
 	digest := src.Digest()
+	counter, counted := src.(ByteCounter)
 	last := req.Start + req.Count - 1
 	var prev [32]byte
 	for n := req.Start; n <= last; n++ {
 		if n > head {
 			end.Reason = syncwire.ReasonCanonicalEnd
+			break
+		}
+		if counted && n > req.Start && !counter.Room() {
+			end.Reason = syncwire.ReasonRateLimited
 			break
 		}
 		var payload []byte
@@ -107,6 +120,9 @@ func ServeRangeV2Within(src RangeSource, req syncwire.RangeRequest, own uint64, 
 		if n > req.Start && total > budget || n > req.Start+1 && total > own {
 			end.Reason = syncwire.ReasonByteBudget
 			break
+		}
+		if counted {
+			counter.Count(uint64(len(payload)))
 		}
 		if !write(syncwire.AppendChunk(nil, syncwire.CodeSuccess, &digest, payload)) {
 			return end

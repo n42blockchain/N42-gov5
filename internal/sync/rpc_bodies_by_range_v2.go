@@ -67,14 +67,29 @@ func (c chainRangeSource) Digest() (d [4]byte) {
 	return d
 }
 
+// peerRangeSource counts the bytes of an answer to pid (v11.ByteCounter).
+type peerRangeSource struct {
+	chainRangeSource
+	ctx context.Context
+	pid peer.ID
+}
+
+func (c peerRangeSource) Room() bool         { return c.s.rateLimiter.waitAnswerRoom(c.ctx, c.pid) }
+func (c peerRangeSource) Count(bytes uint64) { c.s.rateLimiter.addAnswer(c.pid, bytes) }
+
 // bodiesByRangeV2Handler is the stream handler of /2.
-func (s *Service) bodiesByRangeV2Handler(_ context.Context, pid peer.ID, raw []byte, stream network.Stream) {
+func (s *Service) bodiesByRangeV2Handler(ctx context.Context, pid peer.ID, raw []byte, stream network.Stream) {
 	req, err := syncwire.DecodeRangeRequest(raw)
 	if err != nil {
 		writeV11(stream, syncwire.AppendError(nil, syncwire.CodeInvalidRequest, err.Error()))
 		return
 	}
-	end := v11.ServeRangeV2(chainRangeSource{s}, req, func(b []byte) bool { return writeV11(stream, b) })
+	src := peerRangeSource{chainRangeSource{s}, ctx, pid}
+	if !src.Room() {
+		writeV11(stream, syncwire.AppendError(nil, syncwire.CodeRateLimited, v11RetryAfterMs))
+		return
+	}
+	end := v11.ServeRangeV2(src, req, func(b []byte) bool { return writeV11(stream, b) })
 	log.Info("bodies-by-range/2: served", "peer", shortPeer(pid), "start", req.Start, "count", req.Count,
 		"headersOnly", req.HeadersOnly(), "next", end.Next, "bytes", end.ServedBytes, "reason", end.Reason)
 }

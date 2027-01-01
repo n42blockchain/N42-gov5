@@ -62,7 +62,7 @@ func TestAnswersByHashHavePlaces(t *testing.T) {
 		_ = from.Close()
 		start = time.Now()
 		from, _, _ = ask(x, pid, b.Hash())
-		require.Equal(t, blockByHashMissCode(), code(from), "peer %s", pid)
+		require.Equal(t, responseCodeServerError, code(from), "peer %s", pid)
 		require.GreaterOrEqual(t, time.Since(start), hashAnswerWait)
 		_ = from.Close()
 	}

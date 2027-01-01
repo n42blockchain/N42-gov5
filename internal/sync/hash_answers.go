@@ -28,7 +28,7 @@ const (
 	// listed member is made whatever the others hold.
 	maxAnswerBodies     = 8
 	maxPeerAnswerBodies = 2
-	// hashAnswerWait is how long a request waits for a place.
+	// hashAnswerWait is how long a request waits for a place and for bytes of its peer.
 	hashAnswerWait = 2 * time.Second
 	// hashAnswerStall is how long an answer waits for its peer to read on. It is
 	// more than longFetchWait: a peer that waits for its own room so long may be cut

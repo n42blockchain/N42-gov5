@@ -242,12 +242,19 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 	// Profile 1: ranges are committed-only. A number above the committed head
 	// is answered as not stored (prefix served, or the usual miss error).
 	ceiling, capped := s.committedServeCeiling()
+	pid := stream.Conn().RemotePeer()
 	for ; startSlot.Cmp(endSlot) <= 0; startSlot = new(uint256.Int).AddUint64(startSlot, step) {
 		var b types.IBlock
 		var err error
 		if capped && startSlot.GtUint64(ceiling) {
 			log.Debug("bodies-by-range: request runs past the committed head, not serving above it",
 				"at", startSlot.Uint64(), "committed", ceiling)
+		} else if !s.rateLimiter.waitAnswerRoom(ctx, pid) {
+			log.Debug("bodies-by-range: the peer's bytes are spent", "peer", pid, "blocks", reply.blocks)
+			if reply.blocks == 0 {
+				s.writeErrorResponseToStream(responseCodeServerError, "server busy", stream)
+			}
+			return errRangeTruncated
 		} else {
 			b, err = s.cfg.chain.GetBlockByNumber(startSlot)
 		}
@@ -307,6 +314,7 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 				"blocks", reply.blocks, "bytes", reply.bytes, "next", b.Number64().Uint64())
 			return errRangeTruncated
 		}
+		s.rateLimiter.addAnswer(pid, uint64(len(data)))
 		if chunkErr := s.chunkEncodedBlockWriter(stream, b, data); chunkErr != nil {
 			log.Debug("Could not send a chunked response", "err", chunkErr)
 			// After a prefix the stream is cut mid-chunk or dead: an error

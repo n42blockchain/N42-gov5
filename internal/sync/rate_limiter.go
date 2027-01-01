@@ -1,10 +1,12 @@
 package sync
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/pkg/errors"
 	"github.com/trailofbits/go-mutexasserts"
 
@@ -20,6 +22,13 @@ const leakyBucketPeriod = 1 * time.Second
 
 // rpcLimiterTopic is a synthetic topic used to validate all incoming RPC requests.
 const rpcLimiterTopic = "rpc-limiter-topic"
+
+// answerBytesTopic is a synthetic topic for the block bytes sent to one peer, by hash
+// and in ranges, at most answerBytesPerSecond.
+const (
+	answerBytesTopic     = "answer-bytes-topic"
+	answerBytesPerSecond = 64 << 20
+)
 
 type limiter struct {
 	limiterMap map[string]*leakybucket.Collector
@@ -60,6 +69,7 @@ func newRateLimiter(p2pProvider p2p.P2P) *limiter {
 	topicMap[addEncoding(p2p.RPCBodiesDataTopicV1)] = newDefaultCollector(allowedBlocksPerSecond, allowedBlocksBurst, blockLimiterPeriod)
 	topicMap[addEncoding(p2p.RPCHeadersDataTopicV1)] = newDefaultCollector(allowedBlocksPerSecond, allowedBlocksBurst, blockLimiterPeriod)
 	topicMap[rpcLimiterTopic] = newDefaultCollector(5, defaultBurstLimit*2, leakyBucketPeriod)
+	topicMap[answerBytesTopic] = newDefaultCollector(answerBytesPerSecond, answerBytesPerSecond, time.Second)
 
 	return &limiter{limiterMap: topicMap, p2p: p2pProvider}
 }
@@ -166,6 +176,31 @@ func (l *limiter) addRawStream(stream network.Stream) {
 		return
 	}
 	collector.Add(stream.Conn().RemotePeer().String(), 1)
+}
+
+// answerRoom reports whether the next block may be read for pid: half of its bytes are
+// left. Less isn't enough, since what goes over the whole isn't counted. For the same
+// reason it is no hard bound: with blocks longer than what is left the rate is higher.
+func (l *limiter) answerRoom(pid peer.ID) bool {
+	c, err := l.topicCollector(answerBytesTopic)
+	return err == nil && c.Remaining(pid.String()) >= c.Capacity()/2
+}
+
+// waitAnswerRoom waits hashAnswerWait at most for answerRoom.
+func (l *limiter) waitAnswerRoom(ctx context.Context, pid peer.ID) bool {
+	for end := time.Now().Add(hashAnswerWait); !l.answerRoom(pid); time.Sleep(fetchRoomRetry) {
+		if time.Now().After(end) || ctx.Err() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// addAnswer counts a block of size bytes for pid.
+func (l *limiter) addAnswer(pid peer.ID, size uint64) {
+	if c, err := l.topicCollector(answerBytesTopic); err == nil {
+		c.Add(pid.String(), int64(size))
+	}
 }
 
 // free releases all collectors and clears the limiter map.

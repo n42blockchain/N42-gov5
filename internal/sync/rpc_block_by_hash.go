@@ -64,8 +64,9 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 }
 
 // serveBlockByHash is blockByHashStreamHandler on profile 1: the answers have places
-// (hashAnswers), taken before the block is read, and a time by their length. Whether
-// the block is here is looked up first, so to say no takes no place.
+// (hashAnswers), taken before the block is read, and a time by their length, and their
+// bytes are counted with those of the ranges. Whether the block is here is looked up
+// first, so to say no takes no place, and has another code than to be busy.
 func (s *Service) serveBlockByHash(stream network.Stream, hash types.Hash) {
 	SetStreamWriteDeadline(stream, defaultWriteDuration)
 	missing := func() {
@@ -78,15 +79,19 @@ func (s *Service) serveBlockByHash(stream network.Stream, hash types.Hash) {
 	}
 	pid := stream.Conn().RemotePeer()
 	member, full := s.ListedMember(pid), s.bodies.full()
-	place := s.hashAnswers.enter(pid, member, full)
-	for end := time.Now().Add(hashAnswerWait); place == nil; {
+	var place *hashAnswer
+	for end := time.Now().Add(hashAnswerWait); ; time.Sleep(fetchRoomRetry) {
+		// Both at once: a request that waited for a place has to have the bytes then.
+		if s.rateLimiter.answerRoom(pid) {
+			if place = s.hashAnswers.enter(pid, member, full); place != nil {
+				break
+			}
+		}
 		if time.Now().After(end) || s.ctx.Err() != nil {
 			log.Debug("block by hash: no place for the answer", "hash", hash.Hex()[:12], "peer", pid)
-			writeErrorResponseToStream(blockByHashMissCode(), "too many answers are being sent", stream, s.cfg.p2p)
+			writeErrorResponseToStream(responseCodeServerError, "server busy", stream, s.cfg.p2p)
 			return
 		}
-		time.Sleep(fetchRoomRetry)
-		place = s.hashAnswers.enter(pid, member, full)
 	}
 	defer s.hashAnswers.leave(place)
 	blk, err := s.cfg.chain.GetBlockByHash(hash)
@@ -94,7 +99,10 @@ func (s *Service) serveBlockByHash(stream network.Stream, hash types.Hash) {
 		missing()
 		return
 	}
-	s.sendBlockByHash(stream, hash, blk, func(size uint64) { s.hashAnswers.set(place, size) })
+	s.sendBlockByHash(stream, hash, blk, func(size uint64) {
+		s.hashAnswers.set(place, size)
+		s.rateLimiter.addAnswer(pid, size)
+	})
 }
 
 // sendBlockByHash sends the answer and gives it a time by its length, which made gets.
