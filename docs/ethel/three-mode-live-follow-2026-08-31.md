@@ -26,8 +26,14 @@ the Engine API is what lets the node run without a JWT secret.
 | live window | 07:57:24–07:58:26 | 08:48:15–08:49:17 | 09:00:55–09:01:57 |
 | head over the window | 25,873,896 → 25,873,917 | 25,874,166 → 25,874,171 (+5) | 25,874,229 → 25,874,235 (+6) |
 | `lag` after every import | 0 | 0 | 0 |
-| state/receipt root mismatches | 0 | 0 | 0 |
+| receipts root mismatches | 0 | 0 | 0 |
+| state root mismatches | not computed | not computed | 0 |
 | `level=error` lines | 0 | 0 | 0 |
+
+Corrected 2027-01-02: minimal and full do NOT compute the state root of a new
+block. They keep no trie, take the root from the header and check gas, receipts
+root and logs bloom. Only archive computed state roots in this test, one per
+batch.
 
 minimal's window opened while it was still 18 blocks short, so its +21 covers
 the last of catch-up and then the live cadence; full and archive were already

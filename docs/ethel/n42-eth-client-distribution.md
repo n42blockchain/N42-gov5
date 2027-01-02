@@ -70,6 +70,10 @@ transactions, **cannot** answer historical queries.
 **No leaves journal, no PlainState rebuild.** The snapshot tier
 IS the historical state up to H₀; the warm tier is the delta.
 
+The state root of a new block is not computed in this mode, as there is no trie:
+it is taken from the header. The snapshot files hold no keys (a 4-byte
+fingerprint and the value per entry), so the root can't be rebuilt from them.
+
 ### What `minimal` can do
 
 - `eth_blockNumber`, `eth_getBlockByNumber` *headers only*
