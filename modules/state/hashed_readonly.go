@@ -140,6 +140,18 @@ func (r *HashedStateReader) ReadAccountStorage(address types.Address, key *types
 	return enc, nil
 }
 
+// HasStorage reports whether the hashed tables hold any slot of address.
+func (r *HashedStateReader) HasStorage(address types.Address) (bool, error) {
+	c, err := r.tx.Cursor(modules.HashedStorage)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	addrHash := r.cache.AddrHash(address)
+	k, _, err := c.Seek(addrHash[:])
+	return err == nil && bytes.HasPrefix(k, addrHash[:]), err
+}
+
 func (r *HashedStateReader) ReadAccountCode(address types.Address, codeHash types.Hash) ([]byte, error) {
 	if bytes.Equal(codeHash[:], emptyCodeHashBytes) {
 		return nil, nil

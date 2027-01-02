@@ -98,3 +98,33 @@ func TestHashedHistoricalReaderReportsCursorInitError(t *testing.T) {
 		t.Fatalf("ReadAccountData error = %v, want %v", err, wantErr)
 	}
 }
+
+// A contract may not be created at an address with storage (EIP-7610), at
+// whatever slot that is.
+func TestHashedStateReaderFindsAnyStorage(t *testing.T) {
+	modules.N42Init()
+	prev := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prev })
+	db := memdb.NewTestDB(t)
+	tx, err := db.BeginRw(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	with, without := types.Address{1}, types.Address{2}
+	for _, addr := range []types.Address{with, without} {
+		acc := account.StateAccount{Initialised: true, Balance: *uint256.NewInt(1), CodeHash: types.Hash(emptyCodeHashBytes)}
+		if err := tx.Put(modules.HashedAccounts, crypto.Keccak256(addr[:]), acc.MarshalV2()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := append(crypto.Keccak256(with[:]), crypto.Keccak256(types.Hash{31: 77}.Bytes())...)
+	if err := tx.Put(modules.HashedStorage, key, []byte{5}); err != nil {
+		t.Fatal(err)
+	}
+	ibs := New(NewHashedStateReader(tx))
+	if !ibs.HasNonEmptyStorage(with) || ibs.HasNonEmptyStorage(without) {
+		t.Fatalf("storage found: %v, %v; want true, false", ibs.HasNonEmptyStorage(with), ibs.HasNonEmptyStorage(without))
+	}
+}

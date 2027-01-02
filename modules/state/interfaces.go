@@ -95,6 +95,12 @@ type StorageEnumerator interface {
 	ForEachStorage(addr types.Address, f func(slot types.Hash, value []byte) bool) error
 }
 
+// StorageProber is for readers that know whether an account has storage but not
+// the slots themselves, as those of the hashed tables. EIP-7610 asks no more.
+type StorageProber interface {
+	HasStorage(addr types.Address) (bool, error)
+}
+
 // ErrNoStorageEnumeration is returned by a ForEachStorage implementation that
 // declares the interface but cannot actually scan right now — typically a
 // reader wrapping a bare kv.Getter (no cursors) or delegating to an inner
