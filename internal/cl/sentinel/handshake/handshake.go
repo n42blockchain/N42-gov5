@@ -56,19 +56,12 @@ type HandShaker struct {
 }
 
 func New(ctx context.Context, ethClock eth_clock.EthereumClock, beaconConfig *clparams.BeaconChainConfig, handler http.Handler, peerDasStateReader peerdasstate.PeerDasStateReader) *HandShaker {
-	// Compute initial fork digest so the status message is never all-zeros.
-	// Without this, peers connecting before SetStatus is called see a genesis-like
-	// status and may request blocks we cannot serve.
-	initialStatus := &cltypes.Status{}
-	if forkDigest, err := ethClock.CurrentForkDigest(); err == nil {
-		initialStatus.ForkDigest = forkDigest
-	}
 	return &HandShaker{
 		ctx:                ctx,
 		handler:            handler,
 		ethClock:           ethClock,
 		beaconConfig:       beaconConfig,
-		status:             initialStatus,
+		status:             &cltypes.Status{},
 		peerDasStateReader: peerDasStateReader,
 	}
 }
@@ -81,10 +74,6 @@ func (h *HandShaker) SetStatus(status *cltypes.Status) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.set = true
-
-	if status.ForkDigest != [4]byte{} {
-		h.status.ForkDigest = status.ForkDigest
-	}
 
 	if status.FinalizedRoot != [32]byte{} {
 		h.status.FinalizedRoot = status.FinalizedRoot
@@ -112,6 +101,10 @@ func (h *HandShaker) Status() *cltypes.Status {
 
 	// copy the status and add the earliest available slot
 	status := *h.status
+	// The digest is the one of now: a fork can pass without a new head.
+	if digest, err := h.ethClock.CurrentForkDigest(); err == nil {
+		status.ForkDigest = digest
+	}
 	if curEpoch := h.ethClock.GetCurrentEpoch(); curEpoch >= h.beaconConfig.FuluForkEpoch {
 		// get earliest available slot after fulu fork
 		earliestAvailableSlot := h.peerDasStateReader.GetEarliestAvailableSlot()

@@ -128,11 +128,6 @@ func (c *ConsensusHandlers) statusV2Handler(s network.Stream) error {
 		_, _ = io.Copy(io.Discard, s)
 	}
 	status := c.hs.Status()
-	forkDigest, err := c.ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
-	copy(status.ForkDigest[:], forkDigest[:])
 	// StatusV2 requires EarliestAvailableSlot (92 bytes total).
 	if status.EarliestAvailableSlot == nil {
 		eas := c.peerdasStateReader.GetEarliestAvailableSlot()
