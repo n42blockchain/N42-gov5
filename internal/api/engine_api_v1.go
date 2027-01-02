@@ -1130,6 +1130,9 @@ func (e *EngineAPIV1) executeOrValidate(blk block.IBlock, blockHash, parentHash 
 
 func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, body *ExecutionPayloadBodyV1) (*PayloadStatusV1, error) {
 	defer e.holdPayloadUpdates()()
+	if err := e.stateAdapter.refusePreCancun(blockHeader(blk), e.chainConfig()); err != nil {
+		return nil, err
+	}
 	if latestValidHash, ok := e.rejectedAncestorLatestValidHash(parentHash); ok {
 		return e.invalidPayloadStatus(engineRejectedAncestorReason, blk, blockHash, latestValidHash, body), nil
 	}
@@ -1165,7 +1168,7 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 			parentState,
 		)
 		if errors.Is(err, errOverlayBaseMissing) {
-			if e.missingAncestorObserver != nil {
+			if e.missingAncestorObserver != nil && parentState != nil {
 				e.missingAncestorObserver(parentState.parentHash)
 			}
 			return syncingPayloadResponse(), nil

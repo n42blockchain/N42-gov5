@@ -24,8 +24,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
@@ -80,6 +82,10 @@ type EngineStateAdapter struct {
 	// Set true when the datadir was populated by n42-migrate-reth-hashed
 	// (no PlainState). Leave false for the legacy plain-state datadir.
 	hashedCanonical bool
+	allowPreCancun  bool // tests only, see refusePreCancun
+	// wholeStateAgreed is when the whole hashed state last confirmed that a
+	// block is bad (Unix seconds), see mayAskWholeState.
+	wholeStateAgreed atomic.Int64
 
 	// batchTx, when non-nil, makes executePayloadDetailed run against this
 	// caller-owned tx and NOT open/commit its own. The batch importer
@@ -317,6 +323,17 @@ func (a *EngineStateAdapter) WithCSSource(src cs.Source) *EngineStateAdapter {
 func (a *EngineStateAdapter) WithHashedCanonical(v bool) *EngineStateAdapter {
 	a.hashedCanonical = v
 	return a
+}
+
+// refusePreCancun keeps the Engine API on hashed state alone from judging or
+// building a block before Cancun. Such a block may destroy a contract with old
+// storage and make it again, and its root would come out wrong: a good block
+// would be called INVALID.
+func (a *EngineStateAdapter) refusePreCancun(header *block.Header, cfg *params.ChainConfig) error {
+	if !a.hashed() || a.allowPreCancun || cfg.IsCancunAt(uint64FromUint256OrZero(header.Number), header.Time) {
+		return nil
+	}
+	return &engineUnsupportedForkError{msg: "--hashed-canonical serves payloads from Cancun on only"}
 }
 
 // WithHeadMarker enables the eth-el execution-head marker.
@@ -605,17 +622,21 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		if parentState != nil && parentState.hasBaseBlockNumber {
 			validationRewindBlockNum = parentState.baseBlockNumber + 1
 		}
-		validationStateRebased, err = rewindEngineValidationState(tx, validationRewindBlockNum)
+		validationStateRebased, err = a.rewindValidationState(tx, validationRewindBlockNum)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if !persist && parentState != nil {
-		if err := applyEngineStateOverlayToTx(tx, parentState); err != nil {
+		root, err := a.applyOverlay(tx, parentState)
+		if err != nil {
 			return nil, err
 		}
+		if parent := a.HeaderByHash(header.ParentHash); a.hashed() && parent != nil && root != parent.Root {
+			return nil, fmt.Errorf("the staged writes up to block %d give state root %x, its header has %x", blockNum-1, root, parent.Root)
+		}
 	}
-	if !persist && (validationStateRebased || parentState != nil) {
+	if !persist && !a.hashed() && (validationStateRebased || parentState != nil) {
 		if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
 			return nil, fmt.Errorf("clear validation account trie: %w", err)
 		}
@@ -640,7 +661,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	// always-miss; the TrieRootComputer's invalidations are simply not wired below).
 	// Default (unset) = cache on, behavior unchanged. Hoisted to function scope so
 	// both a.hashedCanonical blocks (reader setup + TrieRootComputer) can see it.
-	noReadCache := os.Getenv("N42_NO_READCACHE") == "1"
+	diagnostic := os.Getenv("N42_NO_READCACHE") == "1"
+	// Only the download's batches may keep what they read: it purges the cache
+	// before each, while the Engine API has another adapter on the same tables.
+	noReadCache := diagnostic || ownTx
 	if a.hashedCanonical {
 		// reth-2.2-style: read/execute against hashed state; the dirty hashed
 		// account/storage leaves are persisted by the incremental
@@ -650,9 +674,11 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// block CALLing them reads empty code and diverges (block-160 bug).
 		hr := state.NewHashedStateReader(tx)
 		if noReadCache {
-			noReadCacheLogOnce.Do(func() {
-				log.Warn("hashedReadCache disabled (N42_NO_READCACHE) — every read hits the underlying hashed tables directly. DIAGNOSTIC ONLY.")
-			})
+			if diagnostic {
+				noReadCacheLogOnce.Do(func() {
+					log.Warn("hashedReadCache disabled (N42_NO_READCACHE) — every read hits the underlying hashed tables directly. DIAGNOSTIC ONLY.")
+				})
+			}
 			hr.SetCache(nil)
 		} else {
 			if a.hashedReadCache == nil {
@@ -747,7 +773,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	// snapshot-direct (minimal) keeps no local trie — HashedAccounts/Storage are
 	// never scanned for a root, so skip the (30-60min / ~14GB) PlainState→Hashed
 	// init entirely. State is served from the warm overlay + snapshot cold tier.
-	if !fastVerify && a.snapshotCold == nil {
+	if !fastVerify && a.snapshotCold == nil && !a.hashed() {
 		if err := ethel.InitHashState(tx); err != nil {
 			return nil, err
 		}
@@ -1101,20 +1127,28 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// on 2026-05-24). HPH is correct as long as its commitment
 		// state is warm from prior catchup activity.
 		computedRoot, tableRoot = header.Root, header.Root
-	} else if computedRoot, tableRoot = header.Root, header.Root; expected != nil && computedRoot != expected.stateRoot {
+	} else if computedRoot, tableRoot = header.Root, header.Root; expected != nil && computedRoot != expected.stateRoot && a.mayAskWholeState(blockNum) {
 		// Before the payload is refused, the whole state is asked once: a wrong
 		// row in the trie tables must not reject a valid block.
-		full, verifyErr := ethel.VerifyStateRoot(tx)
+		wholeRoot := ethel.VerifyStateRoot
+		if a.hashedCanonical {
+			wholeRoot = ethel.RebuildHashedTrieTables
+		}
+		full, verifyErr := wholeRoot(tx)
 		if verifyErr != nil {
 			return nil, fmt.Errorf("verify state root: %w", verifyErr)
 		}
 		if full == expected.stateRoot {
-			if tableRoot, verifyErr = ethel.RebuildTrieTables(tx); verifyErr != nil {
-				return nil, fmt.Errorf("rebuild the trie tables: %w", verifyErr)
+			if tableRoot = full; !a.hashedCanonical {
+				if tableRoot, verifyErr = ethel.RebuildTrieTables(tx); verifyErr != nil {
+					return nil, fmt.Errorf("rebuild the trie tables: %w", verifyErr)
+				}
 			}
 			a.trieRepairs.Add(1)
 			log.Error("The trie tables gave a wrong state root for a valid block and were written anew",
 				"block", blockNum, "computed", computedRoot, "root", full, "incremental", incremental, "rebuilt", tableRoot)
+		} else {
+			a.wholeStateAgreed.Store(time.Now().Unix())
 		}
 		computedRoot = full
 	}
@@ -1230,12 +1264,96 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	return &enginePayloadExecutionResult{stateRoot: computedRoot, receipts: receipts, stateOverlay: stateOverlay}, nil
 }
 
-// rewindEngineValidationState restores the persisted canonical state to the
+func (a *EngineStateAdapter) hashed() bool { return a != nil && a.hashedCanonical }
+
+// maxHashedRewind bounds how far a payload that branches off below the finalized
+// block may take the hashed state back: the work happens in the database's only
+// write transaction. Above it there is no bound, as the node must be able to
+// follow a change of branch however long nothing is finalized.
+const maxHashedRewind = 128
+
+// mayAskWholeState reports whether the whole state may be asked before a block
+// is refused for its state root. On hashed state alone that reads all of it, so
+// after a block found bad that way, bad blocks can't have it done again within
+// the hour; the trie tables were right then.
+func (a *EngineStateAdapter) mayAskWholeState(block uint64) bool {
+	if !a.hashedCanonical || time.Now().Unix()-a.wholeStateAgreed.Load() >= 3600 {
+		return true
+	}
+	log.Error("Refusing a block for its state root by the trie tables alone; the whole state was asked less than an hour ago", "block", block)
+	return false
+}
+
+// unwindBlocks takes the state in tx back from block head to block target. On
+// hashed state every step is checked against the header, since the changes of a
+// block don't tell the old storage of a contract it destroyed.
+func (a *EngineStateAdapter) unwindBlocks(tx kv.RwTx, head, target uint64) error {
+	for number := head; number > target; number-- {
+		if !a.hashed() {
+			if err := commitment.UnwindPlainStateBlock(tx, number); err != nil {
+				return fmt.Errorf("unwind block %d: %w", number, err)
+			}
+			continue
+		}
+		root, err := commitment.UnwindHashedCanonical(tx, number, number-1)
+		if err != nil {
+			return fmt.Errorf("unwind block %d: %w", number, err)
+		}
+		hash, err := rawdb.ReadCanonicalHash(tx, number-1)
+		if err != nil {
+			return err
+		}
+		if parent := rawdb.ReadHeader(tx, hash, number-1); parent == nil {
+			return fmt.Errorf("the state can't go back from block %d: no header of its parent", number)
+		} else if parent.Root != root {
+			return fmt.Errorf("the state can't go back from block %d: it gives root %x, its parent has %x", number, root, parent.Root)
+		}
+	}
+	return nil
+}
+
+// applyOverlay writes the staged writes of a side branch on top of the state in
+// tx. On hashed state it returns the root that gives.
+func (a *EngineStateAdapter) applyOverlay(tx kv.RwTx, overlay *engineStateOverlay) (types.Hash, error) {
+	if !a.hashed() || overlay == nil {
+		return types.Hash{}, applyEngineStateOverlayToTx(tx, overlay)
+	}
+	for hash, code := range overlay.codes {
+		if code != nil {
+			if err := tx.Put(modules.Code, hash[:], code); err != nil {
+				return types.Hash{}, err
+			}
+		}
+	}
+	accounts := make(map[types.Address]*account.StateAccount, len(overlay.accounts))
+	for addr, data := range overlay.accounts {
+		accounts[addr] = nil
+		if data != nil {
+			accounts[addr] = new(account.StateAccount)
+			if err := accounts[addr].DecodeForStorageV2(data); err != nil {
+				return types.Hash{}, err
+			}
+		}
+	}
+	storage := make(map[types.Address]map[types.Hash]*uint256.Int, len(overlay.storage))
+	for addr, slots := range overlay.storage {
+		storage[addr] = make(map[types.Hash]*uint256.Int, len(slots))
+		for slot, value := range slots {
+			storage[addr][slot] = new(uint256.Int).SetBytes(value)
+		}
+	}
+	trc := commitment.NewTrieRootComputer()
+	trc.SetRwTx(tx)
+	trc.SetIncremental(true)
+	return trc.ComputeRoot(accounts, storage)
+}
+
+// rewindValidationState restores the persisted canonical state to the
 // payload parent's height inside the caller's rollback-only transaction. A CL
 // may submit a side chain whose parent is several blocks behind the current
 // head; applying the staged side-chain overlay directly on top of tip state
 // would retain changes made after the fork point and invalidate execution.
-func rewindEngineValidationState(tx kv.RwTx, blockNum uint64) (bool, error) {
+func (a *EngineStateAdapter) rewindValidationState(tx kv.RwTx, blockNum uint64) (bool, error) {
 	if tx == nil || blockNum == 0 {
 		return false, nil
 	}
@@ -1275,10 +1393,13 @@ func rewindEngineValidationState(tx kv.RwTx, blockNum uint64) (bool, error) {
 	if headNum <= parentNum {
 		return false, nil
 	}
-	for number := headNum; number > parentNum; number-- {
-		if err := commitment.UnwindPlainStateBlock(tx, number); err != nil {
-			return false, fmt.Errorf("rewind validation state at block %d: %w", number, err)
+	if a.hashed() && headNum-parentNum > maxHashedRewind {
+		if final := rawdb.ReadHeaderNumber(tx, rawdb.ReadForkchoiceFinalizedHash(tx)); final != nil && parentNum < *final {
+			return false, fmt.Errorf("%w: its base is %d blocks back and below the finalized block", errOverlayBaseMissing, headNum-parentNum)
 		}
+	}
+	if err := a.unwindBlocks(tx, headNum, parentNum); err != nil {
+		return false, fmt.Errorf("rewind validation state: %w", err)
 	}
 	return true, nil
 }
@@ -1419,22 +1540,22 @@ func (a *EngineStateAdapter) reorgCanonicalTo(engineHash types.Hash) error {
 		a.hashedReadCache.PurgeAll()
 		return nil
 	}
-	for number := *currentNum; number > *targetNum; number-- {
-		if err := commitment.UnwindPlainStateBlock(tx, number); err != nil {
-			return fmt.Errorf("unwind canonical state at block %d: %w", number, err)
-		}
+	if err := a.unwindBlocks(tx, *currentNum, *targetNum); err != nil {
+		return fmt.Errorf("unwind canonical state: %w", err)
 	}
 	if err := rawdb.TruncateCanonicalHash(tx, *targetNum+1, false); err != nil {
 		return err
 	}
-	if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
-		return fmt.Errorf("clear account trie after reorg: %w", err)
-	}
-	if err := tx.ClearBucket(kv.TrieOfStorage); err != nil {
-		return fmt.Errorf("clear storage trie after reorg: %w", err)
-	}
-	if err := ethel.RebuildHashedState(tx); err != nil {
-		return fmt.Errorf("rebuild hashed state after reorg: %w", err)
+	if !a.hashed() {
+		if err := tx.ClearBucket(kv.TrieOfAccounts); err != nil {
+			return fmt.Errorf("clear account trie after reorg: %w", err)
+		}
+		if err := tx.ClearBucket(kv.TrieOfStorage); err != nil {
+			return fmt.Errorf("clear storage trie after reorg: %w", err)
+		}
+		if err := ethel.RebuildHashedState(tx); err != nil {
+			return fmt.Errorf("rebuild hashed state after reorg: %w", err)
+		}
 	}
 	rawdb.WriteHeadBlockHash(tx, storedHash)
 	if err := rawdb.WriteHeadHeaderHash(tx, storedHash); err != nil {

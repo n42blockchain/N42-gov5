@@ -36,6 +36,7 @@ import (
 	"github.com/n42blockchain/N42/lib/trie"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 )
@@ -99,6 +100,12 @@ func RebuildTrieTables(tx kv.RwTx) (types.Hash, error) {
 	if err := RebuildHashedState(tx); err != nil {
 		return types.Hash{}, err
 	}
+	return RebuildHashedTrieTables(tx)
+}
+
+// RebuildHashedTrieTables is RebuildTrieTables for a database with the hashed
+// state alone.
+func RebuildHashedTrieTables(tx kv.RwTx) (types.Hash, error) {
 	trc := commitment.NewTrieRootComputer()
 	trc.SetRwTx(tx)
 	return trc.ComputeRoot(nil, nil)
@@ -122,7 +129,34 @@ func CalcStateRoot(tx kv.RwTx) (types.Hash, error) {
 
 // ErrHashedOnlyState is returned for a database whose accounts are only in the
 // hashed tables, as n42-migrate-reth-hashed builds it.
-var ErrHashedOnlyState = errors.New("the state of this data directory is only in the hashed tables; the Engine API needs the plain ones: use --hashed-canonical --engine.enabled=false")
+var ErrHashedOnlyState = errors.New("the state of this data directory is only in the hashed tables; start with --hashed-canonical")
+
+// CheckStateTables refuses a database whose state is kept in the other tables
+// than the node is started for. A genesis, which is written to the plain tables,
+// is moved to the hashed ones.
+func CheckStateTables(db kv.RwDB, hashed bool) error {
+	if !hashed {
+		return CheckPlainState(db)
+	}
+	return db.Update(context.Background(), func(tx kv.RwTx) error {
+		c, err := tx.Cursor(modules.Account)
+		if err != nil {
+			return err
+		}
+		k, _, err := c.First()
+		c.Close()
+		if err != nil || k == nil {
+			return err
+		}
+		if n := rawdb.ReadCurrentFullBlockNumber(tx); n == nil || *n != 0 {
+			return errors.New("the state of this data directory is in the plain tables: --hashed-canonical needs a new directory")
+		}
+		if err := RebuildHashedState(tx); err != nil {
+			return err
+		}
+		return clearStateTables(tx, modules.Account, modules.Storage, kv.TrieOfAccounts, kv.TrieOfStorage)
+	})
+}
 
 // CheckPlainState returns ErrHashedOnlyState if there are hashed accounts and
 // no plain ones.

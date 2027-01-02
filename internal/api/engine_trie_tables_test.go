@@ -28,6 +28,7 @@ type trieChain struct {
 	*contractChain
 	nonces  map[types.Hash][]uint64
 	repairs int64
+	keep    bool // no contract is destroyed
 }
 
 func newTrieChain(t *testing.T, seed int64) *trieChain {
@@ -48,7 +49,11 @@ func (c *trieChain) block(t *testing.T, head types.Hash) *ExecutionPayloadV1 {
 		from := crypto.PubkeyToAddress(c.keys[k].PublicKey)
 		to, value, data := types.Address{}, uint256.NewInt(0), []byte(nil)
 		salt := byte(c.rnd.Intn(trieTestSalts))
-		switch c.rnd.Intn(8) {
+		kind := c.rnd.Intn(8)
+		if c.keep && kind == 3 {
+			kind = 4
+		}
+		switch kind {
 		case 0: // a new or old account
 			to, value = types.BytesToAddress(crypto.Keccak256([]byte{byte(c.rnd.Intn(400)), byte(c.rnd.Intn(2))})[12:]), uint256.NewInt(5)
 		case 1, 2:

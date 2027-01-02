@@ -35,8 +35,10 @@ import (
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
+	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -74,6 +76,8 @@ type Service struct {
 
 	missingAncestorObserver func(types.Hash)
 
+	hashed bool // the state is in the hashed tables only
+
 	headerDir string
 	headers   *ethel.HeaderCompactReader
 }
@@ -82,6 +86,10 @@ type Service struct {
 // reads it for blocks whose headers the database does not have, as below the
 // start of a snapshot. It must be called before Start.
 func (s *Service) SetHeaderFreezer(dir string) { s.headerDir = dir }
+
+// SetHashedCanonical says that the state is in the hashed tables only. It must be
+// called before Start.
+func (s *Service) SetHashedCanonical(v bool) { s.hashed = v }
 
 // New builds the service. The DB and freezer must be the same handles
 // owned by the eth-el Node so that adapter writes land in the chaindata
@@ -104,7 +112,7 @@ func (s *Service) Start(_ context.Context) error {
 		return nil
 	}
 
-	if err := ethel.CheckPlainState(s.db); err != nil {
+	if err := ethel.CheckStateTables(s.db, s.hashed); err != nil {
 		return err
 	}
 
@@ -119,7 +127,15 @@ func (s *Service) Start(_ context.Context) error {
 	// txspool or accountManager. State writes go through the
 	// EngineStateAdapter wired below.
 	s.apiCore = api.NewAPI(nil, s.db, s.engine, s.txspool, nil, s.chainCfg)
-	s.adapter = api.NewEngineStateAdapter(s.db, s.freezer, s.chainCfg, s.engine).WithHeadMarker(true)
+	if s.hashed {
+		s.apiCore.SetStateReaderProvider(func(tx kv.Tx, block uint64) (state.StateReader, error) {
+			if err := rawdb.CheckHistoricalState(block); err != nil {
+				return nil, err
+			}
+			return state.NewHashedHistoricalReader(tx, block+1), nil
+		})
+	}
+	s.adapter = api.NewEngineStateAdapter(s.db, s.freezer, s.chainCfg, s.engine).WithHeadMarker(true).WithHashedCanonical(s.hashed)
 	if s.headers = ethel.OpenBlockHashHeaders(s.headerDir); s.headers != nil {
 		s.adapter.SetHeaderHashReader(s.headers)
 	}

@@ -1240,6 +1240,13 @@ func (o *engineOverlay) payloadBodyByNumber(number uint64) *ExecutionPayloadBody
 }
 
 func (o *engineOverlay) stateOverlayByHash(hash types.Hash) (*engineStateOverlay, error) {
+	return o.stateOverlayFrom(hash, nil)
+}
+
+// stateOverlayFrom joins the staged writes up to the block hash. With canonical
+// it goes back no further than to the first block of the database's own chain,
+// so that the state is taken back to where the branches part and not below.
+func (o *engineOverlay) stateOverlayFrom(hash types.Hash, canonical func(types.Hash, *uint64) (uint64, bool, error)) (*engineStateOverlay, error) {
 	if o == nil || hash == (types.Hash{}) {
 		return nil, nil
 	}
@@ -1257,6 +1264,13 @@ func (o *engineOverlay) stateOverlayByHash(hash types.Hash) (*engineStateOverlay
 		parent := o.stateByHash[state.parentHash]
 		if parent == nil {
 			break
+		}
+		if canonical != nil {
+			if _, ok, err := canonical(state.parentHash, &state.baseBlockNumber); err != nil {
+				return nil, err
+			} else if ok {
+				break
+			}
 		}
 		if parent.baseBlockNumber >= state.baseBlockNumber {
 			return nil, fmt.Errorf("invalid overlay parent height %d for base %d", parent.baseBlockNumber, state.baseBlockNumber)

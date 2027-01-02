@@ -401,6 +401,9 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 			header.Extra = given.extra
 			givenTxs = given.txs
 		}
+		if err := e.stateAdapter.refusePreCancun(header, e.chainConfig()); err != nil {
+			return err
+		}
 		if err := internalcore.ProcessExecutionBlockStart(parentBeaconRoot, e.chainConfig(), ibs, header, e.api.api.engine); err != nil {
 			return err
 		}
@@ -474,14 +477,14 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 			return hash != (types.Hash{}), err
 		}
 	}
-	err = withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
+	err = e.stateAdapter.withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
 	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
 		// A pool transaction reads the hash of a block whose header this node
 		// lacks. That is no fault of the head, and a payload without pool
 		// transactions is still valid.
 		internalcore.ReportAncestorHashUnknown("build payload", err)
 		pending = nil
-		err = withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
+		err = e.stateAdapter.withStagedOrStoredParentState(db, parentNumber, parentState, e.chainConfig(), stored, build)
 	}
 	if err != nil {
 		if given != nil {
@@ -715,6 +718,9 @@ func (e *EngineAPIV1) payloadAncestors(tx kv.Tx, parentHash types.Hash, parent *
 
 func (e *EngineAPIV1) parentStateOverlay(parentHash types.Hash) (*engineStateOverlay, error) {
 	if overlay := e.overlay(); overlay != nil {
+		if e.stateAdapter.hashed() {
+			return overlay.stateOverlayFrom(parentHash, e.stateAdapter.canonicalBlockNumber)
+		}
 		return overlay.stateOverlayByHash(parentHash)
 	}
 	return nil, nil
@@ -773,8 +779,11 @@ func (r *overlaySnapshotStateReader) ReadAccountCodeSize(address types.Address, 
 	return r.base.ReadAccountCodeSize(address, codeHash)
 }
 
-func newOverlayStateView(db kv.RwDB, tx kv.Tx, blockNumber uint64, overlayState *engineStateOverlay) (state.StateReader, *state.IntraBlockState, error) {
-	var stateReader state.StateReader = state.NewPlainState(tx, blockNumber+1)
+func newOverlayStateView(db kv.RwDB, tx kv.Tx, blockNumber uint64, overlayState *engineStateOverlay, base state.StateReader) (state.StateReader, *state.IntraBlockState, error) {
+	stateReader := base
+	if stateReader == nil {
+		stateReader = state.NewPlainState(tx, blockNumber+1)
+	}
 	if cache := layered.ExtractCache(db); cache != nil {
 		stateReader = state.NewCachedStateReader(stateReader, cache)
 	}
@@ -889,13 +898,13 @@ func deleteAccountStorageFromTx(tx kv.RwTx, addr types.Address) error {
 }
 
 func withParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
-	return withStagedOrStoredParentState(db, parentNumber, overlayState, cfg, nil, fn)
+	return (*EngineStateAdapter)(nil).withStagedOrStoredParentState(db, parentNumber, overlayState, cfg, nil, fn)
 }
 
 // withStagedOrStoredParentState is withParentState for a parent that may be
 // stored by now: if stored says so, the database holds its state and the staged
 // writes aren't needed.
-func withStagedOrStoredParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, stored func(tx kv.Tx) (bool, error), fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
+func (a *EngineStateAdapter) withStagedOrStoredParentState(db kv.RwDB, parentNumber uint64, overlayState *engineStateOverlay, cfg *params.ChainConfig, stored func(tx kv.Tx) (bool, error), fn func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error) error {
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		return err
@@ -916,12 +925,19 @@ func withStagedOrStoredParentState(db kv.RwDB, parentNumber uint64, overlayState
 	if overlayState != nil && overlayState.hasBaseBlockNumber {
 		baseNumber = overlayState.baseBlockNumber
 	}
-	rewound, err := rewindEngineValidationState(tx, baseNumber+1)
+	rewound, err := a.rewindValidationState(tx, baseNumber+1)
 	if err != nil {
 		return err
 	}
-	if err := applyEngineStateOverlayToTx(tx, overlayState); err != nil {
+	if _, err := a.applyOverlay(tx, overlayState); err != nil {
 		return err
+	}
+	if a.hashed() {
+		stateReader := state.NewHashedStateReader(tx)
+		ibs := state.New(stateReader)
+		ibs.BeginWriteCodes()
+		ethel.SetupStateRootComputer(tx, ibs).SetIncremental(true)
+		return fn(tx, stateReader, ibs)
 	}
 	// The tables hold the parent's state here. This reader can list a contract's
 	// storage, which a payload that destroys and creates one again needs.

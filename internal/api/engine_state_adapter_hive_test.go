@@ -90,7 +90,7 @@ func TestRewindEngineValidationStateUsesHistoricalParent(t *testing.T) {
 
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
-	rewoundState, err := rewindEngineValidationState(tx, 2)
+	rewoundState, err := (*EngineStateAdapter)(nil).rewindValidationState(tx, 2)
 	require.NoError(t, err)
 	require.True(t, rewoundState)
 	var rewound account.StateAccount
@@ -221,7 +221,7 @@ func TestRewindEngineValidationStateUsesExecutionProgressWhenHeadLags(t *testing
 
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
-	rewound, err := rewindEngineValidationState(tx, 2)
+	rewound, err := (*EngineStateAdapter)(nil).rewindValidationState(tx, 2)
 	require.NoError(t, err)
 	require.True(t, rewound)
 	var accountAtParent account.StateAccount
