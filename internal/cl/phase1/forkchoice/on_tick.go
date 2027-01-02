@@ -26,6 +26,9 @@ import (
 
 // OnTick executes on_tick operation for forkchoice.
 func (f *ForkChoiceStore) OnTick(time uint64) {
+	if time < f.genesisTime {
+		return // the store stands at the genesis slot until then
+	}
 	tickSlot := (time - f.genesisTime) / f.beaconCfg.SecondsPerSlot
 	for f.Slot() < tickSlot {
 		previousTime := f.genesisTime + (f.Slot()+1)*f.beaconCfg.SecondsPerSlot
