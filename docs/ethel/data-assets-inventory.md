@@ -68,6 +68,12 @@ of the history replay: keep both.
 These are versioned per tip. The previous generation stays until the publish
 swap; nothing prunes them automatically.
 
+**Reading of 2027-01-02** (file sizes only, nothing opened): the newest set is at
+block 26,684,777, and no folder at 26,448,348 is left. GiB: `n42-snapshot-26684777`
+56.9 (accounts `.val` 4.59 / `.zst` 3.94, storage `.val` 26.47 / `.zst` 19.87,
+indexes and code dictionary 2.04), `n42-codes-26684777` 8.0, headerc 4.97,
+`N42-hashed-26684777` 168.0.
+
 ## 4. Publish roots
 
 | Path | Size | Note |
