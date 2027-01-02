@@ -52,6 +52,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto/kzg"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/devp2p"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -203,6 +204,8 @@ func (s *Service) Start(_ context.Context) error {
 	s.bridgeMu.Unlock()
 	handler.SetResponseHandler(dl)
 	handler.SetTxPool(s.txspool)
+	// Loading takes a second or two: not while the first blob transaction waits.
+	go func() { _ = kzg.InitPeerDASContext() }()
 
 	boot := make([]*enode.Node, 0, len(s.cfg.BootNodes))
 	for _, raw := range s.cfg.BootNodes {
