@@ -90,9 +90,9 @@ const (
 func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig, beaconCfg *clparams.BeaconChainConfig, net clparams.NetworkType) {
 	logger := log.Root()
 
-	// 1. Weak-subjectivity anchor: a finalized beacon state from checkpoint sync.
-	syncer := checkpoint_sync.NewRemoteCheckpointSync(beaconCfg, net)
-	anchorState, err := syncer.GetLatestBeaconState(s.ctx)
+	// 1. Weak-subjectivity anchor: the node's own last finalized state, else one
+	//    from checkpoint sync.
+	anchorState, err := s.anchorState(beaconCfg, checkpoint_sync.NewRemoteCheckpointSync(beaconCfg, net).GetLatestBeaconState)
 	if err != nil {
 		log.Error("Caplin independent fork choice: fetch anchor state failed", "err", err)
 		return
@@ -218,6 +218,7 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	// 4. Drive loops.
 	go s.forkChoiceTickLoop(fc.OnTick)
 	go s.pruneColumns(fc, sampler, beaconCfg)
+	go s.ownAnchorLoop(fc)
 	late, _ := lru.New[common.Hash, bool](64)
 	gate := &columnGate{columnStore: fc, late: late, check: func(ctx context.Context, b *cltypes.SignedBeaconBlock, root common.Hash) error {
 		return sampler.Check(ctx, beaconRpc, b, root)

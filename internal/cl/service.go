@@ -17,6 +17,7 @@ package cl
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -92,7 +93,9 @@ func (s *Service) Start() error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconCfg *clparams.BeaconChainConfig
 	var netType clparams.NetworkType
-	follow := s.cfg.CheckpointSyncURL != "" && s.engine != nil
+	independent := s.cfg.SentinelDiscoveryPort > 0 || s.cfg.StaticPeer != ""
+	_, noAnchor := os.Stat(ownAnchorPath(s.cfg.DataDir))
+	follow := s.engine != nil && (s.cfg.CheckpointSyncURL != "" || independent && noAnchor == nil)
 	if follow {
 		if s.cfg.ConfigFile != "" {
 			bc, nc, err := clparams.CustomConfig(s.cfg.ConfigFile)
@@ -120,7 +123,6 @@ func (s *Service) Start() error {
 	s.db = db
 
 	if follow {
-		independent := s.cfg.SentinelDiscoveryPort > 0 || s.cfg.StaticPeer != ""
 		if netType == clparams.CustomNetwork || (independent && clparams.GetBeaconConfig() == nil) {
 			clparams.InitGlobalStaticConfig(beaconCfg, &clparams.CaplinConfig{CustomConfigPath: s.cfg.ConfigFile})
 		}

@@ -8,6 +8,13 @@ devp2p; Caplin pins finality and (once synced) follows the EL's live tip.
 See `internal/cl/follower.go` for the driver and `docs/ethel/caplin-merge-plan.md`
 for the A-vs-B decision and the full component-stack port.
 
+With beacon p2p on (`--caplin.sentinel.discovery.port` or `--caplin.peer`) the
+checkpoint endpoint is needed for the first start only. The node stores its
+finalized state in `<caplin datadir>/latest.ssz_snappy`, at most once an hour,
+and starts from it. A file that is damaged, of another network or older than the
+weak-subjectivity period is refused with one error line; then the endpoint is
+asked, if the flag names one.
+
 ## How it drives the EL
 
 Per `internal/cl/follower.go`:
