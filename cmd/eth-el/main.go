@@ -171,9 +171,9 @@ func flags() []cli.Flag {
 	}
 }
 
-// errHashedCanonicalEngine: the Engine API, and Caplin through it, work on the
-// plain state tables, which a hashed-canonical directory does not have.
-var errHashedCanonicalEngine = errors.New("--hashed-canonical can't be used with the Engine API or --caplin.enabled: set --engine.enabled=false (it is on by default) and follow the chain with --eldevp2p.enabled")
+// errStagedEngine: the staged download leaves the trie tables behind the state,
+// while the Engine API needs the root of every block.
+var errStagedEngine = errors.New("N42_STAGED=1 can't be used with the Engine API or --caplin.enabled")
 
 func run(c *cli.Context) error {
 	switches, unknown := params.DescribeEnvSwitches(os.Environ())
@@ -182,8 +182,8 @@ func run(c *cli.Context) error {
 		log.Warn("N42_ variables that nothing reads, misspelt?", "names", unknown)
 	}
 	cfg := assembleConfig(c)
-	if c.Bool("hashed-canonical") && (cfg.EngineAPI.Enabled || cfg.Beacon.Enabled) {
-		return errHashedCanonicalEngine
+	if c.Bool("hashed-canonical") && os.Getenv("N42_STAGED") == "1" && (cfg.EngineAPI.Enabled || cfg.Beacon.Enabled) {
+		return errStagedEngine
 	}
 	if genesisPath := c.String("genesis"); genesisPath != "" {
 		genesis, err := loadCustomGenesis(genesisPath)
@@ -437,6 +437,7 @@ func run(c *cli.Context) error {
 	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
 		engineService = engineapi.New(cfg.EngineAPI, n.ChainConfig(), n.Engine(), n.RwDB(), n.OutFreezer())
 		engineService.SetTxPool(txPool)
+		engineService.SetHashedCanonical(c.Bool("hashed-canonical"))
 		engineService.SetHeaderFreezer(n.HeaderFreezerDir())
 		return engineService
 	})
@@ -565,7 +566,7 @@ func run(c *cli.Context) error {
 	// Optional Caplin sidecar (beacon_wire.go with n42el, a stub without). It is
 	// a service of the node because it reads the storage the node's start opens
 	// and its stop closes.
-	node.Register(&caplinService{cfg: cfg.Beacon, node: node})
+	node.Register(&caplinService{cfg: cfg.Beacon, node: node, hashed: c.Bool("hashed-canonical")})
 
 	if err := node.Start(ctx); err != nil {
 		return fmt.Errorf("start node: %w", err)

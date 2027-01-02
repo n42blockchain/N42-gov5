@@ -39,7 +39,7 @@ type caplinHandle struct {
 // syncing payloads via its own eth/68 devp2p. The full beacon-gossip stage loop
 // (sentinel/p2p/gossip) is intentionally NOT ported (see
 // docs/ethel/caplin-merge-plan.md, Phase 7 A-vs-B decision).
-func startCaplin(ctx context.Context, cfg conf.BeaconCfg, node *ethel.Node) (*caplinHandle, error) {
+func startCaplin(ctx context.Context, cfg conf.BeaconCfg, node *ethel.Node, hashed bool) (*caplinHandle, error) {
 	if cfg.Enabled && node == nil {
 		return nil, fmt.Errorf("startCaplin: node must not be nil when caplin is enabled")
 	}
@@ -49,6 +49,7 @@ func startCaplin(ctx context.Context, cfg conf.BeaconCfg, node *ethel.Node) (*ca
 	// Engine / OutFreezer), so the Phase 7.1.1.b real Engine API path
 	// can lazy-build the EngineAPIv4 stack on first ExecutePayload.
 	backend := newEthELBackendWith(node, node)
+	backend.hashed = hashed
 	engine := eladapter.New(backend)
 
 	svc := cl.NewService(ctx, cfg, engine)

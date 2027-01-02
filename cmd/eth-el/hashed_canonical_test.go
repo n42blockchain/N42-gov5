@@ -8,9 +8,10 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-// TestHashedCanonicalRefusesEngineAPI: the pair is refused before anything is
+// TestStagedDownloadRefusesEngineAPI: the pair is refused before anything is
 // opened, in any order of the flags, and the Engine API is on by default.
-func TestHashedCanonicalRefusesEngineAPI(t *testing.T) {
+func TestStagedDownloadRefusesEngineAPI(t *testing.T) {
+	t.Setenv("N42_STAGED", "1")
 	dir := t.TempDir()
 	for _, args := range [][]string{
 		{"--hashed-canonical"},
@@ -19,7 +20,7 @@ func TestHashedCanonicalRefusesEngineAPI(t *testing.T) {
 		{"--engine.enabled=false", "--caplin.enabled", "--hashed-canonical"},
 	} {
 		app := &cli.App{Flags: flags(), Action: run}
-		require.ErrorIs(t, app.Run(append([]string{"eth-el", "--datadir", dir}, args...)), errHashedCanonicalEngine, args)
+		require.ErrorIs(t, app.Run(append([]string{"eth-el", "--datadir", dir}, args...)), errStagedEngine, args)
 	}
 	left, err := os.ReadDir(dir)
 	require.NoError(t, err)

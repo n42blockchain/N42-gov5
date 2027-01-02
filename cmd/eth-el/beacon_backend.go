@@ -78,6 +78,7 @@ type executionProvider interface {
 type ethELBackend struct {
 	provider chaindbProvider
 	exec     executionProvider
+	hashed   bool // the state is in the hashed tables only
 
 	// engineV4 / stateAdpt / initErr — lazily built on first
 	// ExecutePayload / UpdateForkchoice call. Building eagerly
@@ -211,7 +212,7 @@ func (b *ethELBackend) buildAPIs() error {
 	if rwdb == nil || fz == nil {
 		return errStorageNotOpen
 	}
-	if err := ethel.CheckPlainState(rwdb); err != nil {
+	if err := ethel.CheckStateTables(rwdb, b.hashed); err != nil {
 		return err
 	}
 	chainCfg := b.exec.ChainConfig()
@@ -221,7 +222,7 @@ func (b *ethELBackend) buildAPIs() error {
 	}
 
 	b.apiCore = api.NewAPI(nil, rwdb, engine, nil, nil, chainCfg)
-	b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine).WithHeadMarker(true)
+	b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine).WithHeadMarker(true).WithHashedCanonical(b.hashed)
 	if d, ok := b.exec.(interface{ HeaderFreezerDir() string }); ok {
 		// Open as long as the process runs, like the backend.
 		if headers := ethel.OpenBlockHashHeaders(d.HeaderFreezerDir()); headers != nil {

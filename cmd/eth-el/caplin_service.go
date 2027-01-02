@@ -16,13 +16,14 @@ import (
 type caplinService struct {
 	cfg    conf.BeaconCfg
 	node   *ethel.Node
+	hashed bool
 	handle *caplinHandle
 }
 
 func (s *caplinService) Name() string { return "caplin" }
 
 func (s *caplinService) Start(ctx context.Context) (err error) {
-	if s.handle, err = startCaplin(ctx, s.cfg, s.node); err != nil {
+	if s.handle, err = startCaplin(ctx, s.cfg, s.node, s.hashed); err != nil {
 		return fmt.Errorf("start caplin: %w", err)
 	}
 	return nil

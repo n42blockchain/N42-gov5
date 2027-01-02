@@ -164,7 +164,13 @@ Invoke-RestMethod http://127.0.0.1:5052/eth/v1/node/syncing
 - **仍要全量计算的情况：** 父区块还没有成为 head，或父区块在旧高度上。
 - **已知限制，Trie 表损坏：** 磁盘上某一行 Trie 数据损坏时，本节点构建出的 payload 可能带错误的状态根，自己导入时也查不出，因为构建和导入读的是同一行；别的节点会拒绝它。之后导入别的节点出的有效区块时，根对不上，Trie 表会全量重建并恢复正常。怀疑磁盘损坏时，先停节点，再运行 `n42 rebuild-trie`。
 - **构建失败：** `forkchoiceUpdated` 对 head 仍回 `VALID`，但不带 `payloadId`，原因写在日志里。
-- **不要同时使用：** `--hashed-canonical` 和 Engine API（或 `--caplin.enabled`）不能一起用，启动时会被拒绝。`--engine.enabled` 默认为开，所以要写 `--engine.enabled=false`，用 `--eldevp2p.enabled` 跟链。账户只在哈希表里的数据目录，即使漏写 `--hashed-canonical`，Engine API 也不会启动。
+- **只存哈希状态（`--hashed-canonical`）：** 可以和 Engine API 或 `--caplin.enabled` 一起用，磁盘上不再有明文状态表。
+  - 需要新数据目录。已有明文状态的目录会被拒绝；已是哈希状态的目录必须带这个参数启动。
+  - 不能和 `N42_STAGED=1` 一起用，启动时会被拒绝。
+  - 每个区块执行两次：`newPayload` 验证一次，`forkchoiceUpdated` 采纳时再执行一次并写入。两种状态都是这样。
+  - 父区块在别的分支上时，按记录的变更退回到分叉点，每退一块都和区块头的状态根比较。分叉点不低于已敲定区块时，深度没有上限，长时间不敲定也能换到别的分支，只是越深越慢。分叉点低于已敲定区块且超过 128 块时，`newPayload` 回 `SYNCING`。
+  - 算出的状态根和区块头不符时，拒绝之前会先通读全部状态重算一次。区块没问题就接受并重写 Trie 表，日志有一行 `The trie tables gave a wrong state root`。区块确实有错，则一小时内再遇到坏区块时只按 Trie 表拒绝，日志有一行 `by the trie tables alone`。主网规模下这次重算要多久还没有测过，期间节点不处理别的区块。
+  - 只服务坎昆及之后的区块。更早的区块里，合约可以连同旧存储一起销毁再重建，这个模式会算错状态根，所以 `newPayload` 直接回错误（不是 `INVALID`），也不构建这样的区块。
 
 以上时间测于 2026-12-31，机器同时有其他负载，只表示量级。
 

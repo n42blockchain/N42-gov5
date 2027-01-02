@@ -22,7 +22,7 @@ import (
 // set. The default eth-el build links none of the cl/ subtree.
 type caplinHandle struct{}
 
-func startCaplin(_ context.Context, _ conf.BeaconCfg, _ *ethel.Node) (*caplinHandle, error) {
+func startCaplin(_ context.Context, _ conf.BeaconCfg, _ *ethel.Node, _ bool) (*caplinHandle, error) {
 	return &caplinHandle{}, nil
 }
 
