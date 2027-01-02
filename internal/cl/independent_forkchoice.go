@@ -579,6 +579,8 @@ func (s *statusTeller) tell(r headResolver) error {
 		return err // told again at the next round
 	}
 	s.head, s.finalized = head, finalized
+	log.Info("Caplin independent fork choice: new head",
+		"slot", slot, "headRoot", head, "finalizedEpoch", finalized.Epoch, "finalizedRoot", finalized.Root)
 	return nil
 }
 
