@@ -15,6 +15,10 @@ and starts from it. A file that is damaged, of another network or older than the
 weak-subjectivity period is refused with one error line; then the endpoint is
 asked, if the flag names one.
 
+The network is told apart by its fork version, which differs between the built-in
+networks. Two private networks made from one `--caplin.config` are not told
+apart: give each its own datadir.
+
 ## How it drives the EL
 
 Per `internal/cl/follower.go`:
