@@ -15,7 +15,7 @@ func TestTruncIndexUnreadableEntryIsAnError(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tr, store := New(), newMapStore()
-			tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver(), 0))
+			tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver()))
 			tr.SetCold(ColdReaderFromGetter(store))
 			tr.Set(key(1), val(5))
 			tr.Set(key(2), val(6))
@@ -62,7 +62,7 @@ func TestTruncIndexUnreadableEntryIsAnError(t *testing.T) {
 func TestTruncIndexGetViaSharedPrefix(t *testing.T) {
 	a, b := keyWithPrefix(7, 1), keyWithPrefix(7, 2)
 	tr, store := New(), newMapStore()
-	tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver(), 0))
+	tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver()))
 	tr.SetCold(ColdReaderFromGetter(store))
 	tr.Set(a, val(5))
 	check := func() {

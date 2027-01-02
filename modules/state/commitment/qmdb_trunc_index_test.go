@@ -221,7 +221,7 @@ func TestPrefixIndexFollowsTheStore(t *testing.T) {
 			r := &prefixRig{t: t, db: memdb.NewTestDB(t), live: NewQMDBRootComputer(),
 				builder: [2]*QMDBRootComputer{NewQMDBRootComputer(), NewQMDBRootComputer()}}
 			if prefixLive {
-				r.live.t.SetIndex(qmdb.NewTruncIndex(r.live.t.SlotKeyResolver(), 0))
+				r.live.t.SetIndex(qmdb.NewTruncIndex(r.live.t.SlotKeyResolver()))
 			}
 			for i := range 3000 {
 				k := qmdb.Hash(AccountKeyHash(rlAddr(i)))

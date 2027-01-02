@@ -6,9 +6,8 @@
 //
 // The in-RAM index is the largest single allocation in a loaded node. Measured
 // on a 13.3M-block chain: 6,004,661 live keys per tree, two trees resident
-// (execution and the pre-warmed miner computer), about 282 MB each. A Go map
-// from a 32-byte key to a uint64 spends 40 bytes of key and value per entry; a
-// 16-byte prefix spends 24, which is 40% less.
+// (execution and the pre-warmed miner computer), about 282 MB each. This
+// index keeps ten bytes of the key and the slot, 16 bytes together (slotTable).
 //
 // A prefix is not a key. Two live hashes sharing one costs more than a wrong
 // answer: the map holds a single slot per prefix, so the second Put would
@@ -23,9 +22,8 @@
 // is usually already resident (the tree keeps the active twig's leaves) and
 // otherwise goes to the cold reader.
 //
-// At 6M keys over a 128-bit prefix space the expected number of collisions is
-// far below one, so the overflow map is expected to stay empty. It exists
-// because "expected to stay empty" is not a correctness argument.
+// Ten bytes are 80 bits: among 6M live keys a shared prefix is not expected, but
+// whoever chooses keys can grind a pair, so the overflow map is load-bearing.
 
 package qmdb
 
@@ -36,7 +34,7 @@ import (
 )
 
 // keyPrefix is the leading bytes of a key hash retained by truncIndex.
-type keyPrefix [16]byte
+type keyPrefix [10]byte
 
 func prefixOf(k Hash) keyPrefix {
 	var p keyPrefix
@@ -51,7 +49,7 @@ type SlotResolver func(slot uint64) (keyHash Hash, ok bool)
 
 // truncIndex is an Index keyed by a hash prefix, with full-key verification.
 type truncIndex struct {
-	m       map[keyPrefix]uint64
+	m       *slotTable
 	ovf     map[Hash]uint64 // keys whose prefix was already taken by another key
 	resolve SlotResolver
 
@@ -64,18 +62,18 @@ type truncIndex struct {
 	unread error
 }
 
-// NewTruncIndex returns an index that stores 16-byte key prefixes and confirms
+// NewTruncIndex returns an index that stores ten-byte key prefixes and confirms
 // each hit against the entry it points at.
 //
 // resolve must be supplied. Without it a prefix hit cannot be distinguished
 // from a collision, and the index would answer with a slot belonging to a
 // different key -- the tree would then deactivate that key's entry.
-func NewTruncIndex(resolve SlotResolver, sizeHint int) Index {
+func NewTruncIndex(resolve SlotResolver) Index {
 	if resolve == nil {
 		panic("qmdb: truncated index requires a slot resolver")
 	}
 	return &truncIndex{
-		m:       make(map[keyPrefix]uint64, sizeHint),
+		m:       newSlotTable(),
 		ovf:     make(map[Hash]uint64),
 		resolve: resolve,
 	}
@@ -136,7 +134,7 @@ func (t *Tree) candidate(k Hash) (uint64, bool) {
 	}
 	s, ok := ti.ovf[k]
 	if !ok {
-		s, ok = ti.m[prefixOf(k)]
+		s, ok = ti.m.get(&k)
 	}
 	return s, ok
 }
@@ -152,7 +150,7 @@ func (t *Tree) unmap(k Hash, slot uint64) {
 	} else if _, ok := ti.ovf[k]; ok {
 		delete(ti.ovf, k)
 	} else {
-		delete(ti.m, prefixOf(k))
+		ti.m.del(&k)
 	}
 }
 
@@ -161,7 +159,7 @@ func (t *truncIndex) Get(k Hash) (uint64, bool) {
 		idxGetHit.Add(1)
 		return s, true
 	}
-	s, ok := t.m[prefixOf(k)]
+	s, ok := t.m.get(&k)
 	if !ok {
 		idxGetMiss.Add(1)
 		return 0, false
@@ -179,8 +177,7 @@ func (t *truncIndex) Get(k Hash) (uint64, bool) {
 
 func (t *truncIndex) Put(k Hash, s uint64) {
 	idxPuts.Add(1)
-	p := prefixOf(k)
-	if held, ok := t.m[p]; ok && held != s && func() bool {
+	if held, ok := t.m.get(&k); ok && held != s && func() bool {
 		switch t.holderStatus(held, k) {
 		case holderIsOther:
 			t.collisions++
@@ -209,7 +206,7 @@ func (t *truncIndex) Put(k Hash, s uint64) {
 	if len(t.ovf) != 0 {
 		delete(t.ovf, k)
 	}
-	t.m[p] = s
+	t.m.put(&k, s)
 }
 
 func (t *truncIndex) Delete(k Hash) {
@@ -218,15 +215,14 @@ func (t *truncIndex) Delete(k Hash) {
 		delete(t.ovf, k)
 		return
 	}
-	p := prefixOf(k)
-	if held, ok := t.m[p]; ok && t.holderMatches(held, k) {
-		delete(t.m, p)
+	if held, ok := t.m.get(&k); ok && t.holderMatches(held, k) {
+		t.m.del(&k)
 	}
 	// A prefix held by a different key is left alone: deleting it would drop
 	// that key's mapping.
 }
 
-func (t *truncIndex) Len() int { return len(t.m) + len(t.ovf) }
+func (t *truncIndex) Len() int { return t.m.n + len(t.ovf) }
 
 // OverflowLen reports how many keys lost the race for their prefix. Expected to
 // be zero; a non-zero value that grows means the prefix is too short for the
@@ -288,7 +284,7 @@ func truncIndexEnabled() bool {
 // NewIndexFor returns a fresh in-RAM index of the configured shape for t.
 func NewIndexFor(t *Tree, sizeHint int) Index {
 	if truncIndexEnabled() {
-		return NewTruncIndex(t.SlotKeyResolver(), sizeHint)
+		return NewTruncIndex(t.SlotKeyResolver())
 	}
 	if sizeHint > 0 {
 		return newMapIndexSized(sizeHint)

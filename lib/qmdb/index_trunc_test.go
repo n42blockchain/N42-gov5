@@ -15,13 +15,13 @@ func keyWithPrefix(prefixByte, tailByte byte) Hash {
 	for i := 0; i < 16; i++ {
 		h[i] = prefixByte
 	}
-	h[31] = tailByte // same 16-byte prefix, different key
+	h[31] = tailByte // same prefix, different key
 	return h
 }
 
 func TestTruncIndexRoundTrip(t *testing.T) {
 	slots := fakeSlots{}
-	idx := NewTruncIndex(slots.resolve, 16)
+	idx := NewTruncIndex(slots.resolve)
 
 	for i := 0; i < 200; i++ {
 		var h Hash
@@ -59,7 +59,7 @@ func TestTruncIndexCollisionKeepsBothMappings(t *testing.T) {
 		t.Fatal("fixture keys do not actually collide")
 	}
 	slots := fakeSlots{10: a, 20: b}
-	idx := NewTruncIndex(slots.resolve, 4)
+	idx := NewTruncIndex(slots.resolve)
 
 	idx.Put(a, 10)
 	idx.Put(b, 20)
@@ -84,7 +84,7 @@ func TestTruncIndexCollisionDelete(t *testing.T) {
 	a := keyWithPrefix(0xCD, 0x01)
 	b := keyWithPrefix(0xCD, 0x02)
 	slots := fakeSlots{10: a, 20: b}
-	idx := NewTruncIndex(slots.resolve, 4)
+	idx := NewTruncIndex(slots.resolve)
 	idx.Put(a, 10)
 	idx.Put(b, 20)
 
@@ -111,7 +111,7 @@ func TestTruncIndexCollisionDelete(t *testing.T) {
 func TestTruncIndexOverwriteSameKey(t *testing.T) {
 	a := keyWithPrefix(0x11, 0x01)
 	slots := fakeSlots{10: a}
-	idx := NewTruncIndex(slots.resolve, 4)
+	idx := NewTruncIndex(slots.resolve)
 	idx.Put(a, 10)
 	slots[11] = a
 	idx.Put(a, 11)
@@ -134,7 +134,7 @@ func TestTruncIndexUnreadableSlotIsNotAMatch(t *testing.T) {
 	a := keyWithPrefix(0x22, 0x01)
 	b := keyWithPrefix(0x22, 0x02)
 	slots := fakeSlots{} // resolves nothing
-	idx := NewTruncIndex(slots.resolve, 4)
+	idx := NewTruncIndex(slots.resolve)
 
 	idx.Put(a, 10)
 	idx.Put(b, 20)
@@ -154,5 +154,5 @@ func TestTruncIndexRequiresResolver(t *testing.T) {
 			t.Fatal("expected a panic when constructed without a resolver")
 		}
 	}()
-	NewTruncIndex(nil, 4)
+	NewTruncIndex(nil)
 }

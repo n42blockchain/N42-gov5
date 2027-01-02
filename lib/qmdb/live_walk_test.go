@@ -66,7 +66,7 @@ func TestWalkLiveEveryIndexType(t *testing.T) {
 	for name, idx := range map[string]func(*Tree) Index{
 		"flat (default)": nil,
 		"map":            func(*Tree) Index { return newMapIndex() },
-		"trunc":          func(tr *Tree) Index { return NewTruncIndex(tr.SlotKeyResolver(), 0) },
+		"trunc":          func(tr *Tree) Index { return NewTruncIndex(tr.SlotKeyResolver()) },
 		"no range":       func(*Tree) Index { return noRangeIndex{newMapIndex()} },
 	} {
 		t.Run(name, func(t *testing.T) {

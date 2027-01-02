@@ -60,7 +60,7 @@ func TestIndexRangeAndLookup(t *testing.T) {
 func TestIndexRangeNonIterable(t *testing.T) {
 	tr := New()
 	tr.Set(key(1), val(1))
-	tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver(), 0))
+	tr.SetIndex(NewTruncIndex(tr.SlotKeyResolver()))
 	// Re-seed the trunc index the same way NewIndexFor would populate a fresh
 	// index: re-apply the already-live key so the index has an entry.
 	tr.idx.Put(key(1), 0)

@@ -94,7 +94,7 @@ func TestCheckedReadRejectsUnusableIndexedEntries(t *testing.T) {
 func TestCheckedTruncIndexDistinguishesCollisionAndUnreadableHolder(t *testing.T) {
 	k1, k2 := keyWithPrefix(7, 1), keyWithPrefix(7, 2)
 	slots := fakeSlots{0: k1}
-	idx := NewTruncIndex(slots.resolve, 1).(*truncIndex)
+	idx := NewTruncIndex(slots.resolve).(*truncIndex)
 	idx.Put(k1, 0)
 	if _, ok, err := idx.GetChecked(k2); ok || err != nil {
 		t.Fatal("resolved prefix collision should be an ordinary absence")

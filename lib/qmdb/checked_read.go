@@ -89,7 +89,7 @@ func (t *truncIndex) GetChecked(k Hash) (uint64, bool, error) {
 	if slot, ok := t.ovf[k]; ok {
 		return slot, true, nil
 	}
-	slot, ok := t.m[prefixOf(k)]
+	slot, ok := t.m.get(&k)
 	if !ok {
 		return 0, false, nil
 	}
