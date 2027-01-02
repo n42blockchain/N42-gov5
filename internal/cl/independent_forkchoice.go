@@ -67,7 +67,8 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
 	"github.com/n42blockchain/N42/lib/kv"
-	log "github.com/n42blockchain/N42/lib/log/v3"
+	p2plog "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/log"
 )
 
 const (
@@ -88,7 +89,7 @@ const (
 // driver until the service context is cancelled. Started by Service.Start when a
 // sentinel discovery port is configured (otherwise the lightweight follower runs).
 func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig, beaconCfg *clparams.BeaconChainConfig, net clparams.NetworkType) {
-	logger := log.Root()
+	logger := p2plog.Root() // the network layer takes this library's type
 
 	// 1. Weak-subjectivity anchor: the node's own last finalized state, else one
 	//    from checkpoint sync.
@@ -581,7 +582,7 @@ func (s *statusTeller) tell(r headResolver) error {
 	}
 	s.head, s.finalized = head, finalized
 	log.Info("Caplin independent fork choice: new head",
-		"slot", slot, "headRoot", head, "finalizedEpoch", finalized.Epoch, "finalizedRoot", finalized.Root)
+		"slot", slot, "headRoot", head.Hex(), "finalizedEpoch", finalized.Epoch, "finalizedRoot", finalized.Root.Hex())
 	return nil
 }
 

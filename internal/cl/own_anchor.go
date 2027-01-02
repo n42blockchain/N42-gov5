@@ -18,7 +18,7 @@ import (
 	state2 "github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
-	"github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/log"
 )
 
 // ownAnchorInterval bounds how often the finalized state is written: a state of

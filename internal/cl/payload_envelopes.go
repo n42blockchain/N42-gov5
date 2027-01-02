@@ -22,7 +22,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/phase1/core/state"
 	"github.com/n42blockchain/N42/internal/cl/phase1/forkchoice"
 	"github.com/n42blockchain/N42/internal/cl/utils"
-	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/log"
 )
 
 // envelopeMap holds payload envelopes by the root of their beacon block.
