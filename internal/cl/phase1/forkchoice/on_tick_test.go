@@ -5,8 +5,9 @@ package forkchoice
 import (
 	"testing"
 
-	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 )
 
 // A node may be started before the chain's genesis. Its clock stands at slot 0
