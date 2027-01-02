@@ -25,19 +25,7 @@ func (c *ConsensusHandlers) columnsByRange(s network.Stream) error {
 	if !c.consumeRateLimit(s, int(req.Count)*req.Columns.Length()-1) {
 		return nil
 	}
-	// Pin one head and follow its parents. Never mix forks at a slot.
-	root := c.forkChoiceReader.Ancestor(c.hs.Status().HeadRoot, req.StartSlot+req.Count-1).Root
-	var roots []common.Hash
-	for end := req.StartSlot + req.Count; end > req.StartSlot; {
-		h, ok := c.forkChoiceReader.GetHeader(root)
-		if !ok || h.Slot < req.StartSlot || h.Slot >= end {
-			break
-		}
-		roots = append(roots, root)
-		root, end = h.ParentRoot, h.Slot
-	}
-	slices.Reverse(roots)
-	for _, r := range roots {
+	for _, r := range c.chainRoots(req.StartSlot, req.Count) {
 		if err := c.writeColumns(s, r, req.Columns); err != nil {
 			return err
 		}

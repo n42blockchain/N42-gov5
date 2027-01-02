@@ -8,13 +8,15 @@
 package handlers
 
 import (
+	"slices"
+
 	"github.com/libp2p/go-libp2p/core/network"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
-	"github.com/n42blockchain/N42/internal/cl/sentinel/communication/ssz_snappy"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
+	"github.com/n42blockchain/N42/internal/cl/sentinel/communication/ssz_snappy"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -29,50 +31,45 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return err
 	}
 
+	count := min(req.Count, MaxRequestsBlocks)
+	if count == 0 || req.StartSlot+count < count {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
+	}
 	// Consume additional rate-limit tokens proportional to the requested block count.
-	if cost := min(int(req.Count), MaxRequestsBlocks) - 1; !c.consumeRateLimit(s, cost) {
+	if !c.consumeRateLimit(s, int(count)-1) {
 		return nil
 	}
-
-	tx, err := c.indiciesDB.BeginRo(c.ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	written := uint64(0)
-	for slot := req.StartSlot; slot < req.StartSlot+MaxRequestsBlocks; slot++ {
-		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
-		if err != nil {
-			return err
-		}
-		if block == nil {
+	for _, root := range c.chainRoots(req.StartSlot, count) {
+		block, ok := c.forkChoiceReader.GetBlock(root)
+		if !ok || block == nil { // the anchor has a header only
 			continue
 		}
-
-		// Read the fork digest
-		forkDigest, err := c.ethClock.ComputeForkDigest(slot / c.beaconConfig.SlotsPerEpoch)
+		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
 		if err != nil {
 			return err
 		}
-
-		if _, err := s.Write([]byte{0}); err != nil {
+		if err := ssz_snappy.EncodeAndWrite(s, block, append([]byte{SuccessfulResponsePrefix}, forkDigest[:]...)...); err != nil {
 			return err
-		}
-		if _, err := s.Write(forkDigest[:]); err != nil {
-			return err
-		}
-		// obtain block and write
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
-			return err
-		}
-		written++
-		if written >= req.Count {
-			break
 		}
 	}
-
 	return nil
+}
+
+// chainRoots returns the held blocks of count slots from start, oldest first. It pins one head and
+// follows its parents, never mixing forks at a slot.
+func (c *ConsensusHandlers) chainRoots(start, count uint64) []common.Hash {
+	root := c.forkChoiceReader.Ancestor(c.hs.Status().HeadRoot, start+count-1).Root
+	var roots []common.Hash
+	for end := start + count; end > start; {
+		h, ok := c.forkChoiceReader.GetHeader(root)
+		if !ok || h.Slot < start || h.Slot >= end {
+			break
+		}
+		roots = append(roots, root)
+		root, end = h.ParentRoot, h.Slot
+	}
+	slices.Reverse(roots)
+	return roots
 }
 
 func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
