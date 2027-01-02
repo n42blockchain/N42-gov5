@@ -1820,5 +1820,7 @@ carries `max(execution gas, state gas)` (EIP-8037). Such a block ends with
 
 Only the offline replay tool has this path; it is experimental and off by
 default. The node's own parallel executor is not affected: it runs Amsterdam
-blocks serial (`parallelRulesUnsupported`). `TestEESTBlocksOnProfile1` in
+blocks serial (`parallelRulesUnsupported`). Two reasons hold that guard: the
+two gas sums of EIP-8037, and the block access list (EIP-7928), which a
+parallel run doesn't record. `TestEESTBlocksOnProfile1` in
 `tests/` compares both of the node's paths, should that ever be lifted.
