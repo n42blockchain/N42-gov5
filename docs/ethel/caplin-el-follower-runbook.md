@@ -55,6 +55,24 @@ A public beacon checkpoint-sync endpoint (e.g. ethstaker / your own CL) serves
 `/eth/v2/debug/beacon/states/finalized` as SSZ; `RemoteCheckpointSync` uses the
 network's default endpoint list when `--caplin.checkpoint.url` is empty.
 
+## Peers
+
+- **A single peer must hold all data columns.** The node samples 8 columns per
+  block, and a peer serves only the columns of its own custody groups. With one
+  peer that holds fewer than all 128, blocks with blobs cannot be completed and
+  the head stays where it was. Use a peer with full custody, or several peers.
+- **A lost peer is dialed again every 3 minutes.** After a cut or a restart, no
+  peers for up to about 3 minutes is normal.
+- **Nothing before the start block can be served.** The node starts from a
+  finalized state and has no earlier blocks. It asks its peers for the block of
+  that state; until one has sent it, it cannot serve that block either.
+- **Next to Teku, name this node as a static peer there** (`--p2p-static-peers`).
+  Teku asks a peer whose finality is ahead of its own for its own finalized
+  block. If this node started later than that block it has no answer, and Teku
+  then refuses the node id for 12 hours. Static peers are exempt. This matters
+  when Teku is restarted and is still behind. The node id is kept in
+  `<caplin datadir>/caplin-nodekey`.
+
 ## Validation (catch-up → 12 s live)
 
 Live validation needs a reachable beacon checkpoint endpoint + the EL on eth/68
