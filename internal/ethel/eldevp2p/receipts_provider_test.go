@@ -17,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -24,6 +25,10 @@ import (
 // types the receipts' network forms carry; a block without transactions
 // has an empty list rather than none.
 func TestChaindataProviderGetReceiptsByHash(t *testing.T) {
+	modules.N42Init()
+	prev := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prev })
 	db := memdb.NewTestDB(t)
 	from := types.HexToAddress("0x1000000000000000000000000000000000000001")
 	to := types.HexToAddress("0x2000000000000000000000000000000000000002")

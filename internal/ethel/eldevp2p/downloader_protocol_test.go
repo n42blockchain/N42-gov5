@@ -16,6 +16,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/api"
+	"github.com/n42blockchain/N42/internal/network/eth69"
 )
 
 func TestLiveProbeWaitHonorsPeerHandshakeGrace(t *testing.T) {
