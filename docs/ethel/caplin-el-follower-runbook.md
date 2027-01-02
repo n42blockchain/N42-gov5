@@ -10,8 +10,8 @@ for the A-vs-B decision and the full component-stack port.
 
 With beacon p2p on (`--caplin.sentinel.discovery.port` or `--caplin.peer`) the
 checkpoint endpoint is needed for the first start only. The node stores its
-finalized state in `<caplin datadir>/latest.ssz_snappy`, at most once an hour,
-and starts from it. A file that is damaged, of another network or older than the
+finalized state in `<caplin datadir>/latest.ssz_snappy`, once for each hour of the
+chain, and starts from it. A file that is damaged, of another network or older than the
 weak-subjectivity period is refused with one error line; then the endpoint is
 asked, if the flag names one.
 

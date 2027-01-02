@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -92,22 +94,20 @@ func TestOwnAnchorSurvivesARestart(t *testing.T) {
 
 type movingFinality struct {
 	st   *state.CachingBeaconState
-	root common.Hash
-	seen []common.Hash
+	at   atomic.Uint64
+	seen []uint64
 }
-
-func (m *movingFinality) AnchorRoot() common.Hash { return common.Hash{1} }
 
 func (m *movingFinality) FinalizedCheckpoint() solid.Checkpoint {
-	return solid.Checkpoint{Root: m.root}
+	return solid.Checkpoint{Epoch: m.at.Load()}
 }
 
-func (m *movingFinality) GetStateAtBlockRoot(root common.Hash, _ bool) (*state.CachingBeaconState, error) {
-	m.seen = append(m.seen, root)
+func (m *movingFinality) GetStateAtBlockRoot(common.Hash, bool) (*state.CachingBeaconState, error) {
+	m.seen = append(m.seen, m.at.Load())
 	return m.st, nil
 }
 
-func TestOwnAnchorIsWrittenAtMostOnceAnInterval(t *testing.T) {
+func TestOwnAnchorFollowsFinality(t *testing.T) {
 	_, fc, _ := openVectorCase(t, "votes", t.TempDir())
 	st, err := fc.GetStateAtBlockRoot(fc.AnchorRoot(), true)
 	if err != nil {
@@ -117,27 +117,20 @@ func TestOwnAnchorIsWrittenAtMostOnceAnInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		m := &movingFinality{st: st, root: common.Hash{1}}
+		m := &movingFinality{st: st}
 		s := &Service{ctx: ctx}
 		s.cfg.DataDir = dir
+		cfg := st.BeaconConfig()
+		hour := uint64(ownAnchorInterval/time.Second) / (cfg.SecondsPerSlot * cfg.SlotsPerEpoch)
+		m.at.Store(7)
 		go s.ownAnchorLoop(m)
-		step := func(d time.Duration, want int) {
-			t.Helper()
-			time.Sleep(d)
+		for _, epoch := range []uint64{7, 7 + hour - 1, 7 + hour, 7 + hour + 1, 7 + 3*hour} {
+			m.at.Store(epoch)
+			time.Sleep(time.Minute) // faster than the clock: a node that catches up
 			synctest.Wait()
-			if len(m.seen) != want {
-				t.Fatalf("%d states written, want %d", len(m.seen), want)
-			}
 		}
-		step(time.Second, 1)
-		m.root = common.Hash{2}
-		step(time.Minute, 2) // the first finality after the anchor is written at once
-		m.root = common.Hash{3}
-		step(ownAnchorInterval/2, 2)
-		step(ownAnchorInterval, 3)
-		step(2*ownAnchorInterval, 3) // the same finality isn't written twice
-		if m.seen[2] != m.root {
-			t.Fatalf("wrote %v, not the finalized %v", m.seen[2], m.root)
+		if want := []uint64{7, 7 + hour, 7 + 3*hour}; !slices.Equal(m.seen, want) {
+			t.Fatalf("written at epochs %v, want %v", m.seen, want)
 		}
 	})
 }

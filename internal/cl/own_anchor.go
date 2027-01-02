@@ -21,8 +21,8 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-// ownAnchorInterval bounds how often the finalized state is written: a state of
-// mainnet has well over 100 MB.
+// ownAnchorInterval is the chain time between two stored finalized states: a state
+// of mainnet has well over 100 MB.
 const ownAnchorInterval = time.Hour
 
 func ownAnchorPath(dir string) string { return filepath.Join(dir, clparams.LatestStateFileName) }
@@ -126,21 +126,20 @@ func (s *Service) anchorState(cfg *clparams.BeaconChainConfig, remote func(conte
 }
 
 type finalizedStates interface {
-	AnchorRoot() common.Hash
 	FinalizedCheckpoint() solid.Checkpoint
 	GetStateAtBlockRoot(common.Hash, bool) (*state2.CachingBeaconState, error)
 }
 
-// ownAnchorLoop stores the anchor, the next finalized state, and from then on one
-// at most once an interval, so that the next start needs no other node's endpoint.
+// ownAnchorLoop stores the anchor, then the finalized state whenever it is an
+// interval ahead of the stored one, so that the next start needs no other node's
+// endpoint. The chain's time counts, not the clock, which begins anew at a restart.
 func (s *Service) ownAnchorLoop(fc finalizedStates) {
 	ticker := time.NewTicker(blockSyncInterval)
 	defer ticker.Stop()
-	var last common.Hash
-	var written time.Time
+	var next uint64
 	for {
-		if root := fc.FinalizedCheckpoint().Root; root != last && (written.IsZero() || time.Since(written) >= ownAnchorInterval) {
-			st, err := fc.GetStateAtBlockRoot(root, true)
+		if cp := fc.FinalizedCheckpoint(); cp.Epoch >= next {
+			st, err := fc.GetStateAtBlockRoot(cp.Root, true)
 			if err == nil && st == nil {
 				err = errors.New("state not held")
 			}
@@ -148,12 +147,11 @@ func (s *Service) ownAnchorLoop(fc finalizedStates) {
 				err = writeOwnAnchor(s.cfg.DataDir, st)
 			}
 			if err != nil {
-				log.Warn("Caplin independent fork choice: finalized state not stored", "root", root, "err", err)
+				log.Warn("Caplin independent fork choice: finalized state not stored", "root", cp.Root, "err", err)
 			} else {
-				if last = root; root != fc.AnchorRoot() {
-					written = time.Now()
-				}
-				log.Info("Caplin independent fork choice: finalized state stored", "root", root, "slot", st.Slot())
+				cfg := st.BeaconConfig()
+				next = cp.Epoch + max(1, uint64(ownAnchorInterval/time.Second)/(cfg.SecondsPerSlot*cfg.SlotsPerEpoch))
+				log.Info("Caplin independent fork choice: finalized state stored", "root", cp.Root, "slot", st.Slot())
 			}
 		}
 		select {
