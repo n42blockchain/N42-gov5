@@ -1824,3 +1824,14 @@ blocks serial (`parallelRulesUnsupported`). Two reasons hold that guard: the
 two gas sums of EIP-8037, and the block access list (EIP-7928), which a
 parallel run doesn't record. `TestEESTBlocksOnProfile1` in
 `tests/` compares both of the node's paths, should that ever be lifted.
+
+## eth-el on plain state: a payload on a side branch rebuilds the whole hashed state (2027-01-02, open; read from the code)
+
+`newPayload` for a block whose parent isn't the head, or after an undone block,
+clears both trie tables and calls `RebuildHashedState` inside the transaction
+that is thrown away afterwards (`executePayloadDetailedModeWithParent` in
+`internal/api/engine_state_adapter.go`). On a test network that takes
+milliseconds. On a state of mainnet's size it would take hours, for every such
+payload. The hashed state can go back by the recorded changes instead
+(`UnwindHashedCanonical`), and will be the road for a node under a consensus
+client; the plain road stays as it is.
