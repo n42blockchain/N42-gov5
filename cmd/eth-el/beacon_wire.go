@@ -20,7 +20,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl"
 	"github.com/n42blockchain/N42/internal/cl/eladapter"
 	"github.com/n42blockchain/N42/internal/ethel"
-	"github.com/n42blockchain/N42/log"
 )
 
 // caplinHandle owns the running Caplin service so the shutdown path can
@@ -43,10 +42,6 @@ type caplinHandle struct {
 func startCaplin(ctx context.Context, cfg conf.BeaconCfg, node *ethel.Node) (*caplinHandle, error) {
 	if cfg.Enabled && node == nil {
 		return nil, fmt.Errorf("startCaplin: node must not be nil when caplin is enabled")
-	}
-	if cfg.Enabled && cfg.CheckpointSyncURL == "" {
-		log.Warn("eth-el: Caplin enabled but no CheckpointSyncURL — follower idle (no finality source)",
-			"recommendation", "set BeaconCfg.CheckpointSyncURL to a beacon checkpoint endpoint, or run an external CL against engine API at :20014 (docs/ethel/external-cl-runbook.md)")
 	}
 
 	// Pass node as both providers: ethel.Node implements both

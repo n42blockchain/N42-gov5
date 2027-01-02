@@ -140,6 +140,8 @@ func (s *Service) Start() error {
 			go s.runFinalityFollower(beaconCfg, netType)
 			log.Info("Caplin lightweight EL-follower enabled", "checkpointURL", s.cfg.CheckpointSyncURL)
 		}
+	} else if s.engine != nil {
+		log.Warn("Caplin follows no chain: no checkpoint address, and no finalized state of its own in the data directory")
 	}
 
 	log.Info("Caplin started",
