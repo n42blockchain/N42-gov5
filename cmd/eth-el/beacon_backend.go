@@ -221,7 +221,7 @@ func (b *ethELBackend) buildAPIs() error {
 	}
 
 	b.apiCore = api.NewAPI(nil, rwdb, engine, nil, nil, chainCfg)
-	b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine)
+	b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine).WithHeadMarker(true)
 	if d, ok := b.exec.(interface{ HeaderFreezerDir() string }); ok {
 		// Open as long as the process runs, like the backend.
 		if headers := ethel.OpenBlockHashHeaders(d.HeaderFreezerDir()); headers != nil {

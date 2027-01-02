@@ -26,7 +26,9 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
@@ -40,6 +42,7 @@ import (
 	mdbxkv "github.com/n42blockchain/N42/lib/kv/mdbx"
 	liblog "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
 	"github.com/n42blockchain/N42/params"
 )
@@ -55,11 +58,11 @@ type realExecProvider struct {
 	frz      *freezer.Freezer
 }
 
-func (p *realExecProvider) DB() kv.RoDB                     { return p.rw }
-func (p *realExecProvider) RwDB() kv.RwDB                   { return p.rw }
+func (p *realExecProvider) DB() kv.RoDB                      { return p.rw }
+func (p *realExecProvider) RwDB() kv.RwDB                    { return p.rw }
 func (p *realExecProvider) ChainConfig() *params.ChainConfig { return p.chainCfg }
-func (p *realExecProvider) Engine() consensus.Engine        { return p.engine }
-func (p *realExecProvider) OutFreezer() *freezer.Freezer    { return p.frz }
+func (p *realExecProvider) Engine() consensus.Engine         { return p.engine }
+func (p *realExecProvider) OutFreezer() *freezer.Freezer     { return p.frz }
 
 func newRealExecProvider(t *testing.T) *realExecProvider {
 	t.Helper()
@@ -79,6 +82,7 @@ func newRealExecProvider(t *testing.T) *realExecProvider {
 		Path(filepath.Join(dir, "chaindata")).
 		PageSize(4096).
 		MapSize(1 * datasize.GB).
+		WithTableCfg(ethel.ChainTableCfg).
 		Open(context.Background())
 	if err != nil {
 		t.Fatalf("open mdbx: %v", err)
@@ -295,8 +299,36 @@ func TestPhase71_BackendInProcess_UpdateForkchoice_UnknownHead(t *testing.T) {
 // the Backend uses. Catches signature drift between this test helper
 // and the production wiring at build time.
 var (
-	_ chaindbProvider             = (*realExecProvider)(nil)
-	_ executionProvider           = (*realExecProvider)(nil)
-	_ eladapter.Backend           = (*ethELBackend)(nil)
-	_ types.Hash                  = types.Hash{} // pin the import used in synthetic fields
+	_ chaindbProvider   = (*realExecProvider)(nil)
+	_ executionProvider = (*realExecProvider)(nil)
+	_ eladapter.Backend = (*ethELBackend)(nil)
+	_ types.Hash        = types.Hash{} // pin the import used in synthetic fields
 )
+
+// The download road reads how far the state is from the head marker. The built-in
+// consensus layer has to move it, or blocks it has run are downloaded again.
+func TestBackendForkchoiceMovesHeadMarker(t *testing.T) {
+	prov := newRealExecProvider(t)
+	backend := newEthELBackendWith(prov, prov)
+	if err := backend.initAPIs(); err != nil {
+		t.Fatal(err)
+	}
+	h := &block.Header{Number: uint256.NewInt(50), Difficulty: uint256.NewInt(0)}
+	if err := prov.rw.Update(t.Context(), func(tx kv.RwTx) error {
+		rawdb.WriteHeader(tx, h)
+		return rawdb.WriteCanonicalHash(tx, h.Hash(), 50)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.stateAdpt.ForkchoiceUpdated(h.Hash(), types.Hash{}, types.Hash{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := prov.rw.View(t.Context(), func(tx kv.Tx) error {
+		if n, ok := ethel.ReadHeadMarker(tx); !ok || n != 50 {
+			t.Fatalf("head marker %d %v, want 50", n, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
