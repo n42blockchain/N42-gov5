@@ -593,6 +593,34 @@ func (f *ForkChoiceStore) invalidateOptimisticBranch(block *cltypes.BeaconBlock,
 	return nil
 }
 
+// VerifyProposer checks a block's proposer and signature against the state of its
+// parent, which must be known. Beyond the lookahead of that state any validator
+// may have signed: only the block's own import can tell.
+func (f *ForkChoiceStore) VerifyProposer(blk *cltypes.SignedBeaconBlock) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	parent, err := f.forkGraph.GetState(blk.Block.ParentRoot, false)
+	if err != nil {
+		return err
+	}
+	if parent == nil {
+		return errors.New("the parent's state is not known")
+	}
+	if parent.Version() >= clparams.FuluVersion {
+		start := parent.Slot() - parent.Slot()%f.beaconCfg.SlotsPerEpoch
+		lookahead := parent.GetProposerLookahead()
+		if at := blk.Block.Slot - start; blk.Block.Slot >= start && at < uint64(lookahead.Length()) && lookahead.Get(int(at)) != blk.Block.ProposerIndex {
+			return errors.New("not the proposer of the slot")
+		}
+	}
+	if ok, err := eth2.VerifyBlockSignature(parent, blk); err != nil {
+		return err
+	} else if !ok {
+		return errors.New("wrong proposer signature")
+	}
+	return nil
+}
+
 // VerifyGossipProposer checks the signed message without looking up its parent.
 // The second result is false if the head cannot yet tell us the proposer.
 func (f *ForkChoiceStore) VerifyGossipProposer(blk *cltypes.SignedBeaconBlock) (valid, available bool) {

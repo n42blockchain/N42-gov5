@@ -42,6 +42,8 @@ func (f *fakeImportStore) VerifyGossipProposer(*cltypes.SignedBeaconBlock) (bool
 	return true, true
 }
 
+func (f *fakeImportStore) VerifyProposer(*cltypes.SignedBeaconBlock) error { return nil }
+
 func (f *fakeImportStore) OnBlock(_ context.Context, b *cltypes.SignedBeaconBlock, _, _, _ bool) error {
 	if f.needs[b.Block.ParentRoot] && !f.payloads[b.Block.ParentRoot] {
 		f.calls = append(f.calls, "pending")

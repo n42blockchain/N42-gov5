@@ -36,6 +36,9 @@ func (g *columnGate) checkBlock(ctx context.Context, b *cltypes.SignedBeaconBloc
 		if err != nil {
 			return err
 		}
+		if err = g.VerifyProposer(b); err != nil {
+			return err
+		}
 		if err = g.check(ctx, b, root); err != nil {
 			return fmt.Errorf("%w: %w", forkchoice.ErrEIP7594ColumnDataNotAvailable, err)
 		}

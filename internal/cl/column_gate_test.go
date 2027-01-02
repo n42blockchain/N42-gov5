@@ -110,3 +110,43 @@ func TestSlowFuluSampleDoesNotBlockImport(t *testing.T) {
 		t.Fatal("slow sample blocked an unrelated import")
 	}
 }
+
+// Before the import of a Fulu block its columns are asked for only if the
+// proposer of its slot has signed it.
+func TestColumnsOnlyForASignedBlock(t *testing.T) {
+	c, fc, steps := openVectorCase(t, "votes", t.TempDir())
+	asked := 0
+	importer := &blockImporter{slotsPerEpoch: c.cfg.SlotsPerEpoch, store: &columnGate{columnStore: fc, check: func(context.Context, *cltypes.SignedBeaconBlock, common.Hash) error {
+		asked++
+		return nil
+	}}}
+	blocks := 0
+	for _, s := range steps {
+		if s.Tick != nil {
+			fc.OnTick(*s.Tick)
+		}
+		if s.Block == "" {
+			continue
+		}
+		if err := fc.VerifyProposer(c.block(s.Block)); err != nil {
+			t.Fatal(err)
+		}
+		other := c.block(s.Block) // another validator names itself
+		other.Block.ProposerIndex++
+		if err := fc.VerifyProposer(other); err == nil || err.Error() != "not the proposer of the slot" {
+			t.Fatalf("slot %d: %v", other.Block.Slot, err)
+		}
+		invented := c.block(s.Block)
+		invented.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{0xc0})
+		if err := importer.takeBlock(t.Context(), invented); err == nil || asked != 0 {
+			t.Fatalf("slot %d: %v, columns asked for %d times", invented.Block.Slot, err, asked)
+		}
+		if err := importer.takeBlock(t.Context(), c.block(s.Block)); err != nil {
+			t.Fatal(err)
+		}
+		blocks++
+	}
+	if blocks == 0 {
+		t.Fatal("no block in the case")
+	}
+}
