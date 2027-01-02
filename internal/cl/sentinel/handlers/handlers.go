@@ -106,6 +106,8 @@ func NewConsensusHandlers(
 	if c.enableBlocks {
 		hm[communication.BeaconBlocksByRangeProtocolV2] = c.beaconBlocksByRangeHandler
 		hm[communication.BeaconBlocksByRootProtocolV2] = c.beaconBlocksByRootHandler
+		hm[communication.ExecutionPayloadEnvelopesByRangeProtocolV1] = c.envelopesByRange
+		hm[communication.ExecutionPayloadEnvelopesByRootProtocolV1] = c.envelopesByRoot
 		if c.dataColumnStorage != nil && c.forkChoiceReader != nil && c.peerdasStateReader != nil && c.peerdasStateReader.GetRealCgc() > 0 {
 			hm[communication.DataColumnSidecarsByRangeProtocolV1] = c.columnsByRange
 			hm[communication.DataColumnSidecarsByRootProtocolV1] = c.columnsByRoot
