@@ -83,6 +83,19 @@ func UnwindHashedCanonicalWith(tx kv.RwTx, from, to uint64, extra BlockChangesPr
 		if root, err = trc.ComputeRoot(accounts, storage); err != nil {
 			return root, err
 		}
+		// The block that takes n's place need not touch the same keys.
+		for addr := range accounts {
+			if err := bitmapdb.TruncateRange64(tx, modules.AccountsHistory, addr[:], n); err != nil {
+				return root, err
+			}
+		}
+		for addr, slots := range storage {
+			for slot := range slots {
+				if err := bitmapdb.TruncateRange64(tx, modules.StorageHistory, modules.PlainGenerateCompositeStorageKey(addr[:], slot[:]), n); err != nil {
+					return root, err
+				}
+			}
+		}
 		// MDBX rows are deleted regardless (no-op when the block's changesets
 		// live in the freezer — those get overwritten by the re-imported
 		// canonical block's Append).
