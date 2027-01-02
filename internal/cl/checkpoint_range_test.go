@@ -28,13 +28,29 @@ func TestCheckpointRangeRetriesOldReplies(t *testing.T) {
 		execution = append(execution, b.Block.Slot)
 		return nil
 	}
-	next := applyBlockRange(anchor+1, 4, []*cltypes.SignedBeaconBlock{block(99), block(100)}, apply)
+	var fetched []uint64
+	fetch := func(blocks []*cltypes.SignedBeaconBlock) {
+		for _, b := range blocks {
+			fetched = append(fetched, b.Block.Slot)
+		}
+	}
+	next := applyBlockRange(anchor+1, 4, []*cltypes.SignedBeaconBlock{block(99), block(100)}, fetch, apply)
 	if next != anchor+1 {
 		t.Fatalf("old reply skipped the first missing slot, next=%d", next)
 	}
-	next = applyBlockRange(next, 4, []*cltypes.SignedBeaconBlock{block(100), block(101), block(102)}, apply)
-	if next != 103 || !slices.Equal(execution, []uint64{101, 102}) {
-		t.Fatalf("mixed reply next=%d, execution=%v", next, execution)
+	next = applyBlockRange(next, 4, []*cltypes.SignedBeaconBlock{nil, block(100), block(101), block(102), block(102), block(1 << 40), block(105)}, fetch, apply)
+	if next != 103 || !slices.Equal(execution, []uint64{101, 102}) || !slices.Equal(fetched, execution) {
+		t.Fatalf("mixed reply next=%d, execution=%v, columns asked for %v", next, execution, fetched)
+	}
+	// An answer that leads nowhere costs one request for columns, not eight.
+	var invented []*cltypes.SignedBeaconBlock
+	for slot := uint64(200); slot < 264; slot++ {
+		invented = append(invented, block(slot))
+	}
+	fetched = nil
+	refuse := func(*cltypes.SignedBeaconBlock) error { return forkchoice.ErrNotFinalizedDescendant }
+	if next = applyBlockRange(200, 64, invented, fetch, refuse); next != 200 || len(fetched) != columnBlocks {
+		t.Fatalf("invented blocks: next=%d, columns of %d", next, len(fetched))
 	}
 }
 

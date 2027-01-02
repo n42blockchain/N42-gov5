@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -77,6 +78,10 @@ const (
 	blockSyncInterval = 4 * time.Second
 	// blockSyncChunk is the max beacon-blocks-by-range count per request.
 	blockSyncChunk = 64
+
+	// columnBlocks is for how many blocks one request asks the data columns.
+	// It bounds an answer to a few megabytes.
+	columnBlocks = 8
 	// headDriveInterval2 is how often we recompute the fork-choice head and drive
 	// the EL. One head re-eval per few seconds keeps the EL head live.
 	headDriveInterval2 = 2 * time.Second
@@ -223,6 +228,8 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 	late, _ := lru.New[common.Hash, bool](64)
 	gate := &columnGate{columnStore: fc, late: late, check: func(ctx context.Context, b *cltypes.SignedBeaconBlock, root common.Hash) error {
 		return sampler.Check(ctx, beaconRpc, b, root)
+	}, fetch: func(ctx context.Context, blocks []*cltypes.SignedBeaconBlock) {
+		sampler.Prefetch(ctx, beaconRpc, blocks)
 	}}
 	importer := &blockImporter{store: gate, slotsPerEpoch: beaconCfg.SlotsPerEpoch, maxBytes: maxWalkBackBytes, byRoot: func(ctx context.Context, root common.Hash) ([]*cltypes.SignedExecutionPayloadEnvelope, error) {
 		envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRootReq(ctx, [][32]byte{root})
@@ -370,7 +377,11 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockI
 					envs, _, err := beaconRpc.SendExecutionPayloadEnvelopesByRangeReq(s.ctx, start, count)
 					return envs, err
 				})
-				next := applyBlockRange(start, count, blocks, func(blk *cltypes.SignedBeaconBlock) error {
+				fetch := func([]*cltypes.SignedBeaconBlock) {}
+				if gate, ok := importer.store.(*columnGate); ok {
+					fetch = func(blocks []*cltypes.SignedBeaconBlock) { gate.fetch(s.ctx, blocks) }
+				}
+				next := applyBlockRange(start, count, blocks, fetch, func(blk *cltypes.SignedBeaconBlock) error {
 					return importer.importBranch(s.ctx, blk, envelopes)
 				})
 				if next == start {
@@ -382,18 +393,31 @@ func (s *Service) blockSyncLoop(fc *forkchoice.ForkChoiceStore, importer *blockI
 	}
 }
 
-// Advance only through a block actually accepted from the requested range.
-func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock, apply func(*cltypes.SignedBeaconBlock) error) uint64 {
-	next := nextSlot
+// Advance only through a block actually accepted from the requested range. Of an
+// answer only the slots asked for count, in ascending order. fetch gets
+// columnBlocks of them at a time, before they are applied.
+func applyBlockRange(nextSlot, count uint64, blocks []*cltypes.SignedBeaconBlock, fetch func([]*cltypes.SignedBeaconBlock), apply func(*cltypes.SignedBeaconBlock) error) uint64 {
+	var asked []*cltypes.SignedBeaconBlock
+	low := nextSlot
 	for _, blk := range blocks {
-		if blk == nil || blk.Block.Slot < nextSlot || blk.Block.Slot-nextSlot >= count {
-			continue
+		if blk != nil && blk.Block.Slot >= low && blk.Block.Slot-nextSlot < count {
+			asked, low = append(asked, blk), blk.Block.Slot+1
 		}
-		if err := apply(blk); err != nil {
-			log.Trace("Caplin independent fork choice: OnBlock rejected", "slot", blk.Block.Slot, "err", err)
-			continue
+	}
+	next := nextSlot
+	for part := range slices.Chunk(asked, columnBlocks) {
+		before := next
+		fetch(part)
+		for _, blk := range part {
+			if err := apply(blk); err != nil {
+				log.Trace("Caplin independent fork choice: OnBlock rejected", "slot", blk.Block.Slot, "err", err)
+				continue
+			}
+			next = blk.Block.Slot + 1
 		}
-		next = max(next, blk.Block.Slot+1)
+		if next == before {
+			break // the rest builds on these
+		}
 	}
 	return next
 }

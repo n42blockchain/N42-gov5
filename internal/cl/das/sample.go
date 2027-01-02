@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	"github.com/n42blockchain/N42/internal/cl/depshim/common"
@@ -30,6 +31,7 @@ type Sampler struct {
 	dir     string
 	floor   atomic.Uint64
 	mu      sync.Mutex
+	held    map[uint64][]*cltypes.DataColumnSidecar // by slot, unchecked: see Prefetch
 	missing *lru.Cache[common.Hash, []uint64]
 }
 
@@ -85,7 +87,14 @@ func (s *Sampler) Check(ctx context.Context, peer ColumnClient, b *cltypes.Signe
 		return err
 	}
 	if !known {
-		cols, _, err := peer.SendColumnSidecarsByRangeReqV1(ctx, b.Block.Slot, 1, want)
+		s.mu.Lock()
+		cols, held := s.held[b.Block.Slot]
+		delete(s.held, b.Block.Slot)
+		s.mu.Unlock()
+		var err error
+		if !held {
+			cols, _, err = peer.SendColumnSidecarsByRangeReqV1(ctx, b.Block.Slot, 1, want)
+		}
 		if take(cols, err) == nil && len(want) == 0 {
 			return nil
 		}
@@ -108,6 +117,42 @@ func (s *Sampler) Check(ctx context.Context, peer ColumnClient, b *cltypes.Signe
 		return fmt.Errorf("awaiting %d data columns", len(want))
 	}
 	return nil
+}
+
+// Prefetch asks for the samples of a few blocks with one request and holds the
+// answer in memory in place of the last one. Nothing of it is checked or kept on
+// disk before Check is called for its block.
+func (s *Sampler) Prefetch(ctx context.Context, peer ColumnClient, blocks []*cltypes.SignedBeaconBlock) {
+	held := make(map[uint64][]*cltypes.DataColumnSidecar)
+	var first, last uint64
+	for _, b := range blocks {
+		if c := b.GetBlobKzgCommitments(); c != nil && c.Len() > 0 {
+			if len(held) == 0 {
+				first = b.Block.Slot
+			}
+			last = b.Block.Slot
+			held[last] = nil
+		}
+	}
+	if len(held) < 2 { // Check asks for a single block just as well
+		return
+	}
+	cols, _, err := peer.SendColumnSidecarsByRangeReqV1(ctx, first, last-first+1, s.plan.Samples)
+	if err != nil {
+		return
+	}
+	for _, x := range cols {
+		slot := x.Slot
+		if h := x.SignedBlockHeader; h != nil && h.Header != nil && x.Version() < clparams.GloasVersion {
+			slot = h.Header.Slot
+		}
+		if _, asked := held[slot]; asked {
+			held[slot] = append(held[slot], x)
+		}
+	}
+	s.mu.Lock()
+	s.held = held
+	s.mu.Unlock()
 }
 
 // Merge against the latest set, not the snapshot used for the request.

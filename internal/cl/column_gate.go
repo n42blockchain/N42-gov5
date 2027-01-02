@@ -26,6 +26,7 @@ type columnStore interface {
 type columnGate struct {
 	columnStore
 	check func(context.Context, *cltypes.SignedBeaconBlock, common.Hash) error
+	fetch func(context.Context, []*cltypes.SignedBeaconBlock) // columns of a few blocks at once, ahead of check
 	late  *lru.Cache[common.Hash, bool]
 }
 
