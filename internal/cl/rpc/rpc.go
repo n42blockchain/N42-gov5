@@ -23,6 +23,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/golang/snappy"
 	"go.uber.org/zap/buffer"
+	"golang.org/x/time/rate"
 
 	"github.com/n42blockchain/N42/internal/cl/clparams"
 	"github.com/n42blockchain/N42/internal/cl/cltypes"
@@ -46,7 +47,14 @@ type BeaconRpcP2P struct {
 	sentinel     sentinelproto.SentinelClient
 	beaconConfig *clparams.BeaconChainConfig
 	ethClock     eth_clock.EthereumClock
+
+	// Peers close on a node that asks too much. Teku allows 100 requests and 500
+	// blocks in any 60 seconds: stay at 80 and 464, also with a single peer.
+	requests *rate.Limiter
+	blocks   *rate.Limiter
 }
+
+const maxBlocksBurst = 64
 
 // NewBeaconRpcP2P creates a new BeaconRpcP2P. beaconState is accepted for
 // signature compatibility with erigon's ClStages wiring; the block-only
@@ -57,6 +65,8 @@ func NewBeaconRpcP2P(ctx context.Context, sentinel sentinelproto.SentinelClient,
 		sentinel:     sentinel,
 		beaconConfig: beaconConfig,
 		ethClock:     ethClock,
+		requests:     rate.NewLimiter(1, 20),
+		blocks:       rate.NewLimiter(400./60, maxBlocksBurst),
 	}
 }
 
@@ -236,6 +246,9 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, co
 		Count:     count,
 		Step:      1, // deprecated, and must be set to 1.
 	}
+	if err := b.blocks.WaitN(ctx, int(min(count, maxBlocksBurst))); err != nil {
+		return nil, "", err
+	}
 	var buffer buffer.Buffer
 	if err := ssz_snappy.EncodeAndWrite(&buffer, req); err != nil {
 		return nil, "", err
@@ -373,28 +386,12 @@ func (b *BeaconRpcP2P) sendRequest(
 	topic string,
 	reqPayload []byte,
 ) ([]responseData, string, error) {
+	if err := b.requests.Wait(ctx); err != nil {
+		return nil, "", err
+	}
 	ctx, cn := context.WithTimeout(ctx, time.Second*2)
 	defer cn()
 	message, err := b.sentinel.SendRequest(ctx, &sentinelproto.RequestData{
-		Data:  reqPayload,
-		Topic: topic,
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	return b.parseResponseData(message)
-}
-
-func (b *BeaconRpcP2P) sendRequestWithPeer(
-	ctx context.Context,
-	topic string,
-	reqPayload []byte,
-	peerId string,
-) ([]responseData, string, error) {
-	ctx, cn := context.WithTimeout(ctx, time.Second*2)
-	defer cn()
-	message, err := b.sentinel.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{
-		Pid:   peerId,
 		Data:  reqPayload,
 		Topic: topic,
 	})
