@@ -24,7 +24,7 @@ type vector struct {
 	cfg                  *clparams.BeaconChainConfig
 }
 
-// Counts from the v1.7.4 release manifests, in minimal Fulu/Gloas,
+// Counts from the v1.7.5 release manifests, in minimal Fulu/Gloas,
 // mainnet Fulu/Gloas order. A missing handler must not shrink the run.
 var inventory = map[string][4]int{
 	"ssz_static":        {7380, 9065, 300, 451},
@@ -40,14 +40,14 @@ var inventory = map[string][4]int{
 	"merkle_proof":      {4, 0, 4, 0},
 	"fast_confirmation": {193, 196, 0, 0},
 	"light_client":      {14, 12, 4, 4},
-	"networking":        {221, 337, 220, 336},
+	"networking":        {223, 342, 222, 341},
 	"sync":              {1, 0, 1, 0},
 }
 
 func TestCLVectors(t *testing.T) {
 	root := os.Getenv("N42_CL_VECTORS")
 	if root == "" {
-		t.Skip("set N42_CL_VECTORS to the extracted v1.7.4 tests directory")
+		t.Skip("set N42_CL_VECTORS to the extracted v1.7.5 tests directory")
 	}
 	global := clparams.GetBeaconConfig()
 	if global == nil {

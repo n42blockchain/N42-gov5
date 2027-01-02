@@ -112,7 +112,7 @@ func (g *gossipChain) column(x *cltypes.DataColumnSidecar, msg gossipMessage, se
 	} else {
 		latest, _ := gossipCurrentSlot(g.head, msg.CurrentTimeMS+500)
 		n, ok := g.nodes[x.BeaconBlockRoot]
-		if x.Slot > latest || !ok {
+		if x.Slot > latest || x.Slot <= g.finalized.Epoch*cfg.SlotsPerEpoch || !ok {
 			return "ignore"
 		}
 		if n.post == nil || n.block.Slot != x.Slot {
