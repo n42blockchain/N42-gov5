@@ -23,7 +23,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/depshim/direct"
 	"github.com/n42blockchain/N42/internal/cl/depshim/sentinelproto"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
-	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 )
@@ -41,7 +40,6 @@ func createSentinel(
 	cfg *sentinel.SentinelConfig,
 	blockReader freezeblocks.BeaconSnapshotReader,
 	blobStorage blob_storage.BlobStorage,
-	indiciesDB kv.RwDB,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
 	ethClock eth_clock.EthereumClock,
 	dataColumnStorage blob_storage.DataColumnStorage,
@@ -55,7 +53,6 @@ func createSentinel(
 		ethClock,
 		blockReader,
 		blobStorage,
-		indiciesDB,
 		logger,
 		forkChoiceReader,
 		dataColumnStorage,
@@ -95,7 +92,6 @@ func StartSentinelService(
 	cfg *sentinel.SentinelConfig,
 	blockReader freezeblocks.BeaconSnapshotReader,
 	blobStorage blob_storage.BlobStorage,
-	indiciesDB kv.RwDB,
 	srvCfg *ServerConfig,
 	ethClock eth_clock.EthereumClock,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
@@ -108,7 +104,6 @@ func StartSentinelService(
 		cfg,
 		blockReader,
 		blobStorage,
-		indiciesDB,
 		forkChoiceReader,
 		ethClock,
 		dataColumnStorage,

@@ -17,7 +17,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/cltypes/solid"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
 	"github.com/n42blockchain/N42/internal/cl/sentinel/communication/ssz_snappy"
-	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
 const (
@@ -40,15 +39,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 		return nil
 	}
 	for _, root := range c.chainRoots(req.StartSlot, count) {
-		block, ok := c.forkChoiceReader.GetBlock(root)
-		if !ok || block == nil { // the anchor has a header only
-			continue
-		}
-		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return err
-		}
-		if err := ssz_snappy.EncodeAndWrite(s, block, append([]byte{SuccessfulResponsePrefix}, forkDigest[:]...)...); err != nil {
+		if err := c.writeBlock(s, root); err != nil {
 			return err
 		}
 	}
@@ -96,46 +87,28 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 		return nil
 	}
 
-	tx, err := c.indiciesDB.BeginRo(c.ctx)
+	for _, root := range blockRoots {
+		if err := c.writeBlock(s, root); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeBlock writes nothing for a block that is not held.
+func (c *ConsensusHandlers) writeBlock(s network.Stream, root common.Hash) error {
+	block, ok := c.forkChoiceReader.GetBlock(root)
+	if !ok || block == nil { // the start block is kept apart
+		var err error
+		if block, err = c.beaconDB.ReadBlockByRoot(c.ctx, nil, root); err != nil || block == nil {
+			return err
+		}
+	}
+	forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	var block *cltypes.SignedBeaconBlock
-	req.Range(func(index int, blockRoot common.Hash, length int) bool {
-		block, err = c.beaconDB.ReadBlockByRoot(c.ctx, tx, blockRoot)
-		if err != nil {
-			return false
-		}
-		// Recently received blocks (e.g. via gossip) may not have been persisted yet.
-		if block == nil && c.forkChoiceReader != nil {
-			block, _ = c.forkChoiceReader.GetBlock(blockRoot)
-		}
-		if block == nil {
-			log.Debug("[Sentinel] beaconBlocksByRoot: block not found", "root", blockRoot)
-			return true
-		}
-
-		forkDigest, err := c.ethClock.ComputeForkDigest(block.Block.Slot / c.beaconConfig.SlotsPerEpoch)
-		if err != nil {
-			return false
-		}
-
-		if _, err = s.Write([]byte{0}); err != nil {
-			return false
-		}
-
-		if _, err = s.Write(forkDigest[:]); err != nil {
-			return false
-		}
-		if err = ssz_snappy.EncodeAndWrite(s, block); err != nil {
-			return false
-		}
-		return true
-	})
-
-	return err
+	return ssz_snappy.EncodeAndWrite(s, block, append([]byte{SuccessfulResponsePrefix}, forkDigest[:]...)...)
 }
 
 type emptyString struct{}

@@ -47,7 +47,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/das"
 	peerdasstate "github.com/n42blockchain/N42/internal/cl/das/state"
 	common "github.com/n42blockchain/N42/internal/cl/depshim/common"
-	"github.com/n42blockchain/N42/internal/cl/depshim/freezeblocks"
 	"github.com/n42blockchain/N42/internal/cl/depshim/nat"
 	"github.com/n42blockchain/N42/internal/cl/gossip"
 	clp2p "github.com/n42blockchain/N42/internal/cl/p2p"
@@ -62,6 +61,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/rpc"
 	clsentinel "github.com/n42blockchain/N42/internal/cl/sentinel"
 	sentinelservice "github.com/n42blockchain/N42/internal/cl/sentinel/service"
+	"github.com/n42blockchain/N42/internal/cl/transition/impl/eth2"
 	"github.com/n42blockchain/N42/internal/cl/utils"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/cl/validator/validator_params"
@@ -186,15 +186,15 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		Plan: plan, Count: beaconCfg.CustodyRequirement, Anchor: anchorState.Slot(),
 		Lowest: func() uint64 { return max(fc.LowestAvailableSlot(), sampler.EarliestSlot()) },
 	}
+	anchor := &anchorBlock{root: anchorRoot}
 	sentinelClient, _, err := sentinelservice.StartSentinelService(
 		s.ctx,
 		&clsentinel.SentinelConfig{
 			P2PConfig:    *p2pCfg,
 			EnableBlocks: true,
 		},
-		freezeblocks.NoopBeaconSnapshotReader{},
+		anchor,
 		blob_storage.NoopBlobStore{},
-		s.db,
 		&sentinelservice.ServerConfig{InitialStatus: initialStatus},
 		ethClock,
 		fc,
@@ -232,6 +232,16 @@ func (s *Service) runIndependentForkChoice(networkConfig *clparams.NetworkConfig
 		return blocks, err
 	}}
 	go gate.retry(s.ctx, importer.fetchEnvelope)
+	if fc.AnchorSlot() > 0 { // genesis has no signed block
+		go anchor.fetch(s.ctx, blockSyncInterval, importer.blocksByRoot, func(b *cltypes.SignedBeaconBlock) bool {
+			st, err := fc.GetStateAtBlockRoot(anchorRoot, true)
+			if err != nil || st == nil {
+				return false
+			}
+			ok, err := eth2.VerifyBlockSignature(st, b)
+			return err == nil && ok
+		})
+	}
 	go s.blockSyncLoop(fc, importer, beaconRpc, ethClock)
 	changed := make(chan struct{}, 1)
 	if ps := p2pManager.Pubsub(); ps != nil {

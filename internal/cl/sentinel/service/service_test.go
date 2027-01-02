@@ -44,7 +44,7 @@ func TestServerErrorKeepsPeerForEnvelopeByRoot(t *testing.T) {
 	cfg.MaxPeerCount = 1
 	ctx := t.Context()
 	logger := log.New()
-	node, err := sentinel.New(ctx, cfg, testClock{}, nil, nil, nil, logger, nil, nil, nil, testManager{host: local})
+	node, err := sentinel.New(ctx, cfg, testClock{}, nil, nil, logger, nil, nil, nil, testManager{host: local})
 	require.NoError(t, err)
 	server := NewSentinelServer(ctx, node, logger)
 	byRange := communication.ExecutionPayloadEnvelopesByRangeProtocolV1

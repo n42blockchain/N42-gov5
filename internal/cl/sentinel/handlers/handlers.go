@@ -28,7 +28,6 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/sentinel/peers"
 	"github.com/n42blockchain/N42/internal/cl/utils/eth_clock"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
-	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -44,7 +43,6 @@ type ConsensusHandlers struct {
 	ctx          context.Context
 	beaconDB     freezeblocks.BeaconSnapshotReader
 
-	indiciesDB         kv.RoDB
 	rateLimiter        *peerRateLimiter
 	forkChoiceReader   forkchoice.ForkChoiceStorageReader
 	host               host.Host
@@ -66,7 +64,6 @@ const (
 func NewConsensusHandlers(
 	ctx context.Context,
 	db freezeblocks.BeaconSnapshotReader,
-	indiciesDB kv.RoDB,
 	host host.Host,
 	peers *peers.Pool,
 	netCfg *clparams.NetworkConfig,
@@ -83,7 +80,6 @@ func NewConsensusHandlers(
 		host:               host,
 		hs:                 hs,
 		beaconDB:           db,
-		indiciesDB:         indiciesDB,
 		ethClock:           ethClock,
 		beaconConfig:       beaconConfig,
 		ctx:                ctx,

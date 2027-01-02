@@ -38,7 +38,6 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/discover"
 	"github.com/n42blockchain/N42/internal/p2p/enode"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
-	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 )
 
@@ -58,7 +57,6 @@ type Sentinel struct {
 	blobStorage       blob_storage.BlobStorage
 	dataColumnStorage blob_storage.DataColumnStorage
 
-	indiciesDB kv.RoDB
 
 	discoverConfig     discover.Config
 	subManager         *GossipManager
@@ -86,7 +84,6 @@ func New(
 	ethClock eth_clock.EthereumClock,
 	blockReader freezeblocks.BeaconSnapshotReader,
 	blobStorage blob_storage.BlobStorage,
-	indiciesDB kv.RoDB,
 	logger log.Logger,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
 	dataColumnStorage blob_storage.DataColumnStorage,
@@ -97,7 +94,6 @@ func New(
 		ctx:                ctx,
 		cfg:                cfg,
 		blockReader:        blockReader,
-		indiciesDB:         indiciesDB,
 		metrics:            true,
 		logger:             logger,
 		forkChoiceReader:   forkChoiceReader,
@@ -154,7 +150,6 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 	handlers.NewConsensusHandlers(
 		s.ctx,
 		s.blockReader,
-		s.indiciesDB,
 		s.p2p.Host(),
 		s.peers,
 		s.cfg.NetworkConfig,
